@@ -1,0 +1,51 @@
+# SH4ZAM is the only target dependency. Override CROSS for a local toolchain.
+CROSS ?= sh-elf-
+HOSTCC ?= cc
+PYTHON ?= python3
+SH4ZAM ?= ../sh4zam
+out := build$(if $(filter 1,$(SHINE_OCRAM)),/ocram)
+flags := -std=gnu17 -ml -m4-single-only -mfsca -mfsrra -O3 -ffast-math \
+         -ffp-contract=fast -ffreestanding -fno-strict-aliasing -DNDEBUG -DSHZ_SH4_DOT_FIPR \
+         -ffunction-sections -fdata-sections -Iinclude -isystem $(SH4ZAM)/include
+ifeq ($(SHINE_OCRAM),1)
+flags += -DSHINE_OCRAM
+endif
+
+.PHONY: all core pvr check clean
+all: $(out)/libshine.a
+core: $(out)/libshine_core.a
+pvr: core $(out)/libshine_pvr.a
+
+host_tests := tiles hw_dc world runtime
+check: $(addprefix build/tests/,$(host_tests))
+	./build/tests/tiles
+	./build/tests/hw_dc
+	$(PYTHON) tests/bake.py build/tests/world build/tests/runtime
+
+build/tests/tiles: include/shine/pvr/tiles.h
+build/tests/hw_dc: src/pvr/hw_dc.c include/shine/dc_hw.h
+build/tests/world: src/core/world.c src/pvr/world.c $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
+build/tests/runtime: $(wildcard src/core/*.c src/pvr/*.c src/pvr/*.h) \
+                     $(SH4ZAM)/source/sw/shz_matrix_sw.c $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
+build/tests/world build/tests/runtime: $(wildcard include/*.h include/shine/*.h include/shine/pvr/*.h)
+build/tests/%: tests/%.c Makefile
+	@mkdir -p $(@D)
+	$(HOSTCC) -std=gnu17 -O3 -ffast-math -fno-strict-aliasing -Wall -Wextra -Werror \
+	    -Iinclude -isystem $(SH4ZAM)/include $(HOSTCFLAGS) $(filter %.c,$^) -lm -o $@
+
+objects = $(patsubst src/%.c,$(out)/%.o,$(wildcard src/$(1)/*.c))
+$(out)/libshine_core.a: $(call objects,core)
+$(out)/libshine_pvr.a: $(call objects,pvr)
+$(out)/libshine.a: $(call objects,core) $(call objects,pvr)
+$(out)/%.a:
+	$(RM) $@
+	$(CROSS)ar rcs $@ $^
+
+$(out)/%.o: src/%.c Makefile
+	@mkdir -p $(@D)
+	$(CROSS)gcc $(flags) $(CPPFLAGS) $(CFLAGS) -MD -MP -c $< -o $@
+
+clean:
+	$(RM) -r build
+
+-include $(wildcard $(out)/*/*.d)

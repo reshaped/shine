@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Convert glTF scenes, OBJ worlds or PNG textures into Dreamcast assets."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import sys
+
+import mesh
+import texture
+import world
+
+
+def _has_stage_options(args):
+    return (args.double_sided or args.no_simplify or args.lod or
+            any(value is not None for value in
+                (args.sun, args.cell_size, args.intensity, args.ambient,
+                 args.index, args.subdivide_diagonals)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="input .glb, .gltf, .obj or .png")
+    parser.add_argument("-o", "--output", type=Path, help="output .shn, .shnw or .sht")
+    role = parser.add_mutually_exclusive_group()
+    role.add_argument("--stage", action="store_true",
+                      help="compile an OBJ or static glTF scene into a cell-indexed .shnw stage")
+    role.add_argument("--mesh", action="store_true",
+                      help="compile a glTF scene into a .shn mesh")
+    parser.add_argument("--format", choices=texture.FORMATS,
+                        help="PNG pixel format (default rgb565)")
+    parser.add_argument("--mipmaps", action="store_true",
+                        help="build a full mip chain for a square PNG")
+    parser.add_argument("--vq", action="store_true",
+                        help="compress 2x2 texel blocks with a shared codebook")
+    parser.add_argument("--palette", type=Path,
+                        help="write SHP1 ARGB8888 palette binary (pal4/pal8 default: <out>.shp)")
+    parser.add_argument("--atlas", type=Path,
+                        help="emit or snap 16-bit hardware-sprite UV atlas JSON in place")
+    parser.add_argument("--compact", action="store_true",
+                        help="pack glTF vertices into 16 bytes with 16-bit XYZ and UV, "
+                             "8-bit normals, RGB565 color and 8-bit alpha")
+    parser.add_argument("--report", action="store_true",
+                        help="print geometry work or texture memory")
+    parser.add_argument("--depfile", type=Path,
+                        help="write Make dependency file listing input assets and external buffers")
+    world.add_options(parser)
+    args = parser.parse_args()
+    suffix = args.source.suffix.lower()
+
+    try:
+        is_stage = args.stage or suffix == ".obj"
+        if suffix == ".obj" and args.mesh:
+            parser.error("--mesh requires a .glb or .gltf file")
+        if suffix == ".png" and (args.stage or args.mesh):
+            parser.error("--stage and --mesh do not apply to PNG textures")
+
+        if is_stage:
+            if suffix not in (".obj", ".gltf", ".glb"):
+                parser.error("--stage requires a .glb, .gltf or .obj file")
+            if args.compact or args.format or args.mipmaps or args.vq or args.palette or args.atlas:
+                parser.error("mesh and texture options do not apply to stages")
+            world.bake(args, args.source, args.output or args.source.with_suffix(".shnw"))
+            return
+
+        if _has_stage_options(args):
+            parser.error("stage options require an OBJ or --stage")
+
+        ext_inputs = []
+        if suffix in (".gltf", ".glb"):
+            if args.format or args.mipmaps or args.vq or args.palette or args.atlas:
+                parser.error("texture options require a PNG")
+            data, ext_inputs = mesh.encode_with_deps(args.source, compact=args.compact)
+            extension = ".shn"
+            palette_entries = None
+        elif suffix == ".png":
+            if args.compact:
+                parser.error("--compact requires a glTF mesh")
+            fmt = args.format or "rgb565"
+            if args.palette and fmt not in ("pal4", "pal8"):
+                parser.error("--palette requires --format pal4 or pal8")
+            data, palette_entries = texture.encode_ex(
+                args.source, fmt, args.mipmaps, args.vq, warn_vq=args.report
+            )
+            extension = ".sht"
+        else:
+            parser.error("expected a .glb, .gltf, .obj or .png file")
+
+        output = args.output or args.source.with_suffix(extension)
+        pal_out = args.palette
+        if pal_out is None and palette_entries is not None:
+            pal_out = output.with_suffix(".shp")
+
+        atlas_text = None
+        if args.atlas and suffix == ".png":
+            width, height, _, _, _ = texture.read_header(data)
+            meta = texture.compile_atlas_meta(
+                width, height, args.atlas if args.atlas.exists() else None
+            )
+            atlas_text = json.dumps(meta, indent=2) + "\n"
+
+        pal_blob = (texture.encode_palette_blob(palette_entries)
+                    if pal_out is not None and palette_entries is not None else None)
+
+        extra_outputs = [p for p in (pal_out, args.atlas, args.depfile) if p is not None]
+        world.check_paths([args.source, *ext_inputs], [output, *extra_outputs])
+
+        # Publish sidecars before the primary output so Make sees a consistent set.
+        if pal_blob is not None:
+            world.write_atomic(pal_out, pal_blob)
+        if atlas_text is not None:
+            world.write_atomic(args.atlas, atlas_text.encode("utf-8"))
+        if args.depfile is not None:
+            world.write_depfile(args.depfile, output, [args.source, *ext_inputs])
+        world.write_atomic(output, data)
+
+        if args.report:
+            if extension == ".shn":
+                print(f"{output}  {len(data):,} bytes  {mesh.report(data)}")
+            else:
+                _, _, _, levels, _ = texture.read_header(data)
+                pal_note = (f"  {len(palette_entries)} palette colors"
+                            if palette_entries is not None else "")
+                print(f"{output}  {len(data) - 32:,} VRAM bytes  {levels} levels{pal_note}")
+    except (OSError, ValueError, OverflowError, struct.error) as error:
+        sys.exit(f"{args.source}: {error}")
+
+
+if __name__ == "__main__":
+    main()
