@@ -1,0 +1,377 @@
+"""Round-trip generated art through the baker and the public C runtime."""
+from __future__ import annotations
+
+import argparse
+import base64
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+BAKER = ROOT / 'tools/shine-bake'
+
+
+def shared_streams():
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import shnw
+    points = [(0, 0, 2), (1, 0, 2), (0, 1, 2)]
+
+    def block(x, color):
+        return dict(mat_id=0, list=0, low=(0, 0, 2), high=(1, 1, 2),
+                    axis=(0, 0, 0), tan_sq=0, r_over_cos=0,
+                    flags=shnw.WFLAG_UV16 | shnw.WFLAG_TEXTURED,
+                    positions=[(x, 0, 2), *points[1:]],
+                    corner_mode=shnw.CORNER_INDEXED,
+                    corners=[(i << 4, shnw.CORNER_EOL if i == 2 else 0, 0, 0, color)
+                             for i in range(3)])
+
+    blocks = [block(0, 1), block(0, 2), block(-0.0, 1), block(0, 1)]
+    data = shnw.encode(blocks, [(0,) * 9], [(([0, 1, 2, 3], [], []), 0, 0)],
+                       lambda u, v: 0)
+    start = shnw.HEADER.unpack_from(data)[8]
+    runs = [shnw.BLOCK.unpack_from(data, start + i*shnw.BLOCK.size)[11:13]
+            for i in range(4)]
+    (pos, corners), (same, palette), (zero, shared), duplicate = runs
+    assert (pos, corners) == duplicate and same == pos and shared == corners
+    assert palette != corners and zero != pos
+    assert struct.unpack_from('<I', data, zero)[0] == 0x80000000
+    assert struct.unpack_from('<I', data, palette + 28)[0] == 2
+    for size, flag, code in [(3, 0, shnw.BLOCK_WHOLE_FAR),
+                             (3, shnw.BLOCK_NO_GROUND, shnw.BLOCK_WHOLE),
+                             (96, 0, shnw.BLOCK_WHOLE), (99, 0, 0)]:
+        b = block(0, 1)
+        b['corner_mode'] |= shnw.BLOCK_EXTENTS | shnw.BLOCK_NO_WALL | flag
+        b['corners'] *= size // 3
+        packed = shnw.encode([b], [(0,) * 9], [(([0], [], []), 0, 0)], lambda u, v: 0)
+        mode = shnw.BLOCK.unpack_from(packed, shnw.HEADER.size)[-1]
+        assert mode == b['corner_mode'] | code
+
+
+
+def bake(source, *options, fail=False):
+    result = subprocess.run([sys.executable, BAKER, source, *options],
+                            capture_output=True, text=True)
+    if fail:
+        assert result.returncode and 'Traceback' not in result.stderr, result.stderr
+    elif result.returncode:
+        raise RuntimeError(result.stderr)
+
+
+def obj(root, world):
+    source = root / 'triangle.obj'
+    plain = root / 'triangle.shnw'
+    source.write_text('v 0 0 2\nv 0 1 2\nv 1 0 2\nf 1 2 3\n')
+    original = source.read_bytes()
+    bake(source, '-o', source, fail=True)
+    alias = root / 'alias.obj'
+    os.link(source, alias)
+    bake(source, '--index', alias, fail=True)
+    assert source.read_bytes() == original
+    bake(source, '--cell-size', '0', fail=True)
+    bake(source, '--sun', '1,2', fail=True)
+    bake(source, '--index', plain, fail=True)
+    bake(source)
+    subprocess.run([world, plain], check=True)
+
+    index = root / 'index.json'
+    # The first two points are closer than the old 0.001 position grid.
+    vertices = 'v 0 0 2\nv 0 0.0004 2\nv 1 0 2\nvt 0.50390625 1\n'
+    source.write_text(vertices + 'usemtl ice\nf -3/1 -2/1 -1/1 # relative\n')
+    bake(source, '--index', index, '--double-sided', '--report')
+    info = json.loads(index.read_text())
+    assert info['header_count'] == info['stamp_count'] == 1
+    assert info['materials'] == ['ice'] and info['cells'][0]['grid'] == [0, 0]
+    data = plain.read_bytes()
+    block, material = struct.unpack_from('<II', data, 32)
+    assert struct.unpack_from('<H', data, block + 24)[0] == 3
+    assert struct.unpack_from('<H', data, material + 18)[0] == 0
+    assert struct.unpack_from('<I', data, material)[0] & 9 == 9
+    subprocess.run([world, plain], check=True)
+    for face in ('0 2 3', '-4 2 3', '1 2 4', '1/2 2 3', '1//1 2 3', '1 1 1'):
+        source.write_text(vertices + f'f {face}\n')
+        bake(source, fail=True)
+        assert plain.read_bytes() == data
+
+    court = root / 'courtyard.shnw'
+    bake(ROOT / 'examples/courtyard.obj', '-o', court, '--index', index, '--double-sided')
+    info = json.loads(index.read_text())
+    assert info['header_count'] == 1 and info['stamp_count'] == len(info['cells']) == 2
+
+    # An 8x8 planar wall (81 vertices, 128 triangles) must collapse to 4 corners.
+    # One header plus 4 corners totals 160 B of TA input.
+    wall_obj = root / 'wall8x8.obj'
+    lines = []
+    for iy in range(9):
+        for ix in range(9):
+            lines.append(f'v {ix + 1.0} {iy + 1.0} 10.0')
+            lines.append(f'vt {ix / 8.0} {iy / 8.0}')
+    lines.append('usemtl brick')
+    for iy in range(8):
+        for ix in range(8):
+            a = iy * 9 + ix + 1
+            b = a + 1
+            c = a + 10
+            d = a + 9
+            lines.append(f'f {a}/{a} {b}/{b} {c}/{c}')
+            lines.append(f'f {a}/{a} {c}/{c} {d}/{d}')
+    wall_obj.write_text('\n'.join(lines) + '\n')
+
+    unsimp = root / 'wall_unsimp.shnw'
+    bake(wall_obj, '-o', unsimp, '--no-simplify')
+    ub = unsimp.read_bytes()
+    ub_off = struct.unpack_from('<I', ub, 32)[0]
+    assert struct.unpack_from('<H', ub, ub_off + 24)[0] == 81
+
+    simp = root / 'wall_simp.shnw'
+    bake(wall_obj, '-o', simp, '--report')
+    sb = simp.read_bytes()
+    sb_blk, _, sb_cnt = struct.unpack_from('<III', sb, 16)
+    sb_off = struct.unpack_from('<I', sb, 32)[0]
+    pos_cnt, cor_cnt = struct.unpack_from('<HH', sb, sb_off + 24)
+    assert sb_blk == 1 and sb_cnt == 1 and pos_cnt == 4 and cor_cnt == 4
+    assert 32 * (sb_blk + cor_cnt) == 160
+
+    # Diagonal railing subdivision test (--subdivide-diagonals)
+    rail_obj = root / 'rail.obj'
+    rail_obj.write_text(
+        'v 0 0 10\nv 100 100 10\nv 100 101 10\nv 0 1 10\n'
+        'f 1 2 3\nf 1 3 4\n'
+    )
+    rail_shnw = root / 'rail.shnw'
+    bake(rail_obj, '-o', rail_shnw, '--subdivide-diagonals', '30')
+    rb = rail_shnw.read_bytes()
+    rb_off = struct.unpack_from('<I', rb, 32)[0]
+    assert struct.unpack_from('<H', rb, rb_off + 26)[0] > 4
+
+    # A 24-gon coplanar fan (> 21 boundary corners) must simplify cleanly.
+    poly_lines = ['v 50 50 10']
+    n_sides = 24
+    import math
+    for i in range(n_sides):
+        ang = 2.0 * math.pi * i / n_sides
+        ang2 = 2.0 * math.pi * (i + 1) / n_sides
+        x1 = struct.unpack('<f', struct.pack('<f', 50.0 + 10.0 * math.cos(ang)))[0]
+        y1 = struct.unpack('<f', struct.pack('<f', 50.0 + 10.0 * math.sin(ang)))[0]
+        x2 = struct.unpack('<f', struct.pack('<f', 50.0 + 10.0 * math.cos(ang2)))[0]
+        y2 = struct.unpack('<f', struct.pack('<f', 50.0 + 10.0 * math.sin(ang2)))[0]
+        poly_lines.append(f'v {x1!r} {y1!r} 10.0')
+        poly_lines.append(f'v {0.5 * (x1 + x2)!r} {0.5 * (y1 + y2)!r} 10.0')
+    for i in range(2 * n_sides):
+        a = 2 + i
+        b = 2 + (i + 1) % (2 * n_sides)
+        poly_lines.append(f'f 1 {a} {b}')
+    poly_obj = root / 'poly24.obj'
+    poly_obj.write_text('\n'.join(poly_lines) + '\n')
+    poly_shnw = root / 'poly24.shnw'
+    bake(poly_obj, '-o', poly_shnw)
+    pb = poly_shnw.read_bytes()
+    pb_off = struct.unpack_from('<I', pb, 32)[0]
+    # 48 fan triangles and their center collapse to 24 boundary positions.
+    assert struct.unpack_from('<H', pb, pb_off + 24)[0] == n_sides
+
+    # Coarse LOD cell: boundary-locked clustering decimates the floor without deleting it.
+    lod_lines = ['v 0 0 20\nv 60 0 20\nv 60 60 20\nv 0 60 20\nf 1 2 3\nf 1 3 4']
+    base_v = 5
+    grid_n = 16
+    for iz in range(grid_n + 1):
+        for ix in range(grid_n + 1):
+            y_val = 0.5 * math.sin(ix * 0.7) * math.cos(iz * 0.6)
+            lod_lines.append(f'v {ix * 2.0:.4f} {y_val:.4f} {iz * 2.0:.4f}')
+    for iz in range(grid_n):
+        for ix in range(grid_n):
+            a = base_v + iz * (grid_n + 1) + ix
+            b = a + 1
+            c = a + (grid_n + 2)
+            d = a + (grid_n + 1)
+            lod_lines.append(f'f {a} {d} {c}')
+            lod_lines.append(f'f {a} {c} {b}')
+    lod_obj = root / 'lod_floor.obj'
+    lod_obj.write_text('\n'.join(lod_lines) + '\n')
+    lod_idx = root / 'lod_index.json'
+    bake(lod_obj, '-o', root / 'lod_floor.shnw', '--lod', '--index', lod_idx)
+    lod_meta = json.loads(lod_idx.read_text())
+    assert lod_meta['lod_cells'] == 1
+    lb = (root / 'lod_floor.shnw').read_bytes()
+    lb_blk_cnt, _, lb_cell_cnt = struct.unpack_from('<III', lb, 16)
+    assert lb_cell_cnt == 2 and lb_blk_cnt >= 2
+
+    # Concave U-shaped OBJ face must ear-clip without filling the notch.
+    u_obj = root / 'u_notch.obj'
+    u_obj.write_text(
+        'v 0 0 10\nv 10 0 10\nv 10 10 10\nv 7 10 10\n'
+        'v 7 4 10\nv 3 4 10\nv 3 10 10\nv 0 10 10\n'
+        'f 1 2 3 4 5 6 7 8\n'
+    )
+    u_shnw = root / 'u_notch.shnw'
+    bake(u_obj, '-o', u_shnw, '--no-simplify')
+    ub = u_shnw.read_bytes()
+    ub_off = struct.unpack_from('<I', ub, 32)[0]
+    u_pos_cnt = struct.unpack_from('<H', ub, ub_off + 24)[0]
+    u_pos_off = struct.unpack_from('<I', ub, ub_off + 32)[0]
+    u_cor_off = struct.unpack_from('<I', ub, ub_off + 36)[0]
+    u_cor_cnt = struct.unpack_from('<H', ub, ub_off + 26)[0]
+    pts = [struct.unpack_from('<3f', ub, u_pos_off + 12 * i) for i in range(u_pos_cnt)]
+    strip = []
+    area_sum = 0.0
+    for i in range(u_cor_cnt):
+        pf = struct.unpack_from('<H', ub, u_cor_off + 8 * i)[0]
+        strip.append((pf & 0x0ff0) >> 4)
+        if pf & 0x1000:
+            for k in range(len(strip) - 2):
+                a, b, c = (pts[strip[k]], pts[strip[k + 1]], pts[strip[k + 2]])
+                area_sum += 0.5 * abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            strip = []
+    # U-shape area is 10x10 - 4x6 = 76 (fan triangulation across notch gives > 76).
+    assert abs(area_sum - 76.0) < 1e-3
+
+    # Bow-tie quad must be rejected instead of fan-triangulated.
+    bow_obj = root / 'bowtie.obj'
+    bow_obj.write_text('v 0 0 10\nv 10 10 10\nv 10 0 10\nv 0 10 10\nf 1 2 3 4\n')
+    bake(bow_obj, '-o', root / 'bowtie.shnw', fail=True)
+
+    # Diagonal subdivision with tiny span on large coords must terminate (float32 midpoint).
+    tiny_obj = root / 'tiny_diag.obj'
+    tiny_obj.write_text('v 1e7 1e7 10\nv 1e7 10000001 10\nv 10000001 10000001 10\nf 1 2 3\n')
+    bake(tiny_obj, '-o', root / 'tiny_diag.shnw', '--subdivide-diagonals', '0.001')
+
+    return plain, court
+
+
+def meshes(root):
+    positions = struct.pack('<9f', -0.5, -0.5, -2, 0.5, -0.5, -2, 0, 0.5, -2)
+    document = dict(asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0])],
+                    nodes=[dict(mesh=0)], meshes=[dict(primitives=[dict(attributes={'POSITION': 0})])],
+                    buffers=[dict(byteLength=len(positions))],
+                    bufferViews=[dict(buffer=0, byteLength=len(positions))],
+                    accessors=[dict(bufferView=0, componentType=5126, count=3, type='VEC3')])
+    payload = json.dumps(document).encode()
+    payload += b' ' * (-len(payload) % 4)
+    chunks = (struct.pack('<I4s', len(payload), b'JSON') + payload +
+              struct.pack('<I4s', len(positions), b'BIN\0') + positions)
+    glb = root / 'float.glb'
+    glb.write_bytes(struct.pack('<4sII', b'glTF', 2, 12 + len(chunks)) + chunks)
+    bake(glb, '--mesh', '--report')
+    gltf = root / 'packed.gltf'
+    uri = 'data:application/octet-stream;base64,' + base64.b64encode(positions).decode()
+    document['buffers'][0]['uri'] = uri
+    gltf.write_text(json.dumps(document))
+    bake(gltf, '--compact', '--report')
+    # Compile glTF to SHNW (--stage), including an untextured mesh carrying UVs.
+    uvs = struct.pack('<6f', 0.0, 0.0, 1.0, 0.0, 0.5, 1.0)
+    uv_blob = positions + uvs
+    uv_doc = dict(
+        asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0])],
+        nodes=[dict(mesh=0)],
+        materials=[dict(name='plain_mat', pbrMetallicRoughness=dict(baseColorFactor=[1, 0.5, 0.25, 1]))],
+        meshes=[dict(primitives=[dict(attributes={'POSITION': 0, 'TEXCOORD_0': 1}, material=0)])],
+        buffers=[dict(byteLength=len(uv_blob),
+                      uri='data:application/octet-stream;base64,' + base64.b64encode(uv_blob).decode())],
+        bufferViews=[
+            dict(buffer=0, byteOffset=0, byteLength=len(positions)),
+            dict(buffer=0, byteOffset=len(positions), byteLength=len(uvs)),
+        ],
+        accessors=[
+            dict(bufferView=0, componentType=5126, count=3, type='VEC3'),
+            dict(bufferView=1, componentType=5126, count=3, type='VEC2'),
+        ],
+    )
+    uv_gltf = root / 'plain_uv.gltf'
+    uv_gltf.write_text(json.dumps(uv_doc))
+    bake(uv_gltf, '--stage', '-o', root / 'gltf_stage.shnw', '--report')
+    gs = (root / 'gltf_stage.shnw').read_bytes()
+    assert gs[:4] == b'SHNW'
+    gs_mat_off = struct.unpack_from('<I', gs, 36)[0]
+    # Untextured glTF materials carrying TEXCOORD_0 must keep PCW_TEXTURE cleared.
+    assert (struct.unpack_from('<I', gs, gs_mat_off)[0] & (1 << 3)) == 0
+    # BAKE-14: output aliasing external glTF buffer fails without corrupting it; depfile lists buffer.
+    ext_bin = root / 'ext_mesh.bin'
+    ext_bin.write_bytes(positions)
+    ext_doc = dict(document)
+    ext_doc['buffers'] = [dict(byteLength=len(positions), uri='ext_mesh.bin')]
+    ext_gltf = root / 'ext_mesh.gltf'
+    ext_gltf.write_text(json.dumps(ext_doc))
+    bake(ext_gltf, '-o', ext_bin, fail=True)
+    assert ext_bin.read_bytes() == positions
+    dep_path = root / 'ext_mesh.shn.d'
+    bake(ext_gltf, '-o', root / 'ext_mesh.shn', '--depfile', dep_path)
+    assert 'ext_mesh.bin' in dep_path.read_text()
+
+    return glb.with_suffix('.shn'), gltf.with_suffix('.shn')
+
+
+def textures(root):
+    try:
+        from PIL import Image
+    except ImportError:
+        print('Skipping PNG round trip (install Pillow to enable)')
+        return
+    source = root / 'paint.png'
+    pixels = bytes(c for y in range(64) for x in range(64)
+                   for c in (4*x, 4*y, (x + y) % 256, 255))
+    Image.frombytes('RGBA', (64, 64), pixels).save(source)
+    for vq in (False, True):
+        output = root / ('vq.sht' if vq else 'plain.sht')
+        if vq and not importlib.util.find_spec('numpy'):
+            print('Skipping VQ round trip (install NumPy to enable)')
+            continue
+        bake(source, '-o', output, '--format', 'argb4444', '--mipmaps',
+             *(['--vq'] if vq else []), '--report')
+        assert output.read_bytes()[10] == vq
+        yield output
+    for fmt in ('yuv422', 'bump', 'pal4', 'pal8'):
+        output = root / f'{fmt}.sht'
+        extra = ['--palette', root / f'{fmt}.shp'] if fmt.startswith('pal') else []
+        if fmt == 'pal8':
+            extra += ['--atlas', root / 'atlas.json']
+        bake(source, '-o', output, '--format', fmt, '--mipmaps', *extra, '--report')
+        if fmt.startswith('pal'):
+            assert (root / f'{fmt}.shp').read_bytes()[:4] == b'SHP1'
+        if fmt == 'pal8':
+            meta = json.loads((root / 'atlas.json').read_text())
+            assert meta['uv16_snapped'] and meta['regions']['full']['hardware_sprite']
+        yield output
+
+    # Check 1x1 YUV422 red encoding, automatic .shp emission, and 1-px atlas fallback.
+    red_png = root / 'red8.png'
+    Image.new('RGBA', (8, 8), (255, 0, 0, 255)).save(red_png)
+    red_yuv = root / 'red8.sht'
+    bake(red_png, '-o', red_yuv, '--format', 'yuv422', '--mipmaps')
+    ry = red_yuv.read_bytes()
+    # After the 32 B header, 3 padding texels and the 1x1 mip equal 0xf800.
+    assert struct.unpack_from('<HHHH', ry, 32) == (0xF800, 0xF800, 0xF800, 0xF800)
+
+    auto_pal_sht = root / 'autopal.sht'
+    bake(red_png, '-o', auto_pal_sht, '--format', 'pal4')
+    assert (root / 'autopal.shp').read_bytes()[:4] == b'SHP1'
+
+    wide_png = root / 'wide1024.png'
+    Image.new('RGBA', (1024, 8), (255, 255, 255, 255)).save(wide_png)
+    atlas_in = root / 'thin_atlas.json'
+    atlas_in.write_text(json.dumps({
+        'regions': {
+            'aligned': {'x': 0, 'y': 0, 'width': 64, 'height': 8},
+            'thin_511': {'x': 511, 'y': 0, 'width': 1, 'height': 8},
+        }
+    }))
+    bake(wide_png, '-o', root / 'wide1024.sht', '--atlas', atlas_in)
+    thin_meta = json.loads(atlas_in.read_text())
+    assert thin_meta['regions']['aligned']['hardware_sprite'] is True
+    assert thin_meta['regions']['thin_511']['hardware_sprite'] is False
+    assert thin_meta['regions']['thin_511']['u1'] > thin_meta['regions']['thin_511']['u0']
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('world', type=Path)
+    parser.add_argument('runtime', type=Path)
+    args = parser.parse_args()
+    shared_streams()
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        worlds = obj(root, args.world.resolve())
+        subprocess.run([args.runtime.resolve(), *meshes(root), *worlds, *textures(root)], check=True)

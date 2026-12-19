@@ -1,0 +1,37 @@
+name: Host checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: shine
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: gyrovorbis/sh4zam
+          ref: a17a33e8c823e76c2dd0b485cafeb45a7d0d2902
+          path: sh4zam
+          persist-credentials: false
+      - name: Install texture tools
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install Pillow numpy
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - name: Test Make build with sanitizers
+        working-directory: shine
+        run: |
+          make -j2 check HOSTCC=clang \
+            HOSTCFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+      - name: Test CMake release build
+        working-directory: shine
+        run: |
+          cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build/host --parallel 2
+          ctest --test-dir build/host --output-on-failure

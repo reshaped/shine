@@ -1,0 +1,223 @@
+#ifndef SHINE_DRAW_H
+#define SHINE_DRAW_H
+
+#include <stddef.h>
+#include <shine/pvr.h>
+#include <shine/pvr/sq.h>
+
+typedef ShinePvr Renderer;
+typedef ShineGeometry Geometry;
+
+_Static_assert(offsetof(ShineProjected, point.x) == 0 &&
+               offsetof(ShineProjected, point.y) == 4 &&
+               offsetof(ShineProjected, point.inverse_z) == 12 &&
+               offsetof(ShineProjected, u) == 16 &&
+               offsetof(ShineProjected, v) == 20 &&
+               offsetof(ShineProjected, argb) == 24 &&
+               offsetof(ShineProjected, oargb) == 28,
+               "ShineProjected layout must match TA vertex offsets");
+
+SHZ_FORCE_INLINE ShineList list_for(ShineBlend blend)
+{
+    return blend == SHINE_OPAQUE ? SHINE_SOLID :
+           blend == SHINE_CUTOUT ? SHINE_PUNCH : SHINE_BLENDED;
+}
+
+enum {
+    SHINE_PACKET_ALIGN      = 32u,
+    SHINE_PACKET_ALIGN_MASK = SHINE_PACKET_ALIGN - 1u,
+    SHINE_SQ_TA_WINDOW      = 0x800000u
+};
+
+SHZ_FORCE_INLINE bool renderer_reserve(Renderer *r, size_t packets)
+{
+    if (__builtin_expect(r->cursor != NULL, 1))
+        return true;
+    ShineWriter *w = r->writer;
+    if (!w || (w->mode != SHINE_WRITE_RAM && w->mode != SHINE_WRITE_TA) ||
+        !w->dest || ((uintptr_t)w->dest & SHINE_PACKET_ALIGN_MASK) ||
+        w->max_packets < packets) {
+        ++r->stats.rejected;
+        return false;
+    }
+#ifdef __sh__
+    if (w->mode == SHINE_WRITE_TA) {
+        if ((uintptr_t)w->dest - SHINE_SQ_TA_BASE >= SHINE_SQ_TA_WINDOW) {
+            ++r->stats.rejected;
+            return false;
+        }
+    } else if (((uintptr_t)w->dest & SHINE_SQ_SEG_MASK) == SHINE_SQ_P2_SEG) {
+        size_t area_rem = ((SHINE_SQ_MASK + SHINE_PACKET_ALIGN) -
+                           ((uintptr_t)w->dest & SHINE_SQ_MASK)) >> 5;
+        if (packets > area_rem) {
+            ++r->stats.rejected;
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+/* Unified batch cursor across SQ-toggle, direct TA FIFO, and P2/P1 RAM writers.
+ * Stepping via (cur + add_step) ^ xor_step keeps inner vertex loops branchless. */
+typedef struct {
+    ShineSqStream stream;
+    uintptr_t start_cur;
+    uintptr_t cur;
+    uintptr_t add_step;
+    uintptr_t xor_step;
+} PacketBatch;
+
+SHZ_FORCE_INLINE void batch_open_reserved(PacketBatch *b, Renderer *r, size_t packets)
+{
+    if (__builtin_expect(r->cursor != NULL, 1)) {
+        b->stream = (ShineSqStream){0};
+        b->start_cur = 0u;
+        b->cur = (uintptr_t)*r->cursor ^ 32u;
+        b->add_step = 0u;
+        b->xor_step = 32u;
+        return;
+    }
+    ShineWriter *w = r->writer;
+    shine_sq_bind(&b->stream, w->dest, w->mode == SHINE_WRITE_TA);
+    if (w->max_packets != SIZE_MAX)
+        w->max_packets -= packets;
+    b->cur = (uintptr_t)shine_sq_prepare(&b->stream);
+    b->start_cur = b->cur;
+    b->add_step = 32u;
+    b->xor_step = 0u;
+}
+
+SHZ_FORCE_INLINE bool batch_begin(PacketBatch *b, Renderer *r, size_t packets)
+{
+    if (!renderer_reserve(r, packets))
+        return false;
+    batch_open_reserved(b, r, packets);
+    return true;
+}
+
+SHZ_FORCE_INLINE uint32_t *batch_slot(PacketBatch *b)
+{
+    uint32_t *dst = (uint32_t *)__builtin_assume_aligned((void *)b->cur, 32);
+    b->cur = (b->cur + b->add_step) ^ b->xor_step;
+    return dst;
+}
+
+SHZ_FORCE_INLINE void batch_end(PacketBatch *b, Renderer *r)
+{
+    if (__builtin_expect(b->xor_step != 0u, 1)) {
+        *r->cursor = (uint32_t)(b->cur ^ 32u);
+        return;
+    }
+    if (b->stream.direct_ta) {
+        b->stream.sq = (uint32_t *)b->cur;
+        r->writer->dest = shine_sq_cursor(&b->stream);
+        return;
+    }
+    r->writer->dest = (uint8_t *)r->writer->dest + (b->cur - b->start_cur);
+}
+
+SHZ_FORCE_INLINE bool header_matches(const Renderer *r, const uint32_t words[4], uint32_t color)
+{
+    const uint32_t *b = r->header;
+    return words[0] == b[0] && words[1] == b[1] &&
+           words[2] == b[2] && words[3] == b[3] &&
+           r->header_color == color;
+}
+
+SHZ_FORCE_INLINE unsigned bind_cost(const Renderer *r, const ShineMaterial *material)
+{
+    return header_matches(r, material->header, 0) ? 0u : 1u;
+}
+
+SHZ_FORCE_INLINE void batch_header(PacketBatch *b, const uint32_t words[4], uint32_t color)
+{
+    (void)shine_sq_emit_header_color(batch_slot(b), words[0], words[1],
+                                     words[2], words[3], color);
+}
+
+SHZ_FORCE_INLINE void batch_header_state(PacketBatch *b, Renderer *r,
+                                         const uint32_t words[4], uint32_t color)
+{
+    batch_header(b, words, color);
+    for (unsigned i = 0; i < 4; ++i)
+        r->header[i] = words[i];
+    r->header_color = color;
+    ++r->stats.headers;
+}
+
+SHZ_FORCE_INLINE void batch_bind(PacketBatch *b, Renderer *r, const ShineMaterial *material)
+{
+    batch_header_state(b, r, material->header, 0u);
+}
+
+SHZ_FORCE_INLINE void batch_vtx(PacketBatch *b, uint32_t command,
+                                float x, float y, float depth,
+                                float u, float v, uint32_t argb)
+{
+    (void)shine_sq_emit_vtx(batch_slot(b), command, x, y, depth, u, v, argb);
+}
+
+SHZ_FORCE_INLINE void batch_vtx_offset(PacketBatch *b, uint32_t command,
+                                       float x, float y, float depth,
+                                       float u, float v,
+                                       uint32_t argb, uint32_t oargb)
+{
+    (void)shine_sq_emit_vtx_offset(batch_slot(b), command, x, y, depth,
+                                   u, v, argb, oargb);
+}
+
+SHZ_FORCE_INLINE void batch_projected(PacketBatch *b, const ShineProjected *p, uint32_t cmd)
+{
+    uint32_t *out = batch_slot(b);
+#ifdef __sh__
+    const uint8_t *s = (const uint8_t *)__builtin_assume_aligned(p, 32);
+    uint32_t *d = out + 8;
+    __asm__ volatile(
+        "fmov.s @%[s]+, fr2\n\t"
+        "fmov.s @%[s]+, fr4\n\t"
+        "add    #4, %[s]\n\t"
+        "fmov.s @%[s]+, fr5\n\t"
+        "fschg\n\t"
+        "fmov.d @%[s]+, dr6\n\t"
+        "fmov.d @%[s]+, dr0\n\t"
+        "mov.l  %[cmd], @(0, %[out])\n\t"
+        "fmov.d dr0, @-%[d]\n\t"
+        "fmov.d dr6, @-%[d]\n\t"
+        "fmov.d dr4, @-%[d]\n\t"
+        "fschg\n\t"
+        "fmov.s fr2, @-%[d]\n\t"
+        "pref   @%[out]"
+        : [s] "+&r"(s), [d] "+&r"(d), "=m"(*(uint32_t (*)[8])out)
+        : [out] "r"(out), [cmd] "r"(cmd), "m"(*p)
+        : "fr0", "fr1", "fr2", "fr4", "fr5", "fr6", "fr7");
+#else
+    (void)shine_sq_emit_vtx_offset(out, cmd, p->point.x, p->point.y,
+                                   p->point.inverse_z, p->u, p->v,
+                                   p->argb, p->oargb);
+#endif
+}
+
+#ifdef SHINE_OCRAM
+/* Shared 6,688-byte OCRAM overlay owned by one active draw at a time. */
+extern ShineWorkspace shine_ocram_work;
+#endif
+
+void shine_emit_sprite(Renderer *renderer, const ShineMaterial *material, ShineSprite sprite);
+/* Shared workspace is exclusive from projection through the last strip emit.
+ * Match renderer->view to the projection when clipping. Strips must hold valid
+ * indices into the current projection; emission stops on writer exhaustion. */
+ShineWorkspace *shine_active_workspace(void);
+void shine_emit_workspace_strips(Renderer *renderer, const ShineMaterial *material,
+                                 const uint8_t *strips, unsigned bytes);
+/* Nonzero frame_id reuses the cached view and stamp within one unchanged picture.
+ * Returned cell slices remain valid until the next stage preparation. */
+unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
+                                   uint32_t frame_id, const uint16_t *cells,
+                                   size_t cell_count, bool explicit_cells,
+                                   const uint16_t **out_cells, unsigned *out_count);
+void shine_emit_stage_slice(ShinePvr *pvr, ShineStage *stage,
+                            const uint16_t *cells, unsigned count,
+                            unsigned active_lists, ShineList list);
+
+#endif
