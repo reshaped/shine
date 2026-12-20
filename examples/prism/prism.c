@@ -1,4 +1,4 @@
-/* Rotating ring of crystals and additive glints driven directly on KallistiOS. */
+// Rotating ring of crystals and additive glints driven directly on KallistiOS.
 #include <kos.h>
 #include <shine.h>
 #include <sh4zam/shz_trig.h>
@@ -24,6 +24,8 @@ static const ShineVertex crystal[] = {
     { 0,  0,   -1,  0,  0, -1, 0, 0, 0xffffb3fc}
 };
 
+// Each strip starts with its vertex count. The next four indices
+// join the top and bottom faces along one edge of the crystal.
 static const uint8_t strips[] = {
     4, 0, 3, 2, 1, 4, 0, 4, 3, 1,
     4, 0, 5, 4, 1, 4, 0, 2, 5, 1
@@ -79,6 +81,8 @@ int main(void)
     view.lights[1] = (ShineLight){shz_vec3_normalize(shz_vec3_init(-1, 0, 1)),
                                   shz_vec3_init(0.3f, 0.8f, 1)};
     view.light_count = 2;
+    // KOS owns the scene. Share its store queue cursor so both writers
+    // agree on which queue to use next.
     ShineOutput output = {&pvr_dr_addr, open_list, close_list};
 
     bool ok = true;
@@ -117,12 +121,15 @@ int main(void)
                 GLINT_LONG, GLINT_SHORT, 1, 0, 0, 1, 1, 0xa0aacfff
             };
             drawn = drawn && shine_draw_sprite(&glow, spark);
+            // The deferred draw copied the first bar. Reuse the local
+            // sprite for the second bar of the glint.
             spark.x = x - GLINT_SHORT * 0.5f;
             spark.y = y - GLINT_LONG * 0.5f;
             spark.width = GLINT_SHORT;
             spark.height = GLINT_LONG;
             drawn = drawn && shine_draw_sprite(&glow, spark);
         }
+        // Even a rejected draw leaves the frame and KOS scene open.
         bool ended = shine_end();
         bool finished = pvr_scene_finish() == 0;
         ok = ended && finished && drawn;

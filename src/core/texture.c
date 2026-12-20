@@ -1,3 +1,5 @@
+// SHT1 separates its 32-byte file header from the upload payload.
+// Count the codebook and transfer padding in VRAM, but exclude the header.
 #include <shine/texture.h>
 
 enum {
@@ -41,8 +43,8 @@ size_t shine_image_format_size(ShineTextureFormat format, unsigned width,
         if (width != height)
             return 0;
 
-        /* PowerVR stores the full chain smallest first, with three padding
-         * texels before the 1x1 level. */
+        // PowerVR stores the full chain smallest first, with three padding
+        // texels before the 1x1 level.
         texels += PVR_MIP_PAD_TEXELS;
         unsigned count = 1;
         for (unsigned side = width / 2; side; side /= 2) {

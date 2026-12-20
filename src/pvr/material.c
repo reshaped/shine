@@ -1,8 +1,10 @@
+// A polygon header has four control words. Blend mode affects the
+// destination list as well as the color equation.
 #include <shine/material.h>
 #include <shine/pvr/header.h>
 
-/* Polygon control, depth/cull, texture sampling and texture storage, in
- * the order the TA consumes them. All vertices carry packed ARGB. */
+// Polygon control, depth/cull, texture sampling and texture storage, in
+// the order the TA consumes them. All vertices carry packed ARGB.
 enum {
     STRIP_6 = 3u << 18, GROUP = 1u << 23,
     TRANSLUCENT = 2u << SHINE_PCW_LIST_SHIFT,
@@ -95,7 +97,7 @@ ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
         if (flags & SHINE_FLIP_V)
             sampler |= FLIP_V;
 
-        /* Texture addresses count 64-bit words within 8 MiB VRAM. */
+        // Texture addresses count 64-bit words within 8 MiB VRAM.
         storage = ((uint32_t)offset >> VRAM_WORD_SHIFT) |
                   ((uint32_t)texture->format << FORMAT_SHIFT);
         if (texture->target) {

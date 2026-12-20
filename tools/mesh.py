@@ -517,6 +517,8 @@ def _encode(scene, compact):
             if 'material' in primitive:
                 slot = primitive['material']
                 material = _item(materials, slot, 'material')
+                # Blending depends on draw order. Only consecutive faces
+                # can share a strip, and block construction must skip the spatial sort.
                 ordered = material.get('alphaMode') == 'BLEND'
             else:
                 slot = len(materials)
@@ -536,6 +538,8 @@ def _encode(scene, compact):
     directory = HEADER.size + (GRID.size if compact else 0)
     out = bytearray(directory + BLOCK.size * len(blocks))
     if compact:
+        # Separate grids could round the same edge differently in each
+        # block, leaving a crack between them.
         grid = _Grid(blocks)
         grid.write(out)
         position_bytes, normal_bytes = 6, 3

@@ -5,9 +5,9 @@
 
 namespace shine {
 
-/* RAII wrapper around one active ShineFrame (see shine_frame_begin).
- * Failed begin leaves the Frame inactive: operator bool(), draw(), and end()
- * return false. end() consumes the handle once; ~Frame() ignores end errors. */
+// RAII wrapper around one active ShineFrame (see shine_frame_begin).
+// Failed begin leaves the Frame inactive: operator bool(), draw(), and end()
+// return false. end() consumes the handle once; ~Frame() ignores end errors.
 class Frame {
     ShineFrame *frame;
 
@@ -21,13 +21,13 @@ public:
 
     explicit operator bool() const { return frame != nullptr; }
 
-    /* Non-owning C handle, valid until end() or destruction. Do not call
-     * shine_frame_end() on it directly; Frame owns closing. */
+    // Non-owning C handle, valid until end() or destruction. Do not call
+    // shine_frame_end() on it directly; Frame owns closing.
     ShineFrame *raw() const & { return frame; }
     ShineFrame *raw() const && = delete;
 
-    /* Deferred lists borrow models, meshes and stages until end().
-     * Actors, poses, materials and batch descriptors are also borrowed. */
+    // Deferred lists borrow models, meshes and stages until end().
+    // Actors, poses, materials and batch descriptors are also borrowed.
     bool draw(ShineStage &stage) const
     {
         return frame && shine_frame_draw_stage(frame, &stage);
@@ -88,8 +88,8 @@ public:
         return frame && shine_frame_draw_shadow(frame, &shadow);
     }
 
-    /* Reject temporary rvalues (const and non-const) for borrowed arguments.
-     * Caller-owned arrays (pose, batch storage) must also outlive the frame. */
+    // Reject temporary rvalues (const and non-const) for borrowed arguments.
+    // Caller-owned arrays (pose, batch storage) must also outlive the frame.
     bool draw(const ShineStage &&) const = delete;
     bool draw(const ShineStage &&, const uint16_t *, size_t) const = delete;
     bool draw(const ShineModel &&, const shz_mat4x4_t * = nullptr) const = delete;
@@ -104,7 +104,7 @@ public:
     bool draw(const ShineParticles &&) const = delete;
     bool draw(const ShineShadow &&) const = delete;
 
-    /* Callbacks must not end or destroy their owning Frame. */
+    // Callbacks must not end or destroy their owning Frame.
     bool end()
     {
         if (!frame)

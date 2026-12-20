@@ -26,6 +26,8 @@ def compile_contour(points, words, strip_count):
             return None
         for first in range(count - 2):
             a, b, c = words[at+first:at+first+3]
+            # Adjacent strip triangles reverse winding. A negative count
+            # also reverses the first triangle, so the two flips can cancel.
             if (signed < 0) ^ bool(first & 1):
                 b, c = c, b
             if min(a, b, c) < 0 or max(a, b, c) >= points or len({a, b, c}) != 3:

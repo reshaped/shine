@@ -1,3 +1,4 @@
+// A RAM writer lets tests inspect stage packets in Tile Accelerator submission order.
 #include <stdalign.h>
 #include <assert.h>
 #include <math.h>
@@ -72,7 +73,7 @@ static void build_test_blob(TestBlob *b)
     b->hdr.refs_offset = (uint32_t)offsetof(TestBlob, refs);
     b->hdr.data_offset = (uint32_t)offsetof(TestBlob, pos0);
 
-    /* Material 0: OP, UV16 textured */
+    // Material 0: OP, UV16 textured
     b->mats[0].pcw = 0x8080000bu;
     b->mats[0].isp = 0x22c00000u;
     b->mats[0].tsp_base = 0x22800000u;
@@ -80,7 +81,7 @@ static void build_test_blob(TestBlob *b)
     b->mats[0].list = SHINE_WLIST_OPAQUE;
     b->mats[0].flags = SHINE_WFLAG_TEXTURED | SHINE_WFLAG_UV16;
 
-    /* Material 1: OP, UV32 textured */
+    // Material 1: OP, UV32 textured
     b->mats[1].pcw = 0x8080000au;
     b->mats[1].isp = 0x22800000u;
     b->mats[1].tsp_base = 0x22800000u;
@@ -88,7 +89,7 @@ static void build_test_blob(TestBlob *b)
     b->mats[1].list = SHINE_WLIST_OPAQUE;
     b->mats[1].flags = SHINE_WFLAG_TEXTURED;
 
-    /* Block 0: In front of camera at z=10, facing camera (-Z normal). UV16. */
+    // Block 0: In front of camera at z=10, facing camera (-Z normal). UV16.
     b->pos0[0] = (ShineWorldPos){-1.0f, -1.0f, 10.0f};
     b->pos0[1] = (ShineWorldPos){ 1.0f, -1.0f, 10.0f};
     b->pos0[2] = (ShineWorldPos){ 0.0f,  1.0f, 10.0f};
@@ -104,7 +105,7 @@ static void build_test_blob(TestBlob *b)
         .axis = {0.0f, 0.0f, -1.0f}, .tan_sq = 0.0f, .r_over_cos = 1.5f
     };
 
-    /* Block 1: Crosses near plane (z=0.5 behind near_z=1.0, two verts at z=3.0 -> clipped quad!). UV32. */
+    // Block 1: Crosses near plane (z=0.5 behind near_z=1.0, two verts at z=3.0 -> clipped quad!). UV32.
     b->pos1[0] = (ShineWorldPos){-1.0f, 0.0f, 3.0f};
     b->pos1[1] = (ShineWorldPos){ 1.0f, 0.0f, 3.0f};
     b->pos1[2] = (ShineWorldPos){ 0.0f, 1.0f, 0.5f};
@@ -120,7 +121,7 @@ static void build_test_blob(TestBlob *b)
         .axis = {0.0f, 0.0f, 0.0f}, .tan_sq = -1.0f, .r_over_cos = 0.0f
     };
 
-    /* Block 2: Off-frustum (way to the right at x=500, z=10) -> frustum culled. */
+    // Block 2: Off-frustum (way to the right at x=500, z=10) -> frustum culled.
     b->pos2[0] = (ShineWorldPos){500.0f, 0.0f, 10.0f};
     b->pos2[1] = (ShineWorldPos){501.0f, 0.0f, 10.0f};
     b->pos2[2] = (ShineWorldPos){500.5f, 1.0f, 10.0f};
@@ -134,7 +135,7 @@ static void build_test_blob(TestBlob *b)
         .axis = {0.0f, 0.0f, 0.0f}, .tan_sq = -1.0f, .r_over_cos = 0.0f
     };
 
-    /* Block 3: Inside frustum at z=20, normal cone points +Z away from eye. */
+    // Block 3: Inside frustum at z=20, normal cone points +Z away from eye.
     b->pos3[0] = (ShineWorldPos){-1.0f, -1.0f, 20.0f};
     b->pos3[1] = (ShineWorldPos){ 1.0f, -1.0f, 20.0f};
     b->pos3[2] = (ShineWorldPos){ 0.0f,  1.0f, 20.0f};
@@ -148,7 +149,7 @@ static void build_test_blob(TestBlob *b)
         .axis = {0.0f, 0.0f, 1.0f}, .tan_sq = 0.25f, .r_over_cos = 2.0f
     };
 
-    /* Cell 0 holds {0, 1, 2, 3}. Cell 1 repeats {0, 3} to test deduplication. */
+    // Cell 0 holds {0, 1, 2, 3}. Cell 1 repeats {0, 3} to test deduplication.
     b->refs[0] = 0; b->refs[1] = 1; b->refs[2] = 2; b->refs[3] = 3;
     b->refs[4] = 0; b->refs[5] = 3;
     b->cells[0].first[SHINE_WLIST_OPAQUE] = 0;
@@ -166,7 +167,7 @@ static void test_world_draw(void)
     uint16_t stamps[4];
     ShineWorldScene scene;
 
-    /* Reject geometry with bad bounds or headers mismatched to the vertex format. */
+    // Reject geometry with bad bounds or headers mismatched to the vertex format.
     uint32_t nan_bits = 0x7fc00000;
     memcpy(&blob.pos0[0].z, &nan_bits, sizeof nan_bits);
     assert(!shine_world_scene_open(&scene, &blob, sizeof blob, headers, stamps));
@@ -180,16 +181,16 @@ static void test_world_draw(void)
     assert(!shine_world_scene_open(&scene, &blob, sizeof blob, headers, stamps));
     blob.mats[0].pcw ^= 2u << 24;
 
-    /* Bad magic rejected */
+    // Bad magic rejected
     blob.hdr.magic = 0x12345678u;
     assert(!shine_world_scene_open(&scene, &blob, sizeof(blob), headers, stamps));
     blob.hdr.magic = SHINE_WORLD_MAGIC;
 
-    /* Truncated rejected */
+    // Truncated rejected
     assert(!shine_world_scene_open(&scene, &blob, sizeof(blob) - 1, headers, stamps));
 
-    /* Reject position offsets outside the projection scratchpad, stray
-     * command bits, short strips and unfinished strips before submission. */
+    // Reject position offsets outside the projection scratchpad, stray
+    // command bits, short strips and unfinished strips before submission.
     blob.c0[1].pos_offset = 48;
     assert(!shine_world_scene_open(&scene, &blob, sizeof(blob), headers, stamps));
     blob.c0[1].pos_offset = 16;
@@ -201,7 +202,7 @@ static void test_world_draw(void)
     assert(!shine_world_scene_open(&scene, &blob, sizeof(blob), headers, stamps));
     blob.c0[2].flags = SHINE_CORNER_EOL;
 
-    /* A failed open must leave caller-owned storage untouched. */
+    // A failed open must leave caller-owned storage untouched.
     memset(headers, 0xaa, sizeof headers);
     memset(stamps, 0xcc, sizeof stamps);
     assert(!shine_world_scene_open_sized(&scene, &blob, sizeof blob, headers, 1, stamps, 4));
@@ -212,7 +213,7 @@ static void test_world_draw(void)
     blob.mats[0].list = SHINE_WLIST_OPAQUE;
     assert(shine_world_scene_open_sized(&scene, &blob, sizeof blob, headers, 2, stamps, 4));
 
-    /* Valid blob opens and binds */
+    // Valid blob opens and binds
     assert(shine_world_scene_open(&scene, &blob, sizeof(blob), headers, stamps));
     assert(shine_world_scene_bind(&scene, test_resolve, NULL) == 2);
 
@@ -236,9 +237,9 @@ static void test_world_draw(void)
         &scene, &identity, &view, cells, 2, SHINE_WLIST_OPAQUE,
         out_buf, false, 32, &stats);
 
-    /* 4 blocks tested, 2 deduped, 1 frustum-culled, and 1 cone-culled.
-     * Block 0 emits 1 header + 3 corners; Block 1 clips to 1 header + 4 corners.
-     * Total output is 9 packets (72 words). */
+    // 4 blocks tested, 2 deduped, 1 frustum-culled, and 1 cone-culled.
+    // Block 0 emits 1 header + 3 corners; Block 1 clips to 1 header + 4 corners.
+    // Total output is 9 packets (72 words).
     assert(stats.blocks_tested == 4);
     assert(stats.blocks_deduped == 2);
     assert(stats.blocks_frustum_culled == 1);
@@ -250,7 +251,7 @@ static void test_world_draw(void)
     assert((size_t)(end - out_buf) == 9u * 8u);
 
 
-    /* Check Block 0 header and first projected UV16 vertex at (288, 264, 0.1). */
+    // Check Block 0 header and first projected UV16 vertex at (288, 264, 0.1).
     assert(out_buf[0] == blob.mats[0].pcw);
     assert(out_buf[3] == 0x1001u);
     assert(out_buf[8] == SHINE_PVR_VERTEX);
@@ -263,10 +264,10 @@ static void test_world_draw(void)
     assert(approx(vz, 0.1f, 1e-4f));
     assert(out_buf[12] == shine_uv16_pack(0.0f, 0.0f));
     assert(out_buf[14] == 0xff804020u);
-    /* Third vertex is EOL */
+    // Third vertex is EOL
     assert(out_buf[24] == SHINE_PVR_EOL);
 
-    /* Verify Block 1 clipped quad last vertex is EOL and sits on near plane (inv_z = 1.0) */
+    // Verify Block 1 clipped quad last vertex is EOL and sits on near plane (inv_z = 1.0)
     assert(out_buf[32] == blob.mats[1].pcw);
     assert(out_buf[64] == SHINE_PVR_EOL);
     memcpy(&vz, &out_buf[67], 4);
@@ -285,11 +286,11 @@ static void test_world_draw(void)
         assert(next == out_buf + 9 * 8 && trial.blocks_drawn == 2);
     }
 
-    /* Test SHINE_CORNER_COMPACT (8-byte RGB565 + UV16) directly on Block 0 */
+    // Test SHINE_CORNER_COMPACT (8-byte RGB565 + UV16) directly on Block 0
     ShineWorldCorner8 c8[3] = {
-        {0,  0xf800u, shine_uv16_pack(0.0f, 0.0f)}, /* pure red -> 0xffff0000 */
-        {16, 0x07e0u, shine_uv16_pack(1.0f, 0.0f)}, /* pure green -> 0xff00ff00 */
-        {32 | SHINE_CORNER_EOL, 0x001fu, shine_uv16_pack(0.5f, 1.0f)}, /* pure blue -> 0xff0000ff */
+        {0,  0xf800u, shine_uv16_pack(0.0f, 0.0f)}, // pure red -> 0xffff0000
+        {16, 0x07e0u, shine_uv16_pack(1.0f, 0.0f)}, // pure green -> 0xff00ff00
+        {32 | SHINE_CORNER_EOL, 0x001fu, shine_uv16_pack(0.5f, 1.0f)}, // pure blue -> 0xff0000ff
     };
     memcpy(blob.c0, c8, sizeof(c8));
     blob.blocks[0].corner_mode = SHINE_CORNER_COMPACT;
@@ -310,7 +311,7 @@ static void test_world_draw(void)
 
 static void test_shadow_field(void)
 {
-    /* Unit cube [0,10]^3 */
+    // Unit cube [0,10]^3
     const ShineShadowPlane planes[6] = {
         {-1, 0, 0,  0}, { 1, 0, 0, -10},
         { 0,-1, 0,  0}, { 0, 1, 0, -10},
@@ -364,9 +365,9 @@ typedef struct {
 static void test_outside_crossings(Blob x, const shz_mat4x4_t *camera,
                                    const ShineWorldView *view)
 {
-    /* Leave the box intersecting the view so the strip test must decide.
-     * The third vertex is behind the eye. A side reject must not consume
-     * a header, even during a tight capacity check. */
+    // Leave the box intersecting the view so the strip test must decide.
+    // The third vertex is behind the eye. A side reject must not consume
+    // a header, even during a tight capacity check.
     x.b.pos_count = x.b.corner_count = 3;
     x.uv[2].flags = SHINE_CORNER_EOL;
     x.b.low[0] = x.b.low[1] = -100000.0f;
@@ -377,9 +378,9 @@ static void test_outside_crossings(Blob x, const shz_mat4x4_t *camera,
         float sign = (side & 1) ? -1.0f : 1.0f;
         for (unsigned variant = 0; variant < 4; ++variant) {
             float a = sign * 5, b = sign * 6;
-            if (variant == 1) b = -a;         /* reaches the viewport */
-            if (variant == 2) a = sign * 2.0001f; /* within guard band */
-            if (variant == 3) b = sign * 99999;   /* extreme coordinates */
+            if (variant == 1) b = -a;         // reaches the viewport
+            if (variant == 2) a = sign * 2.0001f; // within guard band
+            if (variant == 3) b = sign * 99999;   // extreme coordinates
             for (unsigned i = 0; i < 3; ++i) {
                 float major = i == 2 ? b : a;
                 float minor = i == 0 ? -.25f : .25f;
@@ -428,8 +429,8 @@ static void test_crossing_run(void) {
     ShineWorldView view = {.scale_x=320, .scale_y=-240, .cx=320, .cy=240,
                            .near_z=1, .width=640, .height=480};
     test_outside_crossings(x, &camera, &view);
-    /* At this depth the fraction from either far vertex rounds to one.
-     * Both intersections still have distinct screen coordinates. */
+    // At this depth the fraction from either far vertex rounds to one.
+    // Both intersections still have distinct screen coordinates.
     {
         Blob y = x;
         y.b.pos_count = y.b.corner_count = 3;
@@ -453,8 +454,8 @@ static void test_crossing_run(void) {
         memcpy(&x1, out + 4 * 8 + 1, sizeof x1);
         assert(approx(x0, 240, .01f) && approx(x1, 400, .01f));
     }
-    /* Extents must bound both endpoints including projection slack. The
-     * old form remains valid when the block has a normal cone instead. */
+    // Extents must bound both endpoints including projection slack. The
+    // old form remains valid when the block has a normal cone instead.
     {
         Blob y = x;
         ShineWorldScene scene;
@@ -537,11 +538,11 @@ static void test_crossing_run(void) {
            packets, false, 68, NULL) == packets + 68*8);
     for (unsigned i = 1; i < 68; ++i)
         assert(packets[8*i+6] == x.palette[i >= 64]);
-    /* Verify direct unindexed XYZ bypass (pos_count == corner_count == 3),
-     * cross-call active_header deduplication, and road-occluder collection. */
+    // Verify direct unindexed XYZ bypass (pos_count == corner_count == 3),
+    // cross-call active_header deduplication, and road-occluder collection.
     TestBlob dblob;
     build_test_blob(&dblob);
-    dblob.mats[1].isp = (6u << 29) | 0x02800000u; /* GEQUAL depth-writing road */
+    dblob.mats[1].isp = (6u << 29) | 0x02800000u; // GEQUAL depth-writing road
     ShineWorldScene dscene;
     ShinePvrHeader dheaders[2];
     uint16_t dstamps[4];
@@ -562,22 +563,22 @@ static void test_crossing_run(void) {
     shine_world_frame_collect_occluders(&dframe, occs, &occ_count, 8, 180.0f);
 
     alignas(32) uint32_t dbuf[128] = {0};
-    ShinePvrHeader active_hdr = dheaders[0]; /* Pre-load Block 0 header */
+    ShinePvrHeader active_hdr = dheaders[0]; // Pre-load Block 0 header
     uint16_t c0_id = 0;
     ShineWorldStats dstats = {0};
     shine_world_scene_begin(&dscene);
     uint32_t *dend = (uint32_t *)shine_world_scene_draw_ex(
         &dscene, &dframe, &c0_id, 1, SHINE_WLIST_OPAQUE,
         dbuf, false, 32, &active_hdr, &dstats);
-    /* Block 0 shares active_hdr, emitting 1 header instead of 2.
-     * Block 1 crosses near_z=1.0 and enters occs[]. */
+    // Block 0 shares active_hdr, emitting 1 header instead of 2.
+    // Block 1 crosses near_z=1.0 and enters occs[].
     assert(dstats.headers_emitted == 1);
     assert(dstats.corners_emitted == 7);
     assert((size_t)(dend - dbuf) == 8u * 8u);
     assert(occ_count == 1);
 
-    /* Ground hints affect only the candidate search, including triangles
-     * that produce two clipped pieces. They must never change the PCW. */
+    // Ground hints affect only the candidate search, including triangles
+    // that produce two clipped pieces. They must never change the PCW.
     for (unsigned kind = 0; kind < 2; ++kind) {
         alignas(32) uint32_t repeat[128] = {0};
         build_test_blob(&dblob);
@@ -632,16 +633,16 @@ static void test_wall_occlusion(void)
     wb.hdr.data_offset = (uint32_t)offsetof(WallBlob, wpos);
 
     const unsigned flags = SHINE_WFLAG_TEXTURED | SHINE_WFLAG_UV16;
-    /* Mat 0: Opaque GEQUAL (6 << 29), CullSmall (1 << 27), ZWrite enabled */
+    // Mat 0: Opaque GEQUAL (6 << 29), CullSmall (1 << 27), ZWrite enabled
     wb.mats[0].pcw = 0x8080000bu;
     wb.mats[0].isp = (6u << 29) | (1u << 27) | 0x02c00000u;
     wb.mats[0].flags = flags;
-    /* Mat 1: Opaque ALWAYS (7 << 29) -> never occluded by depth wall */
+    // Mat 1: Opaque ALWAYS (7 << 29) -> never occluded by depth wall
     wb.mats[1].pcw = 0x8080000bu;
     wb.mats[1].isp = (7u << 29) | (1u << 27) | 0x02c00000u;
     wb.mats[1].flags = flags;
 
-    /* Z-order quad strip spanning [-3.5, 3.5] x [-2.5, 2.5] at z = 4. */
+    // Z-order quad strip spanning [-3.5, 3.5] x [-2.5, 2.5] at z = 4.
     wb.wpos[0] = (ShineWorldPos){-3.5f,  2.5f, 4.0f};
     wb.wpos[1] = (ShineWorldPos){ 3.5f,  2.5f, 4.0f};
     wb.wpos[2] = (ShineWorldPos){-3.5f, -2.5f, 4.0f};
@@ -657,7 +658,7 @@ static void test_wall_occlusion(void)
         .tan_sq = -1.0f
     };
 
-    /* Block 1: Behind wall at z=20 (GEQUAL) -> occluded. */
+    // Block 1: Behind wall at z=20 (GEQUAL) -> occluded.
     wb.bpos[0] = (ShineWorldPos){-1.0f, -1.0f, 20.0f};
     wb.bpos[1] = (ShineWorldPos){ 1.0f, -1.0f, 20.0f};
     wb.bpos[2] = (ShineWorldPos){ 0.0f,  1.0f, 20.0f};
@@ -672,7 +673,7 @@ static void test_wall_occlusion(void)
         .tan_sq = -1.0f
     };
 
-    /* Block 2: In front of wall at z=2 -> drawn. */
+    // Block 2: In front of wall at z=2 -> drawn.
     wb.fpos[0] = (ShineWorldPos){-0.5f, -0.5f, 2.0f};
     wb.fpos[1] = (ShineWorldPos){ 0.5f, -0.5f, 2.0f};
     wb.fpos[2] = (ShineWorldPos){ 0.0f,  0.5f, 2.0f};
@@ -686,7 +687,7 @@ static void test_wall_occlusion(void)
         .tan_sq = -1.0f
     };
 
-    /* Block 3: Behind wall at z=20, ALWAYS depth test -> drawn. */
+    // Block 3: Behind wall at z=20, ALWAYS depth test -> drawn.
     wb.blocks[3] = wb.blocks[1];
     wb.blocks[3].material = 1;
 
@@ -722,8 +723,8 @@ static void test_wall_occlusion(void)
     assert(stats.blocks_drawn == 3);
     assert(stats.corners_emitted == 10);
 
-    /* Off-center principal point (cx=160, cy=240 on 640x480).
-     * A wall over x in [0, 400] leaves the right edge open, so x=500 survives. */
+    // Off-center principal point (cx=160, cy=240 on 640x480).
+    // A wall over x in [0, 400] leaves the right edge open, so x=500 survives.
     ShinePvrWall off_wall = {0};
     shine_pvr_wall_offer(&off_wall,
                          shz_vec3_init(-8.0f, -8.0f, 0.25f),
@@ -732,20 +733,20 @@ static void test_wall_occlusion(void)
                          shz_vec3_init(404.0f, 488.0f, 0.25f),
                          640.0f, 480.0f);
     assert(off_wall.area > 0.0f);
-    assert((off_wall.closed_edges & 2u) == 0u); /* right edge < 640 is open */
+    assert((off_wall.closed_edges & 2u) == 0u); // right edge < 640 is open
     shz_xmtrx_init_identity();
     const ShineProjection off_proj = {320.0f, -240.0f, 160.0f, 240.0f};
-    /* x_view = 10.625 at z = 10 projects to x = 500 (visible). */
+    // x_view = 10.625 at z = 10 projects to x = 500 (visible).
     const float vis_lo[3] = {10.5f, -0.1f, 10.0f};
     const float vis_hi[3] = {10.75f, 0.1f, 10.2f};
     assert(!shine_pvr_wall_hides(&off_wall, vis_lo, vis_hi, &off_proj));
-    /* x_view = 0.2 at z = 10 projects to x = 224 inside [0, 396] (hidden). */
+    // x_view = 0.2 at z = 10 projects to x = 224 inside [0, 396] (hidden).
     const float hid_lo[3] = {0.1f, -0.1f, 10.0f};
     const float hid_hi[3] = {0.3f,  0.1f, 10.2f};
     assert(shine_pvr_wall_hides(&off_wall, hid_lo, hid_hi, &off_proj));
 
-    /* Prepared ShineWorldFrame must reload its scaled camera matrix into XMTRX
-     * even if intervening model/sprite draws overwrite XMTRX. */
+    // Prepared ShineWorldFrame must reload its scaled camera matrix into XMTRX
+    // even if intervening model/sprite draws overwrite XMTRX.
     shz_mat4x4_t bogus;
     shz_mat4x4_init_translation(&bogus, 999.0f, -777.0f, 555.0f);
     shz_xmtrx_load_4x4(&bogus);
@@ -759,7 +760,7 @@ static void test_wall_occlusion(void)
     assert(stats2.corners_emitted == 10);
     assert(memcmp(out, out2, (stats2.headers_emitted + stats2.corners_emitted) * 32u) == 0);
 
-    /* A user clip can expose geometry behind the apparent wall. */
+    // A user clip can expose geometry behind the apparent wall.
     headers[0].pcw |= 2u << 16;
     wall2 = (ShinePvrWall){0};
     ShineWorldStats clipped = {0};
@@ -769,7 +770,7 @@ static void test_wall_occlusion(void)
     assert(wall2.area == 0.0f && clipped.blocks_drawn == 4);
     headers[0].pcw &= ~SHINE_PCW_USER_CLIP;
 
-    /* Misaligned destination buffer must report lists_full and write 0 bytes. */
+    // Misaligned destination buffer must report lists_full and write 0 bytes.
     ShineWorldStats bad_stats = {0};
     shine_world_scene_begin(&scene);
     void *bad_ret = shine_world_scene_draw_prepared(&scene, &frame, &cid, 1,
@@ -804,7 +805,7 @@ static void test_round2_world(void)
         .refs_offset = (uint32_t)offsetof(OneBlockBlob, ref),
         .data_offset = (uint32_t)offsetof(OneBlockBlob, pos)
     };
-    /* Two-sided opaque GREATER depth-writing UV32 textured material. */
+    // Two-sided opaque GREATER depth-writing UV32 textured material.
     blob.mat = (ShineWorldMaterialDesc){
         .pcw = 0x8080000au, .isp = 0x82800000u, .tsp_base = 0x22800000u,
         .tex_index = 1, .list = SHINE_WLIST_OPAQUE, .flags = SHINE_WFLAG_TEXTURED
@@ -814,8 +815,8 @@ static void test_round2_world(void)
     blob.c[1] = (ShineWorldCorner32){16, 0, 1.0f, 0.0f, 0xffffffffu};
     blob.c[2] = (ShineWorldCorner32){32, SHINE_CORNER_EOL, 0.5f, 1.0f, 0xffffffffu};
 
-    /* HOT_WORLD-01: binary32 midpoint rounding on Z=[16777218, 16777220] with
-     * translation -16777218 and near_z=0.5 must use checked projection. */
+    // HOT_WORLD-01: binary32 midpoint rounding on Z=[16777218, 16777220] with
+    // translation -16777218 and near_z=0.5 must use checked projection.
     const float z_pairs[2][2] = {
         {16777218.0f, 16777220.0f},
         {16777216.0f, 16777218.0f}
@@ -855,7 +856,7 @@ static void test_round2_world(void)
                                         out, false, 64, &st);
         assert(st.triangles_clipped == 1);
         assert(st.corners_emitted == 4);
-        /* Every emitted vertex inv_z must be finite and <= 1/near_z = 2.0. */
+        // Every emitted vertex inv_z must be finite and <= 1/near_z = 2.0.
         for (unsigned v = 1; v <= 4; ++v) {
             uint32_t bits = out[v * 8 + 3];
             float inv_z;
@@ -865,7 +866,7 @@ static void test_round2_world(void)
         }
     }
 
-    /* HOT_WORLD-02: clearing near-plane bit (active_planes = 0x1e) still checks near_z. */
+    // HOT_WORLD-02: clearing near-plane bit (active_planes = 0x1e) still checks near_z.
     blob.pos[0] = (ShineWorldPos){-0.1f, -0.1f, 0.5f};
     blob.pos[1] = (ShineWorldPos){ 0.1f, -0.1f, 0.5f};
     blob.pos[2] = (ShineWorldPos){ 0.0f,  0.1f, 0.5f};
@@ -893,7 +894,7 @@ static void test_round2_world(void)
                                     out, false, 64, &st);
     assert(st.corners_emitted == 0 && st.blocks_frustum_culled == 1);
 
-    /* HOT_WORLD-03: near-axis cone cancellation (1, 0, -8192) must retain block. */
+    // HOT_WORLD-03: near-axis cone cancellation (1, 0, -8192) must retain block.
     blob.pos[0] = (ShineWorldPos){-1.0f, -1.0f, 0.0f};
     blob.pos[1] = (ShineWorldPos){ 1.0f, -1.0f, 0.0f};
     blob.pos[2] = (ShineWorldPos){ 0.0f,  1.0f, 0.0f};
@@ -916,7 +917,7 @@ static void test_round2_world(void)
                                     out, false, 64, &st);
     assert(st.blocks_cone_culled == 0 && st.blocks_drawn == 1);
 
-    /* HOT_WORLD-04: one-sided CW-culled header must not collect ground occluders. */
+    // HOT_WORLD-04: one-sided CW-culled header must not collect ground occluders.
     blob.pos[0] = (ShineWorldPos){-4.0f, -2.0f, 0.5f};
     blob.pos[1] = (ShineWorldPos){ 4.0f, -2.0f, 4.0f};
     blob.pos[2] = (ShineWorldPos){ 0.0f, -2.0f, 4.0f};
@@ -924,7 +925,7 @@ static void test_round2_world(void)
     blob.block.high[0] = 4.0f; blob.block.high[1] = -2.0f; blob.block.high[2] = 4.0f;
     blob.block.flags = SHINE_WFLAG_TEXTURED;
     blob.block.tan_sq = -1.0f;
-    blob.mat.isp = 0x82800000u | (3u << 27); /* CW backface culling */
+    blob.mat.isp = 0x82800000u | (3u << 27); // CW backface culling
     assert(shine_world_scene_open(&scene, &blob, sizeof blob, hdrs, stamps));
     assert(shine_world_scene_bind(&scene, test_resolve, NULL) == 1);
     view.has_eye = false;

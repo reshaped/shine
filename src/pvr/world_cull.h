@@ -3,6 +3,8 @@
 
 #include <shine/world.h>
 
+// Plane indices also select bits in the active mask. The five-plane
+// assembly path expects near first, followed by the two opposing pairs.
 enum {
     WORLD_PLANE_NEAR       = 0u,
     WORLD_PLANE_LEFT       = 1u,
@@ -17,13 +19,14 @@ enum {
     WORLD_PLANE_MASK_ALL   = WORLD_PLANE_MASK_BASE | (1u << WORLD_PLANE_FAR)
 };
 
+// The low four bits identify outside edges. Separate depth bits let
+// a strip-wide AND distinguish all-front, all-behind and mixed strips.
 enum {
     WORLD_BEHIND = 16,
     WORLD_FRONT = 1 << 9
 };
 
-/* Shift one T bit per comparison into the outcode. The FRONT bit
- * distinguishes an entirely visible strip from a near-plane crossing. */
+// Rotate the four comparison results into the low bits, preserving FRONT.
 static inline unsigned world_front_code(float x, float y, float w, float h)
 {
 #ifdef __sh__
@@ -68,9 +71,9 @@ static inline unsigned world_cut_code(float l, float r, float t, float b, float 
 #endif
 }
 
-/* The loader checks four-byte alignment of the base, corner offset
- * and stride in all layouts. Give the compiler the same guarantee here
- * so a flag read maps to one load, including under -ffreestanding. */
+// The loader checks four-byte alignment of the base, corner offset
+// and stride in all layouts. Give the compiler the same guarantee here
+// so a flag read maps to one load, including under -ffreestanding.
 static inline unsigned world_position_offset(const uint8_t *raw)
 {
     uint16_t flags;
@@ -93,10 +96,10 @@ static inline unsigned world_strip_code(const uint32_t *codes, const uint8_t *da
     return codes[world_position_offset(data) >> SHINE_CORNER_POS_SHIFT];
 }
 
-/* The loader checks a minimum length of three and a final EOL. On SH-4
- * use the baked offset divided by four as the byte offset of a code.
- * TST owns T across AND, SHLR2 and the load. AND the previous corner
- * while testing the current one, then consume the last after the loop. */
+// The loader checks a minimum length of three and a final EOL. On SH-4
+// use the baked offset divided by four as the byte offset of a code.
+// TST owns T across AND, SHLR2 and the load. AND the previous corner
+// while testing the current one, then consume the last after the loop.
 static inline __attribute__((always_inline)) const uint8_t *
 world_scan_strip(const uint8_t *data, unsigned stride, uint32_t eol,
                  const uint32_t *codes, unsigned *count, unsigned *result)
@@ -136,9 +139,9 @@ world_scan_strip(const uint8_t *data, unsigned stride, uint32_t eol,
     unsigned n = 2;
     uint32_t word;
     do {
-        /* All three little-endian layouts carry both position and EOL
-         * in the first aligned word. A common BEHIND bit also rejects
-         * a strip with no corners in front of the near plane. */
+        // All three little-endian layouts carry both position and EOL
+        // in the first aligned word. A common BEHIND bit also rejects
+        // a strip with no corners in front of the near plane.
         word = world_corner_word(data);
         common &= codes[(word & SHINE_CORNER_POS_MASK) >>
                         SHINE_CORNER_POS_SHIFT];
@@ -151,22 +154,27 @@ world_scan_strip(const uint8_t *data, unsigned stride, uint32_t eol,
     return data;
 }
 
+// The assembly returns these numeric values directly. INSIDE and WHOLE
+// both permit whole strips. Only INSIDE certifies every side plane.
 typedef enum {
     WORLD_VIS_OUTSIDE = 0,
     WORLD_VIS_NEAR    = 1,
     WORLD_VIS_FRONT   = 2,
     WORLD_VIS_INSIDE  = 3,
-    WORLD_VIS_WHOLE   = 4 /* front with center in view, no edge work required */
+    WORLD_VIS_WHOLE   = 4 // front with center in view, no edge work required
 } WorldFrustumClass;
 
+// pz is the box center's view depth. min_z bounds the front of a retained
+// box for path selection. Near crossings use the clip depth instead.
 typedef struct {
     WorldFrustumClass vis;
     float pz;
     float min_z;
 } FrustumHit;
 
-/* The portable classifier also defines the boundary decisions used by
- * the SH-4 path, including asymmetric frusta and grazing near boxes. */
+// Dotting the half-extents with the absolute plane normal gives the
+// box radius along that normal. Keep the rounding margins in sync with
+// world_cull_extents so grazing boxes take the checked projection path.
 static inline FrustumHit world_cull_bounds(shz_vec3_t p, shz_vec3_t e,
                                             const float planes[5][4])
 {
@@ -194,7 +202,7 @@ static inline FrustumHit world_cull_bounds(shz_vec3_t p, shz_vec3_t e,
         s4 + r34.y < -(1e-3f + r34.y * 0x1p-16f))
         return (FrustumHit){WORLD_VIS_OUTSIDE, p.z, 0.0f};
 
-    /* Check boxes grazing near_z so FTRV rounding cannot exceed 1 / near_z. */
+    // Check boxes grazing near_z so FTRV rounding cannot exceed 1 / near_z.
     float clear_z = s0 - r0;
     if (clear_z < 4e-3f + r0 * 0x1p-16f)
         return (FrustumHit){WORLD_VIS_NEAR, p.z, planes[WORLD_PLANE_NEAR][3]};
@@ -207,11 +215,10 @@ static inline FrustumHit world_cull_bounds(shz_vec3_t p, shz_vec3_t e,
 }
 
 #ifdef __sh__
-/* For baked extents the entire five-plane test fits in the FPU. Keep
- * the scaled center in FR3/FR1/FR0 and extents in FV4, with SH4ZAM's
- * Y,X,0,Z lane order for FIPR. Load the next plane in the same order,
- * using its spare word for the side slope. A crossing sets partial.
- * The reject margin includes 16 ppm of the projected radius. */
+// Keep the scaled center in FR3/FR1/FR0. FV4 holds half-extents in
+// SH4ZAM's Y/X/0/Z order. Load each normal in that order for FIPR.
+// The spare input lane lets the side slope travel with the normal.
+// A crossing sets partial. The reject margin includes 16 ppm of the projected radius.
 #define WORLD_SIDE(coord, negate)                                              \
     "fmov.s @%[p]+, fr9\n\t"                                                   \
     "fmov.s @%[p]+, fr8\n\t"                                                   \
@@ -242,9 +249,9 @@ world_cull_extents(const ShineWorldBlock *b, const float planes[6][4])
     const float *p = &planes[0][0];
     const void *src = b;
     unsigned vis, side, near_hit;
-    /* For a modest front block we send every corner even on a side
-     * crossing. A center inside all four sides proves no side can reject
-     * it. Keep exact classification for wall and close ground candidates. */
+    // For a modest front block we send every corner even on a side
+    // crossing. A center inside all four sides proves no side can reject
+    // it. Keep exact classification for wall and close ground candidates.
     unsigned partial = b->corner_mode >> 16;
     register float z __asm__("fr0");
     register float min_z __asm__("fr14");
@@ -274,7 +281,7 @@ world_cull_extents(const ShineWorldBlock *b, const float planes[6][4])
         "fmov.s @%[p]+, fr11\n\t"
         "fldi0 fr10\n\t"
         "fipr fv4, fv8\n\t"
-        "fmov.s @%[p]+, fr15\n\t" /* Near Z. */
+        "fmov.s @%[p]+, fr15\n\t" // Near Z.
         "fmov fr0, fr3\n\t"
         "fmov fr2, fr0\n\t"
         "fmov.s @%[k]+, fr12\n\t"

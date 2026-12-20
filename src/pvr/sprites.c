@@ -1,3 +1,5 @@
+// A hardware sprite saves two vertex packets. Fall back to a polygon
+// strip when the material or UVs would lose information in sprite mode.
 #include <shine/sprites.h>
 #include "draw.h"
 #include <shine/pvr/header.h>
@@ -5,9 +7,9 @@
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
 
-/* A native sprite emits 64 bytes of vertex data. It needs a 32-byte header
- * unless the active control words and tint match. PowerVR infers the fourth
- * corner's depth and UVs from the first three. */
+// A native sprite emits 64 bytes of vertex data. It needs a 32-byte header
+// unless the active control words and tint match. PowerVR infers the fourth
+// corner's depth and UVs from the first three.
 typedef struct {
     uint32_t flags;
     float ax, ay, az, bx, by, bz, cx;
@@ -15,13 +17,13 @@ typedef struct {
 
 typedef struct {
     float cy, cz, dx, dy;
-    uint32_t reserved, auv, buv, cuv;
+    uint32_t reserved, auv, buv, cuv; // The TA skips one word before the three UV pairs.
 } SpriteTail;
 
 _Static_assert(sizeof(SpriteHead) == 32 && sizeof(SpriteTail) == 32,
                "Each sprite packet fills a store queue");
 
-/* The TA takes just the high half of each UV float in sprite mode. */
+// The TA takes just the high half of each UV float in sprite mode.
 static inline bool fits_uv(float value)
 {
     uint32_t bits;
@@ -52,7 +54,7 @@ static inline void make_sprite_header(const ShineMaterial *material, uint32_t ou
     uint32_t tex = h[0] & SHINE_PCW_TEXTURE;
     out[0] = SHINE_PCW_SPRITE | SHINE_PCW_UV16_BIT |
              (h[0] & SHINE_PCW_LIST_MASK) | tex;
-    /* Hardware sprites are two-sided, flat-tinted, and use UV16 when textured. */
+    // Hardware sprites are two-sided, flat-tinted, and use UV16 when textured.
     out[1] = (h[1] & ~(SHINE_ISP_CULL_MASK | SHINE_ISP_GOURAUD |
                        SHINE_ISP_OFFSET | SHINE_ISP_UV16_BIT)) |
              (tex ? SHINE_ISP_UV16_BIT : 0u);
@@ -62,7 +64,7 @@ static inline void make_sprite_header(const ShineMaterial *material, uint32_t ou
 
 static inline void make_quad_header(const ShineMaterial *material, uint32_t out[4])
 {
-    /* Quad fallback keeps sprites two-sided and emits float UVs (UV32). */
+    // Quad fallback keeps sprites two-sided and emits float UVs (UV32).
     const uint32_t *h = material->header;
     out[0] = h[0] & ~SHINE_PCW_UV16_BIT;
     out[1] = h[1] & ~(SHINE_ISP_CULL_MASK | SHINE_ISP_UV16_BIT);
@@ -264,7 +266,7 @@ void shine_emit_particles(ShinePvr *r, const ShineParticles *batch)
         if (eye.z < view->near_z || p->radius <= 0)
             continue;
 
-        /* Test the full square before spending a reciprocal on the center. */
+        // Test the full square before spending a reciprocal on the center.
         float x = eye.x * view->focal_x, y = -eye.y * view->focal_y;
         float rx = p->radius * view->focal_x, ry = p->radius * view->focal_y;
         if (shz_fabsf(x) >= shz_fmaf(cx, eye.z, rx) ||

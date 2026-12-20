@@ -1,10 +1,10 @@
+// Opaque work runs immediately. One queue entry covers every deferred
+// list in a mixed draw. Each list replays those entries in submission order.
 #include "frame.h"
 #include <limits.h>
 #include <stdalign.h>
 #include <string.h>
 
-/* Opaque work goes straight to the TA. A mixed model, instanced batch or
- * multi-list stage needs just one queue entry regardless of block count. */
 #ifndef SHINE_MAX_DRAWS
 #define SHINE_MAX_DRAWS 512
 #endif
@@ -68,6 +68,8 @@ enum {
     CELL_REFS_PER_DRAW_SLOT = 32u
 };
 
+// Only DRAWING accepts submissions. A callback must leave the queue
+// intact while the renderer walks it or switches lists.
 typedef enum { IDLE, DRAWING, CALLBACK, FLUSHING } Phase;
 
 struct ShineFrame {
@@ -268,6 +270,7 @@ static ShineFrame *start_frame(ShineRenderer *r, const ShineView *view,
     if (!ok)
         return NULL;
 
+    // Stage preparation reserves zero for calls outside the frame API.
     uint32_t fid = ++next_frame_id;
     if (!fid)
         fid = ++next_frame_id;
@@ -348,6 +351,7 @@ static void submit(ShineFrame *f, const Draw *draw, ShineList list)
         shine_emit_shadow(&f->pvr, draw->shadow);
         break;
     case DRAW_PASS:
+        // Neither side can assume the other left a matching polygon header active.
         shine_pvr_invalidate(&f->pvr);
         f->phase = CALLBACK;
         draw->pass.submit(draw->pass.data);
@@ -372,6 +376,8 @@ static bool schedule(ShineFrame *f, Draw *draw)
 {
     ShineRenderer *r = f->owner;
     unsigned later = draw->lists & ~bit(SHINE_SOLID);
+    // Reserve the deferred part first. A full queue must reject the whole
+    // draw before any opaque packets reach the TA.
     if (later) {
         if (f->queued == r->max_draws)
             return fail_frame(f);
@@ -627,7 +633,6 @@ bool shine_frame_end(ShineFrame *f)
     return ok && !f->pvr.stats.rejected;
 }
 
-/* Default-renderer convenience wrappers */
 bool shine_end(void)
 {
     return shine_frame_end(&default_renderer.frame);

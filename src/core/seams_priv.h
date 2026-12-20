@@ -3,9 +3,10 @@
 
 #include <shine/seams.h>
 
-/* Shared directory entry format and byte-offset cache layout between
- * seams.c and pipeline.c. Each block has two offset words: position start,
- * normal start, and the next block's start at offset[2]. */
+// Each block supplies two indices into the sparse entry array.
+// Positions occupy [offset[0], offset[1]) and normals occupy [offset[1], offset[2]).
+// The next block's first index doubles as this block's end.
+// One final index closes the last block.
 enum {
     SHINE_SEAM_VERTEX_SHIFT  = 24u,
     SHINE_SEAM_SLOT_MASK     = 0x00ffffffu,

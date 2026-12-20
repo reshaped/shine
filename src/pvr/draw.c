@@ -1,8 +1,8 @@
+// Projection and clipping share one block of scratch space. Finish every
+// strip in the block before the next projection overwrites its points.
 #include "draw.h"
 #include <sh4zam/shz_mem.h>
 
-/* One block at a time owns the Store Queues and this scratchpad.
- * Under SHINE_OCRAM, shine_ocram_work comes from the shared declaration in draw.h. */
 #ifdef SHINE_OCRAM
 #define work shine_ocram_work
 #else
@@ -29,7 +29,7 @@ static inline bool emit_run(Renderer *r, const ShineMaterial *mat,
         return false;
     if (need_hdr)
         batch_bind(&b, r, mat);
-    /* A repeated first point restores the winding of an odd restart. */
+    // A repeated first point restores the winding of an odd restart.
     if (start & 1)
         batch_projected(&b, at(indices, start), SHINE_PVR_VERTEX);
     for (unsigned i = start; i + 1 < end; ++i)
@@ -41,6 +41,8 @@ static inline bool emit_run(Renderer *r, const ShineMaterial *mat,
     return true;
 }
 
+// Zero inverse depth marks a point behind the near plane. Send intact
+// runs as strips and clip only triangles with vertices on both sides.
 static bool clip_strip(Renderer *r, const ShineMaterial *mat,
                        const uint8_t *indices, unsigned n)
 {
@@ -115,6 +117,8 @@ static inline bool record_block_and_test_visibility(Renderer *r,
     return false;
 }
 
+// A dynamic mesh can arrive without going through the file loader.
+// Check every live index before writing the first packet.
 static bool valid_live_strips(const uint8_t *p, unsigned bytes, unsigned limit)
 {
     if (!p || !bytes)

@@ -5,8 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Fixed 640x480 32x32-pixel PowerVR2 tile grid helpers.
- * Requires 32-bit binary32 floats matching native uint32_t byte order. */
+// Fixed 640x480 32x32-pixel PowerVR2 tile grid helpers.
+// Requires 32-bit binary32 floats matching native uint32_t byte order.
 #ifdef __cplusplus
 static_assert(sizeof(float) == sizeof(uint32_t) && INT_MAX >= 0x40000000,
               "tiles.h requires binary32 floats and >= 32-bit int");
@@ -15,6 +15,8 @@ _Static_assert(sizeof(float) == sizeof(uint32_t) && INT_MAX >= 0x40000000,
                "tiles.h requires binary32 floats and >= 32-bit int");
 #endif
 
+// A diagonal sweep bounds X+Y and X-Y. Its margin includes the padding
+// on both axes plus two pixels for rounding.
 enum {
     SHINE_PVR_TILE_SHIFT       = 5,
     SHINE_PVR_TILE_SIZE        = 1 << SHINE_PVR_TILE_SHIFT,
@@ -35,21 +37,21 @@ enum {
 
 #define SHINE_PVR_F32_ABS_MASK     0x7fffffffu
 #define SHINE_PVR_F32_SIGN_BIT     0x80000000u
-#define SHINE_PVR_SWEEP_LIMIT_BITS 0x47000000u /* |x| < 32768.0f */
-#define SHINE_PVR_COVER_LIMIT_BITS 0x4e800000u /* |x| < 2^30 */
+#define SHINE_PVR_SWEEP_LIMIT_BITS 0x47000000u // |x| < 32768.0f
+#define SHINE_PVR_COVER_LIMIT_BITS 0x4e800000u // |x| < 2^30
 
-/* One bit per 32x32 tile on a 640x480 target; bit 0 of rows[0] is top-left. */
+// One bit per 32x32 tile on a 640x480 target; bit 0 of rows[0] is top-left.
 typedef struct {
     unsigned rows[SHINE_PVR_TILES_Y];
 } ShinePvrTiles;
 
-/* Inclusive tile indices on the 20 x 15 grid. */
+// Inclusive tile indices on the 20 x 15 grid.
 typedef struct {
     int left, top, right, bottom;
 } ShinePvrRect;
 
-/* Screen-space bounds of a group of extrusions. The two diagonal axes
- * separate the empty corners of long sloping shadows from their sides. */
+// Screen-space bounds of a group of extrusions. The two diagonal axes
+// separate the empty corners of long sloping shadows from their sides.
 typedef struct {
     int left, top, right, bottom;
     int min_sum, max_sum, min_diff, max_diff;
@@ -66,9 +68,9 @@ static inline ShinePvrSweep shine_pvr_empty_sweep(void)
     return s;
 }
 
-/* Accumulate count 16-byte aligned records (float X/Y at offsets 0/4).
- * Seed *out from shine_pvr_empty_sweep() or a prior sweep.
- * Rejects null, zero, misaligned input, or |XY| >= 32768 without mutating *out. */
+// Accumulate count 16-byte aligned records (float X/Y at offsets 0/4).
+// Seed *out from shine_pvr_empty_sweep() or a prior sweep.
+// Rejects null, zero, misaligned input, or |XY| >= 32768 without mutating *out.
 static inline bool shine_pvr_extend_sweep(ShinePvrSweep *out, const void *points,
                                           unsigned count)
 {
@@ -107,8 +109,8 @@ static inline bool shine_pvr_extend_sweep(ShinePvrSweep *out, const void *points
     return true;
 }
 
-/* Overwrite two distinct non-null masks with the clipped padded tile rectangle,
- * split into hits and empty corners. Wholly clipped sweeps write empty masks. */
+// Overwrite two distinct non-null masks with the clipped padded tile rectangle,
+// split into hits and empty corners. Wholly clipped sweeps write empty masks.
 static inline void shine_pvr_sweep_tiles(const ShinePvrSweep *s,
                                          ShinePvrTiles *hits, ShinePvrTiles *corners)
 {
@@ -145,18 +147,18 @@ static inline void shine_pvr_sweep_tiles(const ShinePvrSweep *s,
     }
 }
 
-/* Overwrite *out with the padded tile rect for count 16-byte aligned records
- * (|X|, |Y| < 32768). Off-screen bounds saturate to the nearest edge.
- * Returns false without modifying *out on invalid input. */
+// Overwrite *out with the padded tile rect for count 16-byte aligned records
+// (|X|, |Y| < 32768). Off-screen bounds saturate to the nearest edge.
+// Returns false without modifying *out on invalid input.
 static inline bool shine_pvr_tile_bounds(ShinePvrRect *out, const void *points,
                                          unsigned count)
 {
     if (!out || !points || !count || ((uintptr_t)points & (SHINE_PVR_POINT_ALIGN - 1)))
         return false;
 
-    /* Nonnegative floats sort by their bits. Keeping the minima at or
-     * above zero sends every negative through the -32768 check. A positive
-     * outlier will be a maximum. These tests also catch both signs of NaN. */
+    // Nonnegative floats sort by their bits. Keeping the minima at or
+    // above zero sends every negative through the -32768 check. A positive
+    // outlier will be a maximum. These tests also catch both signs of NaN.
     const uint32_t neg_limit = SHINE_PVR_F32_SIGN_BIT | SHINE_PVR_SWEEP_LIMIT_BITS;
     int32_t left = INT32_MAX, top = INT32_MAX, right = 0, bottom = 0;
     const uint8_t *p = (const uint8_t *)__builtin_assume_aligned(points, SHINE_PVR_POINT_ALIGN);
@@ -200,7 +202,7 @@ static inline bool shine_pvr_tile_bounds(ShinePvrRect *out, const void *points,
     return true;
 }
 
-/* True for finite coordinates with |x| < 2^30 (safe for cover int casts). */
+// True for finite coordinates with |x| < 2^30 (safe for cover int casts).
 static inline bool shine_pvr_tile_coordinate(float x)
 {
     uint32_t bits;
@@ -208,9 +210,9 @@ static inline bool shine_pvr_tile_coordinate(float x)
     return (bits & SHINE_PVR_F32_ABS_MASK) < SHINE_PVR_COVER_LIMIT_BITS;
 }
 
-/* OR clipped covered tiles into initialized non-null *tiles. Truncates coords
- * toward zero before expanding by 2 px. Returns false without mutation on
- * invalid or inverted bounds; true even if clipped off screen. */
+// OR clipped covered tiles into initialized non-null *tiles. Truncates coords
+// toward zero before expanding by 2 px. Returns false without mutation on
+// invalid or inverted bounds; true even if clipped off screen.
 static inline bool shine_pvr_cover(ShinePvrTiles *tiles,
                                    float left, float top, float right, float bottom)
 {

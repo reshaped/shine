@@ -10,11 +10,11 @@
 #include <sh4zam/shz_xmtrx.h>
 #include <shine/transfer.h>
 
-/* Active XMTRX maps model space to +Z-forward view space.
- * Projection computes screen x = cx + scale_x * X/Z, y = cy + scale_y * Y/Z. */
+// Restrict MOVCA.L to complete, aligned output lines in cacheable P1 memory.
 #define SHINE_PROJECT_P1_BASE      0x80000000u
 #define SHINE_PROJECT_P1_AREA_MASK 0xe0000000u
 
+// The volume and lighting loops both look ahead 48 bytes. Lit points include normals.
 enum {
     SHINE_PROJECT_CACHE_LINE   = 32u,
     SHINE_VOLUME_IN_FLOATS     = 3u,
@@ -24,16 +24,19 @@ enum {
     SHINE_LIT_PREFETCH_PTS     = 2u
 };
 
+// XMTRX maps model space to view space with +Z forward.
+// Screen coordinates are cx + scale_x * X/Z and cy + scale_y * Y/Z.
 typedef struct {
     float scale_x, scale_y, cx, cy;
 } ShineProjection;
 
+// Clipping uses view Z. The TA takes 1/Z, so nearer points have larger depth values.
 typedef struct {
     float x, y, z, inverse_z;
 } ShinePoint;
 
-/* Projected position scratchpad entry (16 bytes; 128 entries = 2 KiB).
- * Lane order (x/y/inv_z/z) differs from ShinePoint (x/y/z/inverse_z). */
+// Projected position scratchpad entry (16 bytes; 128 entries = 2 KiB).
+// Lane order (x/y/inv_z/z) differs from ShinePoint (x/y/z/inverse_z).
 typedef struct {
     float x, y, inv_z, z;
 } ShineScreenPos;
@@ -48,8 +51,8 @@ _Static_assert(sizeof(ShineScreenPos) == SHINE_VOLUME_RECORD_FLOATS * sizeof(flo
                "ShineScreenPos layout must match volume projection lanes");
 #endif
 
-/* Project a view-space point with nonzero finite p.z. Matches the caller's
- * choice of FMAC or separate multiply-add at shared edges. out->z keeps p.z. */
+// Project a view-space point with nonzero finite p.z. Matches the caller's
+// choice of FMAC or separate multiply-add at shared edges. out->z keeps p.z.
 static inline void shine_screen_point(const ShineProjection *screen,
                                       shz_vec3_t p, bool use_fmac, ShinePoint *out)
 {
@@ -67,8 +70,8 @@ static inline void shine_screen_point(const ShineProjection *screen,
     out->inverse_z = inverse_z;
 }
 
-/* Transform via XMTRX and project when p.z > near_z and p.z != 0.
- * Returns false without modifying *out otherwise. */
+// Transform via XMTRX and project when p.z > near_z and p.z != 0.
+// Returns false without modifying *out otherwise.
 static inline bool shine_project(const ShineProjection *screen,
                                  const float xyz[3], float near_z,
                                  bool use_fmac, ShinePoint *out)
@@ -80,8 +83,8 @@ static inline bool shine_project(const ShineProjection *screen,
     return true;
 }
 
-/* Project one volume vertex with finite positive min_z > 0. Clamps only the
- * divisor to min_z; lane 3 stores true view Z. Increments *clipped if p.z <= min_z. */
+// Project one volume vertex with finite positive min_z > 0. Clamps only the
+// divisor to min_z; lane 3 stores true view Z. Increments *clipped if p.z <= min_z.
 SHZ_FORCE_INLINE void shine_volume_point(const ShineProjection *screen,
     const float *vertices, float *output, float min_z, unsigned *clipped)
 {
@@ -100,7 +103,7 @@ SHZ_FORCE_INLINE void shine_volume_point(const ShineProjection *screen,
                  shz_opaquef(inv * y) + screen->cy, inv, p.z);
 }
 
-/* True when p starts on a cache-line boundary inside cacheable P1 memory. */
+// True when p starts on a cache-line boundary inside cacheable P1 memory.
 static inline bool shine_project_p1_aligned(const float *p)
 {
     const uintptr_t line_mask = SHINE_PROJECT_CACHE_LINE - 1u;
@@ -112,9 +115,9 @@ static inline bool shine_project_p1_aligned(const float *p)
 #endif
 }
 
-/* Project count packed XYZ triples into disjoint 32-byte-aligned output.
- * Each 4-float output holds (x/y/inv_z/true_z). Requires finite min_z > 0.
- * Pairs points so the next FTRV overlaps the active reciprocal latency. */
+// Project count packed XYZ triples into disjoint 32-byte-aligned output.
+// Each 4-float output holds (x/y/inv_z/true_z). Requires finite min_z > 0.
+// Pairs points so the next FTRV overlaps the active reciprocal latency.
 static inline unsigned shine_project_volume(const ShineProjection *screen,
     const float *vertices, float *output, unsigned count, float min_z)
 {
@@ -159,8 +162,8 @@ static inline unsigned shine_project_volume(const ShineProjection *screen,
     return clipped;
 }
 
-/* Project points on either side of the eye when p.z != 0.
- * Returns false without modifying *out when p.z == 0. */
+// Project points on either side of the eye when p.z != 0.
+// Returns false without modifying *out when p.z == 0.
 static inline bool shine_project_depth(const ShineProjection *screen,
                                        const float xyz[3], bool use_fmac,
                                        ShinePoint *out)
@@ -172,8 +175,8 @@ static inline bool shine_project_depth(const ShineProjection *screen,
     return true;
 }
 
-/* Fold a view-space directional light into model space via XMTRX transpose.
- * Returns scaled model-space direction in XYZ and ambient floor in W. */
+// Fold a view-space directional light into model space via XMTRX transpose.
+// Returns scaled model-space direction in XYZ and ambient floor in W.
 static inline shz_vec4_t shine_model_light(shz_vec3_t light, float scale,
                                           float ambient)
 {
@@ -181,8 +184,8 @@ static inline shz_vec4_t shine_model_light(shz_vec3_t light, float scale,
     return shz_vec3_vec4(shz_vec3_scale(direction, scale), ambient);
 }
 
-/* Evaluate max(ambient, dot(normal, light.xyz) + ambient) for a model normal.
- * Does not normalize normal or clamp the upper intensity bound. */
+// Evaluate max(ambient, dot(normal, light.xyz) + ambient) for a model normal.
+// Does not normalize normal or clamp the upper intensity bound.
 static inline float shine_diffuse(shz_vec4_t light, const float normal[3])
 {
     shz_vec3_t n = shine_load3(normal);
@@ -190,10 +193,10 @@ static inline float shine_diffuse(shz_vec4_t light, const float normal[3])
     return value > light.w ? value : light.w;
 }
 
-/* Packed XYZ to screen x/y, reciprocal depth and unit intensity. Keep
- * signed depth on both sides of the eye for clipping and count z <= 1.
- * The client defines the reciprocal to store at exactly zero. Input and
- * output must be disjoint. A pair of points fills exactly one cache line. */
+// Packed XYZ to screen x/y, reciprocal depth and unit intensity. Keep
+// signed depth on both sides of the eye for clipping and count z <= 1.
+// The client defines the reciprocal to store at exactly zero. Input and
+// output must be disjoint. A pair of points fills exactly one cache line.
 static inline unsigned shine_project_unlit(const ShineProjection *screen,
     const float *vertices, float *output, unsigned count, float zero_inverse)
 {
@@ -209,8 +212,8 @@ static inline unsigned shine_project_unlit(const ShineProjection *screen,
     register float sy __asm__("fr13") = screen->scale_y;
     register float cx __asm__("fr14") = screen->cx;
     register float cy __asm__("fr15") = screen->cy;
-    /* FV8 and FV4 alternate. The odd tail joins the second projection
-     * without a speculative read or an allocation of a partial line. */
+    // FV8 and FV4 alternate. The odd tail joins the second projection
+    // without a speculative read or an allocation of a partial line.
     __asm__ volatile(
         "fldi1 fr3\n\t"
         "fldi0 fr2\n\t"
@@ -301,11 +304,11 @@ static inline unsigned shine_project_unlit(const ShineProjection *screen,
     return clipped;
 }
 
-/* Keep the model light and the complete projection in the two untouched
- * vectors. FV8 takes XYZ1 through XMTRX and FV0 evaluates the normal. Use
- * the same YXWZ lane order for FIPR as SH4ZAM's scalar dot product. Neither
- * path changes FPSCR, the matrix bank, or the caller's near-plane policy.
- * The final input is never prefetched past the end of its allocation. */
+// Keep the model light and the complete projection in the two untouched
+// vectors. FV8 takes XYZ1 through XMTRX and FV0 evaluates the normal. Use
+// the same YXWZ lane order for FIPR as SH4ZAM's scalar dot product. Neither
+// path changes FPSCR, the matrix bank, or the caller's near-plane policy.
+// The final input is never prefetched past the end of its allocation.
 #ifdef __sh__
 #define SHINE_JOINT_CONSTANTS()                                                \
     const float *ahead = vertices + 5;                                        \
@@ -393,16 +396,16 @@ static inline int shine_project_lit_unit(const ShineProjection *screen,
 }
 #endif
 
-/* A cel shader splits faces at zero intensity. Retain the unclamped light
- * value and view-space point so edge intersections can be projected exactly. */
+// A cel shader splits faces at zero intensity. Retain the unclamped light
+// value and view-space point so edge intersections can be projected exactly.
 typedef struct {
     int32_t lit;
     float sx, sy, ooz, intensity, x, y, z;
 } ShineCelPoint;
 
-/* Project XYZ/normal pairs into one 32-byte record per vertex. Return the
- * number at or behind z=1. Reject these vertices before consuming sx/sy/ooz.
- * Input and output are disjoint. Only full, aligned P1 records use MOVCA. */
+// Project XYZ/normal pairs into one 32-byte record per vertex. Return the
+// number at or behind z=1. Reject these vertices before consuming sx/sy/ooz.
+// Input and output are disjoint. Only full, aligned P1 records use MOVCA.
 static inline unsigned shine_project_cel(const ShineProjection *screen,
     shz_vec4_t light, const float *vertices, ShineCelPoint *output, unsigned count)
 {
@@ -459,9 +462,9 @@ static inline unsigned shine_project_cel(const ShineProjection *screen,
     return clipped;
 }
 
-/* One cache line per glossy point. The last pair keeps the transformed
- * normal for reflection mapping. Packed color streams alias the two
- * intensity words, never the screen coordinates. */
+// One cache line per glossy point. The last pair keeps the transformed
+// normal for reflection mapping. Packed color streams alias the two
+// intensity words, never the screen coordinates.
 typedef struct {
     float z, x, y, ooz;
     union { float inten; uint32_t diff_argb; };
@@ -469,10 +472,10 @@ typedef struct {
     float nx, ny;
 } ShineGlossPoint;
 
-/* Transform XYZ + normal records with the current XMTRX. Preserve the
- * view-space dot product and its signed seventeenth power for two-sided
- * shading. Return the number of vertices at or behind z = 1. The caller
- * selects the inverse depth for z = 0. Input and output must be disjoint. */
+// Transform XYZ + normal records with the current XMTRX. Preserve the
+// view-space dot product and its signed seventeenth power for two-sided
+// shading. Return the number of vertices at or behind z = 1. The caller
+// selects the inverse depth for z = 0. Input and output must be disjoint.
 static inline unsigned shine_project_gloss(const ShineProjection *screen,
     shz_vec3_t direction, const float *vertices, ShineGlossPoint *output,
     unsigned count, float zero_inverse)
@@ -485,7 +488,7 @@ static inline unsigned shine_project_gloss(const ShineProjection *screen,
     unsigned allocate = shine_project_p1_aligned((const float *)output);
     SHINE_JOINT_CONSTANTS();
     __asm__ volatile(
-        /* FV8 = XMTRX * position, FV0 = XMTRX * normal. */
+        // FV8 = XMTRX * position, FV0 = XMTRX * normal.
         "1: fmov.s @%[src]+, fr8\n\t"
         "fmov.s @%[src]+, fr9\n\t"
         "fmov.s @%[src]+, fr10\n\t"
@@ -502,7 +505,7 @@ static inline unsigned shine_project_gloss(const ShineProjection *screen,
         "2: add #32, %[dst]\n\t"
         "fmov.s fr1, @-%[dst]\n\t"
         "fmov.s fr0, @-%[dst]\n\t"
-        /* SH4ZAM dot product order Y, X, zero, Z. */
+        // SH4ZAM dot product order Y, X, zero, Z.
         "fmov fr2, fr3\n\t"
         "fmov fr0, fr2\n\t"
         "fmov fr1, fr0\n\t"
@@ -517,7 +520,7 @@ static inline unsigned shine_project_gloss(const ShineProjection *screen,
         "bt 4f\n\t"
         "add #24, %[ahead]\n\t"
         "pref @%[ahead]\n\t"
-        /* Interleave the x^17 dependency chain with projection. */
+        // Interleave the x^17 dependency chain with projection.
         "4: fmov fr3, fr11\n\t"
         "fmul fr11, fr11\n\t"
         "fmul fr12, fr8\n\t"
@@ -586,9 +589,9 @@ static inline unsigned shine_project_gloss(const ShineProjection *screen,
 #undef SHINE_JOINT_SCREEN
 #endif
 
-/* Project count <= INT_MAX XYZ/normal pairs into disjoint 32-byte output.
- * Each 4-float output holds (x/y/inv_z/intensity). Returns count with p.z <= near_z.
- * Returns -1 on p.z == 0 (discard output). */
+// Project count <= INT_MAX XYZ/normal pairs into disjoint 32-byte output.
+// Each 4-float output holds (x/y/inv_z/intensity). Returns count with p.z <= near_z.
+// Returns -1 on p.z == 0 (discard output).
 static inline int shine_project_lit(const ShineProjection *screen,
     shz_vec4_t light, const float *vertices, float *output,
     unsigned count, float near_z)

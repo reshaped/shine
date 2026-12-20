@@ -1,6 +1,6 @@
-/* Block projection, directional lighting, seam reuse, and near-plane clipping.
- * XMTRX holds the unscaled bound camera between blocks for AABB culling.
- * Vertex loops temporarily load focal-scaled projected_camera, then restore it. */
+// Block projection, directional lighting, seam reuse, and near-plane clipping.
+// XMTRX holds the unscaled bound camera between blocks for AABB culling.
+// Vertex loops temporarily load focal-scaled projected_camera, then restore it.
 #include "seams_priv.h"
 #include <shine/geometry.h>
 #include <sh4zam/shz_mem.h>
@@ -20,7 +20,7 @@ _Static_assert(sizeof(ShineProjected) == CACHE_LINE_BYTES,
 _Static_assert(sizeof(ShineWorkspace) <= OCRAM_BUDGET_BYTES,
                "block exceeds operand RAM");
 
-/* Read IEEE-754 bits directly so -ffast-math cannot assume finiteness. */
+// Read IEEE-754 bits directly so -ffast-math cannot assume finiteness.
 static inline bool finite_pos(const float *p)
 {
     uint32_t bits;
@@ -42,8 +42,8 @@ bool shine_pipeline_init(ShinePipeline *p, const ShineView *view)
     if (view->light_count == 1) {
         p->world_sun = shz_vec3_normalize_safe(view->lights[0].direction);
     } else if (view->light_count > 1) {
-        /* A row per direction evaluates four cosines with one FTRV.
-         * Three dot products then combine the contributions into RGB. */
+        // A row per direction evaluates four cosines with one FTRV.
+        // Three dot products then combine the contributions into RGB.
         shz_vec3_t dir[SHINE_MAX_LIGHTS] = {0}, rgb[SHINE_MAX_LIGHTS] = {0};
         for (unsigned i = 0; i < view->light_count; ++i) {
             dir[i] = shz_vec3_normalize_safe(view->lights[i].direction);
@@ -82,7 +82,7 @@ void shine_pipeline_bind(ShinePipeline *p, const ShineMesh *mesh,
     p->seams = NULL;
     p->cache = NULL;
 
-    /* Decode packed normal units in the lights, once per instance. */
+    // Decode packed normal units in the lights, once per instance.
     float scale = grid ? (1.0f / (float)SHINE_PACKED_NORMAL_SCALE) : 1.0f;
     if (view->light_count == 1) {
         shz_vec3_t sun = p->world_sun;
@@ -102,7 +102,7 @@ void shine_pipeline_bind(ShinePipeline *p, const ShineMesh *mesh,
         shz_xmtrx_store_4x4(&p->local_directions);
     }
 
-    /* Positions, bounds and cones all share the same mesh grid. */
+    // Positions, bounds and cones all share the same mesh grid.
     if (transform)
         shz_xmtrx_load_apply_4x4(&view->camera, transform);
     else
@@ -123,8 +123,8 @@ void shine_pipeline_bind(ShinePipeline *p, const ShineMesh *mesh,
     }
 }
 
-/* For M*x + t, scale both eye and plane distances by -det(M). This
- * removes the inverse and handles mirrored instances without a divide. */
+// For M*x + t, scale both eye and plane distances by -det(M). This
+// removes the inverse and handles mirrored instances without a divide.
 static shz_vec4_t model_eye(const shz_mat4x4_t *m)
 {
     shz_vec3_t x = m->left.xyz, y = m->up.xyz, z = m->forward.xyz;
@@ -141,6 +141,8 @@ static bool backfacing(const ShineBlock *block, shz_vec4_t eye)
     shz_vec3_t center = shz_vec3_scale(shz_vec3_add(lo, hi), 0.5f * eye.w);
     shz_vec3_t v = shz_vec3_sub(eye.xyz, center);
     shz_vec3_t axis = shz_vec3_init(block->axis[0], block->axis[1], block->axis[2]);
+    // A negative scale swaps the plane bounds. Reject only when the
+    // gap exceeds the worst deviation of any normal from the cone axis.
     float plane = eye.w > 0 ? block->plane_min : block->plane_max;
     float gap = plane * eye.w - shz_vec3_dot(v, axis);
     return gap > 0 && gap * gap > block->spread_squared * shz_vec3_magnitude_sqr(v);
@@ -154,8 +156,8 @@ static inline uint32_t tint(uint32_t argb, shz_vec3_t rgb)
     return (argb & ARGB_ALPHA_MASK) | (red << 16) | (green << 8) | blue;
 }
 
-/* Shared inputs are sparse and sorted by vertex. Culling can make any block
- * the first visitor to a shared slot. Cache regions are byte-addressed. */
+// Shared inputs are sparse and sorted by vertex. Culling can make any block
+// the first visitor to a shared slot. Cache regions are byte-addressed.
 typedef struct {
     const uint32_t *next, *end;
     uint8_t *valid;
@@ -217,8 +219,8 @@ SHZ_FORCE_INLINE shz_vec3_t shade(const ShinePipeline *p, const ShineVertex *v,
     return rgb;
 }
 
-/* Projection, UV decode and a single directional light share a source walk.
- * Multiple lights need XMTRX for normals, so only they revisit the block. */
+// Projection, UV decode and a single directional light share a source walk.
+// Multiple lights need XMTRX for normals, so only they revisit the block.
 SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace *work,
                                          const ShineVertex *v, const ShinePackedVertex *packed,
                                          const ShineGrid *grid, unsigned count,
@@ -337,7 +339,7 @@ SHZ_FORCE_INLINE ShineBlockResult project_vertices(const ShinePipeline *p, const
                    block->vertex_count, positions, normals, unlit, shared);
 }
 
-/* Isolate the stream cursors from the ordinary projection loop. */
+// Isolate the stream cursors from the ordinary projection loop.
 static SHZ_NO_INLINE ShineBlockResult project_shared(ShinePipeline *p, const ShineBlock *block,
                                                     const uint32_t *offset, bool unlit,
                                                     ShineWorkspace *work)
@@ -398,8 +400,8 @@ static uint32_t mix_color(uint32_t a, uint32_t b, float t)
     return result;
 }
 
-/* Walk a cut edge from back to front even when its neighboring triangles
- * visit it in opposite directions. */
+// Always interpolate from back to front. Adjacent triangles visit their
+// shared edge in opposite directions but need identical rounding at the cut.
 static void crossing_xy(const ShineView *view, const ShineProjected *back,
                         const ShineProjected *front, float fx, float fy,
                         ShineProjected *out)
@@ -445,6 +447,8 @@ static unsigned clip_triangle_xy(const ShineView *view,
     }
     if (n < 3)
         return 0;
+    // Clipping walks the perimeter. Swap the last pair so the second
+    // triangle in the strip keeps the first triangle's winding.
     if (n == 4) {
         const ShineProjected *tmp = clip->vertices[2];
         clip->vertices[2] = clip->vertices[3];

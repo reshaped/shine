@@ -474,7 +474,8 @@ def simplify_coplanar_walls(lit_by_mat, mat_infos):
                                          abs(nvb[3] - vb[3]) > 1e-4 or
                                          abs(nvb[4] - vb[4]) > 1e-4):
                             continue
-                        # Check third vertex coplanarity and affine UV prediction.
+                        # A shared edge can hide a change in texture scale.
+                        # The third vertex must also match the seed triangle's UV map and plane.
                         vc = nt[(nk + 2) % 3]
                         dx = vc[0] - origin[0]
                         dy = vc[1] - origin[1]
@@ -748,6 +749,8 @@ def _axial_footprint(pts):
 
 
 def stripify(tris, pos_map, preserve_order: bool = False):
+    # Positions can share projection work across a seam. A strip also
+    # shares UVs and baked color at its connecting edge, so compare all three.
     def key(v):
         pidx = pos_map[v[:3]]
         return (pidx, v[3], v[4], v[5])
@@ -895,6 +898,8 @@ def _emit_cell_blocks(tris, mid, mat_info, all_blocks, cell_bounds_ci, cell_list
     wlist = mat_info['list']
     preserve_order = (wlist == WLIST_TRANS)
 
+    # Group similar face directions to narrow the normal cone.
+    # Pool the smaller groups to avoid many short draws.
     if not preserve_order and not double_sided and len(tris) >= 36:
         groups = defaultdict(list)
         for t in tris:
@@ -935,6 +940,8 @@ def _emit_cell_blocks(tris, mid, mat_info, all_blocks, cell_bounds_ci, cell_list
             )
             has_alpha = any((v[5] >> 24) != 255 for st in strips for v in st)
             unique_colors = {v[5] for st in strips for v in st}
+            # RGB565 drops alpha. Indexing a small ARGB palette keeps
+            # all four channels while each corner still costs eight bytes.
             if not use_uv16:
                 corner_mode = CORNER_UV32
             elif has_alpha:
@@ -1121,6 +1128,8 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
             c_span = max(c_hi[0] - c_lo[0], c_hi[1] - c_lo[1], c_hi[2] - c_lo[2])
             cluster_step = max(1e-3, min(cell_size, c_span) / 6.0)
 
+            # Neighboring cells can switch detail independently. Cancel
+            # matching edges and pin the remaining boundary and material seams.
             pos_mids = defaultdict(set)
             locked_pos = set()
             for mid, ts in mid_map.items():
@@ -1183,6 +1192,8 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                                   int(math.floor(p[1] / cluster_step)),
                                   int(math.floor(p[2] / cluster_step)))
                             rep = cluster_rep[gk]
+                            # Keep each corner's UVs across texture seams,
+                            # even when its position and color now match the cluster.
                             mapped.append((rep[0], rep[1], rep[2], v[3], v[4], rep[5]))
                     p0, p1, p2 = mapped[0][:3], mapped[1][:3], mapped[2][:3]
                     if p0 == p1 or p1 == p2 or p2 == p0:
@@ -1197,6 +1208,7 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                     coarse_by_mid[mid].append(tuple(mapped))
                     kept += 1
 
+            # Store an extra cell only if it saves at least 15% of the triangles.
             if not (0 < kept <= int(0.85 * total_cell_tris)):
                 continue
             coarse_refs = ([], [], [])

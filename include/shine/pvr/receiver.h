@@ -4,7 +4,7 @@
 #include <shine/project.h>
 #include <shine/pvr/tiles.h>
 
-/* Fast-path depth bounds and rounding allowances for view-space receiver boxes. */
+// Fast-path depth bounds and rounding allowances for view-space receiver boxes.
 #define SHINE_RECEIVER_MIN_Z_EXCL    2.0f
 #define SHINE_RECEIVER_MAX_Z_RATIO   2.0f
 #define SHINE_RECEIVER_MAX_Z_INCL    1024.0f
@@ -12,13 +12,13 @@
 #define SHINE_RECEIVER_GUARD_PER_Z   0x1p-13f
 #define SHINE_RECEIVER_JOINT_REL_PAD 0x1p-20f
 
-/* View-space axis-aligned bounding box for one or more shadow-receiving joints. */
+// View-space axis-aligned bounding box for one or more shadow-receiving joints.
 typedef struct {
     shz_vec3_t low, high;
 } ShineReceiver;
 
-/* Transform a model-space box (center, half-extents) via active XMTRX into a
- * view-space ShineReceiver, padded for binary32 sum rounding. */
+// Transform a model-space box (center, half-extents) via active XMTRX into a
+// view-space ShineReceiver, padded for binary32 sum rounding.
 static inline ShineReceiver shine_pvr_receiver_joint(shz_vec3_t center,
                                                      shz_vec3_t half)
 {
@@ -34,8 +34,8 @@ static inline ShineReceiver shine_pvr_receiver_joint(shz_vec3_t center,
     return (ShineReceiver){shz_vec3_sub(p, radius), shz_vec3_add(p, radius)};
 }
 
-/* Union another joint into an initialized view-space ShineReceiver.
- * Seed *bounds from the first joint rather than zero-initializing. */
+// Union another joint into an initialized view-space ShineReceiver.
+// Seed *bounds from the first joint rather than zero-initializing.
 static inline void shine_pvr_receiver_extend(ShineReceiver *bounds,
                                               ShineReceiver joint)
 {
@@ -43,9 +43,9 @@ static inline void shine_pvr_receiver_extend(ShineReceiver *bounds,
     bounds->high = shz_vec3_maxv(bounds->high, joint.high);
 }
 
-/* Project a view-space receiver box and OR its tiles via shine_pvr_cover.
- * Returns false without modifying *tiles on out-of-range or invalid bounds,
- * asking the caller to cover emitted vertices instead. */
+// Project a view-space receiver box and OR its tiles via shine_pvr_cover.
+// Returns false without modifying *tiles on out-of-range or invalid bounds,
+// asking the caller to cover emitted vertices instead.
 static inline bool shine_pvr_receiver_cover(ShinePvrTiles *tiles,
     const ShineProjection *view, ShineReceiver bounds)
 {

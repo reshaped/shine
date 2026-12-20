@@ -324,6 +324,8 @@ def _quantize(data, fields, mipmaps, fmt=""):
         squared = (values - mean) ** 2
         error = (squared * weights[:, None]).sum(axis=0)
         axis = error.argmax()
+        # A mean can fall between encodable values. Pick the closest
+        # source block so the codebook contains valid packed texels.
         representative = ids[squared.sum(axis=1).argmin()]
         heappush(groups, (-error.sum(), representative, ids, axis, mean[axis]))
 
@@ -334,6 +336,8 @@ def _quantize(data, fields, mipmaps, fmt=""):
         add_group(ids[lower])
         add_group(ids[~lower])
 
+    # After splitting, another group's representative may be closer.
+    # Compare all centers, dropping the sample's squared length since it cancels.
     representatives = sorted(group[1] for group in groups)
     centers = points[representatives]
     lengths = (centers * centers).sum(axis=1)
@@ -377,6 +381,8 @@ def snap_uv16(value: float) -> float:
     bits = Struct("<I").unpack(Struct("<f").pack(float(value)))[0]
     exp = (bits >> 23) & 0xFF
     if exp != 0xFF:
+        # Round the upper half to nearest. On a tie the retained low
+        # bit supplies the carry only when the result would otherwise be odd.
         bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
     else:
         bits &= 0xFFFF0000
@@ -519,6 +525,7 @@ def encode_ex(path, format="rgb565", mipmaps=False, vq=False, warn_vq=False):
             else:
                 pixels = _twiddle(level, channels)
             if level.width == 1:
+                # The 1x1 mip occupies the last texel of the first 2x2 block.
                 data.extend(pixels * 3)
             data.extend(pixels)
 

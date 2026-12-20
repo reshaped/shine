@@ -5,8 +5,8 @@
 #include <stdint.h>
 #include <sh4zam/shz_xmtrx.h>
 
-/* Conservative screen-space triangle and view-space box culling helpers.
- * Bit-range checks rely on native binary32 floats via SHZ_CONVERT. */
+// Conservative screen-space triangle and view-space box culling helpers.
+// Bit-range checks rely on native binary32 floats via SHZ_CONVERT.
 #define SHINE_NEAR_FRONT_CLEAR_PX  4.0f
 #define SHINE_NEAR_Z_MIN           0x1p-8f
 #define SHINE_NEAR_Z_MAX           0x1p14f
@@ -18,6 +18,8 @@
 #define SHINE_BOX_GUARD_REL        0x1p-14f
 #define SHINE_BOX_PLANE_REL_PAD    0x1p-20f
 
+// A sign places the entire viewport on one side of a directed edge.
+// Opposite signs on two edges rule out overlap under either winding.
 enum {
     SHINE_EDGE_INCONCLUSIVE = 0u,
     SHINE_EDGE_POSITIVE     = 1u,
@@ -25,9 +27,9 @@ enum {
     SHINE_EDGE_BOTH_SIGNS   = SHINE_EDGE_POSITIVE | SHINE_EDGE_NEGATIVE
 };
 
-/* Signed separation from a screen edge, before perspective division.
- * Leave room for rounding when reconstructing and clipping a long edge
- * at Z = 1. Keep original front points at least four pixels outside. */
+// Signed separation from a screen edge, before perspective division.
+// Leave room for rounding when reconstructing and clipping a long edge
+// at Z = 1. Keep original front points at least four pixels outside.
 static inline bool shine_near_separated(float excess, float z)
 {
     float distance = excess * z;
@@ -40,9 +42,9 @@ static inline bool shine_near_separated(float excess, float z)
            distance > SHINE_NEAR_FRONT_CLEAR_PX * z;
 }
 
-/* Test a near-plane-crossing triangle in [0, 2*half_width] x [0, 2*half_height]
- * screen pixels with signed view Z in .z. True certifies separation; false is
- * conservative (no separator found). */
+// Test a near-plane-crossing triangle in [0, 2*half_width] x [0, 2*half_height]
+// screen pixels with signed view Z in .z. True certifies separation; false is
+// conservative (no separator found).
 static inline bool shine_near_triangle_outside(shz_vec3_t a, shz_vec3_t b,
     shz_vec3_t c, float half_width, float half_height)
 {
@@ -59,8 +61,8 @@ static inline bool shine_near_triangle_outside(shz_vec3_t a, shz_vec3_t b,
            shine_near_separated(sign * ((horizontal ? c.x : c.y) - edge), c.z);
 }
 
-/* Classify a centered 2D edge against [-half_width, +half_width] x
- * [-half_height, +half_height], returning SHINE_EDGE_* flags. */
+// Classify a centered 2D edge against [-half_width, +half_width] x
+// [-half_height, +half_height], returning SHINE_EDGE_* flags.
 static inline unsigned shine_edge_side(float ax, float ay, float bx, float by,
                                        float half_width, float half_height)
 {
@@ -73,9 +75,9 @@ static inline unsigned shine_edge_side(float ax, float ay, float bx, float by,
          : SHINE_EDGE_INCONCLUSIVE;
 }
 
-/* Test a 2D projected triangle (valid only when all corners have positive view
- * Z; do not pass uncorrected eye-crossing corners). Coords are centered at
- * (0, 0) with |x|, |y| < 2^60. True certifies the 2D triangle misses the view. */
+// Test a 2D projected triangle (valid only when all corners have positive view
+// Z; do not pass uncorrected eye-crossing corners). Coords are centered at
+// (0, 0) with |x|, |y| < 2^60. True certifies the 2D triangle misses the view.
 static inline bool shine_screen_triangle_outside(
     float ax, float ay, float bx, float by, float cx, float cy,
     float half_width, float half_height)
@@ -86,11 +88,10 @@ static inline bool shine_screen_triangle_outside(
     return sides == SHINE_EDGE_BOTH_SIGNS;
 }
 
-/* Per-view support radii for a set of world-space spheres. The rows of
- * the affine world-to-view matrix map a unit sphere into an ellipsoid.
- * For each opposing plane pair take the larger pulled-back normal length:
- * max(|a+b|, |a-b|)^2 = dot(a,a) + dot(b,b) + 2 |dot(a,b)|.
- * This remains conservative for shear and nonuniform camera scales. */
+// Shear and uneven camera scales turn a sphere into an ellipsoid.
+// Use the larger radius for each pair of opposing frustum planes.
+// Taking the absolute dot product covers both signs of the cross term.
+// max(|a+b|, |a-b|)^2 = |a|^2 + |b|^2 + 2 |dot(a,b)|.
 typedef struct {
     float sx, sy, hw, hh;
     float z_radius, x_radius, y_radius, near_z;
@@ -102,8 +103,8 @@ static inline float shine_plane_pair_radius(shz_vec3_t a, shz_vec3_t b)
     return shz_sqrtf(sum + 2.0f * shz_fabsf(shz_vec3_dot(a, b))) * (1.0f + 0x1p-16f);
 }
 
-/* Use the larger extent along each axis for an off-center view. The
- * supplied sphere must enclose the mesh including quantization error. */
+// Use the larger extent along each axis for an off-center view. The
+// supplied sphere must enclose the mesh including quantization error.
 static inline ShineSphereView shine_sphere_view(const shz_mat4x4_t *m,
     float scale_x, float scale_y, float half_width, float half_height, float near_z)
 {
@@ -121,7 +122,7 @@ static inline ShineSphereView shine_sphere_view(const shz_mat4x4_t *m,
     return v;
 }
 
-/* Center is already transformed. Radius is in the original world units. */
+// Center is already transformed. Radius is in the original world units.
 static inline bool shine_sphere_visible(const ShineSphereView *v,
                                          shz_vec3_t p, float radius)
 {
@@ -130,8 +131,8 @@ static inline bool shine_sphere_visible(const ShineSphereView *v,
              shz_fabsf(p.y) * v->sy > p.z * v->hh + radius * v->y_radius);
 }
 
-/* Radius of a transformed box along one screen edge's inward normal.
- * a, b and c are the three half axes in camera space. */
+// Radius of a transformed box along one screen edge's inward normal.
+// a, b and c are the three half axes in camera space.
 static inline float shine_edge_radius(float ax, float bx, float cx,
                                       float az, float bz, float cz,
                                       float scale, float half)
@@ -141,9 +142,9 @@ static inline float shine_edge_radius(float ax, float bx, float cx,
            shz_fabsf(half * cz + scale * cx);
 }
 
-/* Test camera-space center p and half-axes a, b, c against the view frustum.
- * Returns false only when a separating plane holds with rounding margin;
- * true means retained (not rejected). Nonpositive pixel_limit disables clamping. */
+// Test camera-space center p and half-axes a, b, c against the view frustum.
+// Returns false only when a separating plane holds with rounding margin;
+// true means retained (not rejected). Nonpositive pixel_limit disables clamping.
 SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
                                           shz_vec3_t b, shz_vec3_t c,
                                           float scale_x, float scale_y,
@@ -162,9 +163,9 @@ SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
         float rx = shz_fabsf(a.x) + shz_fabsf(b.x) + shz_fabsf(c.x);
         float ry = shz_fabsf(a.y) + shz_fabsf(b.y) + shz_fabsf(c.y);
         if (nearest <= SHINE_BOX_EYE_CUTOFF) {
-            /* Modifiers clamp the divisor at the eye. A crossing box can
-             * miss an edge even with its smallest lateral displacement
-             * divided by the greatest depth. Leave room for FTRV rounding. */
+            // Modifiers clamp the divisor at the eye. A crossing box can
+            // miss an edge even with its smallest lateral displacement
+            // divided by the greatest depth. Leave room for FTRV rounding.
             float guard = SHINE_BOX_GUARD_ABS +
                           (shz_fabsf(p.z) + depth) * SHINE_BOX_GUARD_REL;
             float far_z = p.z + depth + guard + SHINE_BOX_EYE_CUTOFF;
@@ -179,8 +180,8 @@ SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
             return true;
     }
 
-    /* A crossing box can have corners on both sides of the eye.
-     * Include a relative pad on each lateral plane for binary32 rounding. */
+    // A crossing box can have corners on both sides of the eye.
+    // Include a relative pad on each lateral plane for binary32 rounding.
     const float margin = shz_fabsf(p.z) + depth;
     const float pad_x = (shz_fabsf(x) + shz_fabsf(w) + margin) * SHINE_BOX_PLANE_REL_PAD;
     const float pad_y = (shz_fabsf(y) + shz_fabsf(h) + margin) * SHINE_BOX_PLANE_REL_PAD;
@@ -201,15 +202,16 @@ SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
     return true;
 }
 
+// Only OUTSIDE permits rejection. A BOUNDED box can still straddle a viewport edge.
 typedef enum {
-    SHINE_BOX_OUTSIDE, /* Certified outside the frustum. */
-    SHINE_BOX_PARTIAL, /* Retained; may intersect or clip. */
-    SHINE_BOX_INSIDE,  /* Certified inside viewport with 1 px inset beyond inside_z. */
-    SHINE_BOX_BOUNDED  /* Retained beyond 2*inside_z with span below half pixel_limit. */
+    SHINE_BOX_OUTSIDE, // Certified outside the frustum.
+    SHINE_BOX_PARTIAL, // Retained; may intersect or clip.
+    SHINE_BOX_INSIDE,  // Certified inside viewport with 1 px inset beyond inside_z.
+    SHINE_BOX_BOUNDED  // Retained beyond 2*inside_z with span below half pixel_limit.
 } ShineBoxClass;
 
-/* Classify a model-space oriented box using the active affine object-to-view
- * XMTRX (+Z forward). Nonpositive inside_z or pixel_limit disables that test. */
+// Classify a model-space oriented box using the active affine object-to-view
+// XMTRX (+Z forward). Nonpositive inside_z or pixel_limit disables that test.
 SHZ_FORCE_INLINE ShineBoxClass shine_oriented_box_classify(
     shz_vec3_t center, shz_vec3_t axis_x, shz_vec3_t axis_y, shz_vec3_t axis_z,
     float scale_x, float scale_y,
@@ -231,8 +233,8 @@ SHZ_FORCE_INLINE ShineBoxClass shine_oriented_box_classify(
     if (inside_z <= 0)
         return SHINE_BOX_PARTIAL;
 
-    /* Bound both projected extents at the nearest depth. Leave room for
-     * rounding the center and axes separately in FTRV. */
+    // Bound both projected extents at the nearest depth. Leave room for
+    // rounding the center and axes separately in FTRV.
     const float depth = shz_fabsf(a.z) + shz_fabsf(b.z) + shz_fabsf(c.z);
     const float guard = SHINE_BOX_GUARD_ABS + (p.z + depth) * SHINE_BOX_GUARD_REL;
     const float near_z = p.z - depth - guard;
@@ -252,7 +254,7 @@ SHZ_FORCE_INLINE ShineBoxClass shine_oriented_box_classify(
     return SHINE_BOX_PARTIAL;
 }
 
-/* Compute an enclosing midpoint and half-extent for finite ordered [lo, hi]. */
+// Compute an enclosing midpoint and half-extent for finite ordered [lo, hi].
 SHZ_FORCE_INLINE void shine_axis_enclose(float lo, float hi,
                                          float *mid, float *half)
 {
@@ -262,7 +264,7 @@ SHZ_FORCE_INLINE void shine_axis_enclose(float lo, float hi,
     *half = r + (shz_fabsf(lo) + shz_fabsf(hi)) * 0x1p-23f;
 }
 
-/* Classify finite ordered model-space AABB [low, high] using active XMTRX. */
+// Classify finite ordered model-space AABB [low, high] using active XMTRX.
 SHZ_FORCE_INLINE ShineBoxClass shine_box_classify(
     const float low[3], const float high[3], float scale_x, float scale_y,
     float half_width, float half_height, float pixel_limit, float inside_z)
@@ -278,7 +280,7 @@ SHZ_FORCE_INLINE ShineBoxClass shine_box_classify(
         pixel_limit, inside_z);
 }
 
-/* Return true when the box is not certified outside the frustum. */
+// Return true when the box is not certified outside the frustum.
 SHZ_FORCE_INLINE bool shine_box_test(const float low[3], const float high[3],
                                     float scale_x, float scale_y,
                                     float half_width, float half_height,
@@ -288,9 +290,9 @@ SHZ_FORCE_INLINE bool shine_box_test(const float low[3], const float high[3],
                               half_height, pixel_limit, 0) != SHINE_BOX_OUTSIDE;
 }
 
-/* XMTRX holds the affine object-to-camera transform, with positive Z in
- * front. Scale converts x/z and y/z to pixels from the viewport center.
- * Returns true when not rejected, leaving XMTRX intact. */
+// XMTRX holds the affine object-to-camera transform, with positive Z in
+// front. Scale converts x/z and y/z to pixels from the viewport center.
+// Returns true when not rejected, leaving XMTRX intact.
 static inline bool shine_box_visible(const float low[3], const float high[3],
                                      float scale_x, float scale_y,
                                      float half_width, float half_height)

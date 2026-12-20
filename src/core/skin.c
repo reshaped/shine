@@ -1,3 +1,5 @@
+// Group influences by bone to keep one pose matrix in XMTRX across vertices.
+// The output stays in bind order so every view can reuse the original strips.
 #include <shine/skin.h>
 #include <shine/transfer.h>
 #include <sh4zam/shz_xmtrx.h>
@@ -9,8 +11,8 @@ typedef struct {
     uint32_t end[PHASE_COUNT];
 } BoneRun;
 
-/* After the runs come the blend factors, their vertex indices and the rigid
- * indices. RIGID counts into its own stream. FIRST, ADD and LAST share one. */
+// After the runs come the blend factors, their vertex indices and the rigid
+// indices. RIGID counts into its own stream. FIRST, ADD and LAST share one.
 struct ShineSkin {
     uint32_t bones;
     BoneRun runs[];
@@ -54,8 +56,8 @@ size_t shine_skin_size(const ShineWeights *weights, size_t count)
     return measure(weights, count, &layout);
 }
 
-/* The lowest bone starts a sum and the highest finishes it. Break ties by
- * slot so repeated indices work even when they all name the same bone. */
+// The lowest bone starts a sum and the highest finishes it. Break ties by
+// slot so repeated indices work even when they all name the same bone.
 static void group(BoneRun *runs, const ShineWeights *weights, size_t count,
                   float *factors, uint16_t *blended, uint16_t *rigid)
 {
@@ -109,8 +111,8 @@ const ShineSkin *shine_skin_prepare(void *storage, size_t bytes,
         skin->runs[b] = (BoneRun){0};
     group(skin->runs, weights, count, NULL, NULL, NULL);
 
-    /* Turn each count into a write cursor. Filling the streams advances
-     * the cursors to their final positions. */
+    // Turn each count into a write cursor. Filling the streams advances
+    // the cursors to their final positions.
     unsigned rigid = 0, blended = 0;
     for (unsigned b = 0; b < layout.bones; ++b) {
         for (unsigned phase = RIGID; phase <= LAST; ++phase) {
@@ -126,7 +128,7 @@ const ShineSkin *shine_skin_prepare(void *storage, size_t bytes,
     return skin;
 }
 
-/* Base transfers on whole-struct offsets to avoid stepping past scalar members. */
+// Base transfers on whole-struct offsets to avoid stepping past scalar members.
 static inline const void *vertex_field(const ShineVertex *v, size_t offset)
 {
     return (const uint8_t *)v + offset;
@@ -137,8 +139,8 @@ static inline void *vertex_field_mut(ShineVertex *v, size_t offset)
     return (uint8_t *)v + offset;
 }
 
-/* Each loop supplies a constant phase. Only the last contribution needs
- * to normalize the sum. If the normals cancel, keep that bone's normal. */
+// Each loop supplies a constant phase. Only the last contribution needs
+// to normalize the sum. If the normals cancel, keep that bone's normal.
 SHZ_FORCE_INLINE void transform(const ShineVertex *src, ShineVertex *dst,
                                 float weight, enum Phase phase)
 {

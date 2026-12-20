@@ -56,6 +56,8 @@ def half_extent(low, high):
     lo, hi = _f32(low), _f32(high)
     if not math.isfinite(lo) or not math.isfinite(hi) or lo > hi:
         raise ValueError('invalid SHNW bounds')
+    # Rounding the center can move it closer to one endpoint.
+    # Measure both distances from the center the SH-4 will actually use.
     center = _f32((lo + hi) * .5)
     extent = _f32(max(hi - center, center - lo))
     return _f32(extent * (1.0 + 2**-21))
@@ -73,6 +75,8 @@ def encode(blocks, materials, cells, pack_uv16):
         if len(b['low']) != 3 or len(b['high']) != 3 or len(b['axis']) != 3:
             raise ValueError(f'block {i} requires 3-component bounds and axis')
 
+    # Cell starts count 16-bit references. The file header and block
+    # directory use byte offsets from the beginning of the blob.
     refs = []
     spans = bytearray()
     for lists, variant, tag in cells:
@@ -146,6 +150,8 @@ def encode(blocks, materials, cells, pack_uv16):
                                        any(c[0] != i << CORNER_POS_SHIFT
                                            for i, c in enumerate(corner_list))):
             raise ValueError('linear block requires consecutive positions')
+        # Corners address projected 16-byte records. The packed XYZ triples
+        # in the file occupy only 12 bytes each.
         pos_limit = len(positions) << CORNER_POS_SHIFT
         palette = {}
         strip_len = 0

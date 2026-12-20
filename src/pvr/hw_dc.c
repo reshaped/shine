@@ -1,12 +1,12 @@
-/* Dreamcast PowerVR2 CLX2 / Holly display, TA, Ch2 DMA, and VRAM driver.
- *
- * TA bank-switch ordering in arm_ta_bank() and render-start handoff in
- * try_start_core_locked() derive from KallistiOS (pvr_buffers.c, pvr_irq.c,
- * pvr_misc.c; BSD 3-clause KOS License; see THIRD_PARTY_NOTICES). */
+// Dreamcast PowerVR2 CLX2 / Holly display, TA, Ch2 DMA, and VRAM driver.
+//
+// TA bank-switch ordering in arm_ta_bank() and render-start handoff in
+// try_start_core_locked() derive from KallistiOS (pvr_buffers.c, pvr_irq.c,
+// pvr_misc.c; BSD 3-clause KOS License; see THIRD_PARTY_NOTICES).
 #include <shine/dc_hw.h>
 #include <shine/pvr/sq.h>
 
-/* PowerVR2 CLX2 / Holly ASIC register offsets (from 0xA05F8000). */
+// PowerVR2 CLX2 / Holly ASIC register offsets (from 0xA05F8000).
 #define PVR_CHIP_ID          0x000u
 #define PVR_CHIP_REVISION    0x004u
 #define PVR_SOFT_RESET       0x008u
@@ -68,7 +68,7 @@
 #define PVR_TA_NEXT_OPB_INIT 0x164u
 #define PVR_FOG_TABLE        0x200u
 
-/* Holly System Bus offsets (from 0xA05F6800). */
+// Holly System Bus offsets (from 0xA05F6800).
 #define SB_C2DSTAT           0x000u
 #define SB_C2DLEN            0x004u
 #define SB_C2DST             0x008u
@@ -83,7 +83,7 @@
 #define SB_IML6EXT           0x134u
 #define SB_IML6ERR           0x138u
 
-/* Holly IRQ masks. */
+// Holly IRQ masks.
 #define IRQ_RENDER_END_VIDEO 0x000001u
 #define IRQ_RENDER_END_ISP   0x000002u
 #define IRQ_RENDER_END_TSP   0x000004u
@@ -109,7 +109,7 @@
 #define IRQ_LEVEL6_ERROR                                                       \
     (IRQ_ERR_STRIP_OVERRUN | IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW)
 
-/* Reset & control bits (CLX2 SOFTRESET: bit 0 = TA, bit 1 = ISP/TSP). */
+// Reset & control bits (CLX2 SOFTRESET: bit 0 = TA, bit 1 = ISP/TSP).
 #define RESET_TA             0x01u
 #define RESET_RENDERER       0x02u
 #define INIT_LISTS           0x80000000u
@@ -135,8 +135,8 @@
 #define TA_POLYGON_INPUT     0x10000000u
 #define TA_TEX64_INPUT       0x11000000u
 
-/* Lower 4 MiB pairs Chip 0 (TA1 + FB0) and Chip 1 (TA0 + FB1).
- * CORE stays isolated from TA binning and scanout; upper 4 MiB holds textures. */
+// Lower 4 MiB pairs Chip 0 (TA1 + FB0) and Chip 1 (TA0 + FB1).
+// CORE stays isolated from TA binning and scanout; upper 4 MiB holds textures.
 #define VRAM_CHIP1_32        0x00400000u
 #define VRAM_CHIP_BUDGET_32  0x00200000u
 #define VRAM_TEX64_BASE      0x00400000u
@@ -146,12 +146,15 @@
 #define ISP_SPARE_BYTES      256u
 #define BG_PACKET_WORDS      15u
 #define BG_COPY_WORDS        48u
+// Three deferred lists need one DMA job each. Translucent modifiers
+// can add a header, up to TM_MAX_SPANS bodies and a terminator.
+// Leave one slot empty to distinguish full from empty. The wrap mask needs a power of two.
 #define DMA_QUEUE_CAP        32u
 #define TM_MAX_SPANS         12u
 #define TM_MASK_ROWS         15u
 #define TM_MASK_ROW_ALL      0x000fffffu
 
-/* No single scene render takes this many vertical blanks; one that has is hung. */
+// No single scene render takes this many vertical blanks; one that has is hung.
 #define RENDER_HANG_BLANKS   10u
 
 enum {
@@ -204,7 +207,7 @@ typedef struct {
     uint32_t bytes;
 } SharedModSpan;
 
-/* Texture VRAM allocator pools (up to 2048 blocks and 256 Small-VQ pages). */
+// Texture VRAM allocator pools (up to 2048 blocks and 256 Small-VQ pages).
 #define VRAM_MAX_BLOCKS 2048u
 #define VRAM_MAX_VQ_PAGES 256u
 #define VQ_PAGE_CODEBOOK 0x800u
@@ -335,8 +338,8 @@ static __attribute__((noipa)) void hw_enable_ocram_p2(void)
     uint32_t cur = SH4_CCR;
     if ((cur & (1u << 5)) && !(cur & (1u << 7)))
         return;
-    /* Keep existing CCR policy bits; clear OIX and set ORA in one
-     * register-only sequence so no stack traffic runs mid-transition. */
+    // Keep existing CCR policy bits; clear OIX and set ORA in one
+    // register-only sequence so no stack traffic runs mid-transition.
     uint32_t ccr_new = (cur & ~(1u << 7)) | (1u << 5);
     volatile uint32_t *ccr_reg = (volatile uint32_t *)0xff00001cu;
     uint32_t tag_ptr = 0xf4000000u;
@@ -446,7 +449,7 @@ static __attribute__((noipa)) bool hw_set_aica_cable_p2(uint32_t cable_bits)
             was_active[ch] = 1u;
         }
     }
-    /* Wait for SH-4/G2/AICA FIFOs to drain before PIO to AICA_VIDEO_REG. */
+    // Wait for SH-4/G2/AICA FIFOs to drain before PIO to AICA_VIDEO_REG.
     bool ok = hw_g2_fifo_wait();
     if (ok) {
         uint32_t val = AICA_VIDEO_REG;
@@ -525,7 +528,7 @@ static bool hw_dma2_stop(void)
     return quiet;
 }
 
-#else /* !__sh__ (Host mock silicon for unit tests) */
+#else // !__sh__ (Host mock silicon for unit tests)
 
 #define MOCK_OP_SINK_WORDS 16384u
 static uint32_t mock_pvr[0x2000u / 4u];
@@ -668,21 +671,21 @@ static struct {
     volatile int8_t inflight_ta_bank;
     volatile int8_t render_ta_bank;
 
-    /* 2-FB chip-isolated display ring. */
+    // 2-FB chip-isolated display ring.
     volatile uint8_t display_fb;
     uint8_t next_fb_hint;
     volatile int8_t render_fb;
     volatile uint8_t ready_q[2];
     volatile uint8_t ready_count;
 
-    /* Elastic VSync counters. */
+    // Elastic VSync counters.
     volatile uint32_t vblank_count;
     volatile uint32_t flip_vblank_count;
     uint32_t last_flip_vblank;
     uint32_t vsync_interval;
     uint32_t field_toggle;
 
-    /* Deferred list buffers (OM, TP, TM, PT). */
+    // Deferred list buffers (OM, TP, TM, PT).
     uint32_t *list_base[SHINE_HW_LIST_COUNT];
     uint32_t *list_cur[SHINE_HW_LIST_COUNT];
     uint32_t list_cap[SHINE_HW_LIST_COUNT];
@@ -697,7 +700,7 @@ static struct {
     volatile bool scene_rejected;
     volatile bool texture_render;
 
-    /* Ch2 DMA ring & zero-copy OM->TM shared modifier spans. */
+    // Ch2 DMA ring & zero-copy OM->TM shared modifier spans.
     DmaJob dma_q[DMA_QUEUE_CAP];
     volatile uint8_t dma_head;
     volatile uint8_t dma_tail;
@@ -708,18 +711,18 @@ static struct {
     bool scene_tm_mask_set;
     uint32_t scene_tm_rows[TM_MASK_ROWS];
 
-    /* Background plane (3 Gouraud vertices). */
+    // Background plane (3 Gouraud vertices).
     uint32_t bg_packet[BG_PACKET_WORDS];
     uint32_t bg_depth_bits;
 
-    /* Timing & telemetry. */
+    // Timing & telemetry.
     volatile uint32_t ta_start_tcnt;
     volatile uint32_t ta_done;
     volatile uint32_t dma_start_tcnt;
     volatile uint32_t render_start_tcnt;
-    volatile bool ta_dirty; /* an overflow left the TA needing a reset */
-    volatile uint32_t render_start_blank; /* vblank_count as CORE started */
-    volatile uint8_t scene_bank; /* TA bank of the scene submitted last */
+    volatile bool ta_dirty; // an overflow left the TA needing a reset
+    volatile uint32_t render_start_blank; // vblank_count as CORE started
+    volatile uint8_t scene_bank; // TA bank of the scene submitted last
     volatile uint32_t submitted_serial;
     volatile uint32_t bank_serial[2];
     volatile uint32_t fb_serial[2];
@@ -727,7 +730,7 @@ static struct {
     volatile ShineHwFlip last_flip;
     volatile ShineHwStats stats;
 
-    /* Callbacks. */
+    // Callbacks.
     ShineHwCallback vsync_cb;
     void *vsync_arg;
     ShineHwCallback hsync_cb;
@@ -737,7 +740,7 @@ static struct {
     ShineHwCallback wait_cb;
     void *wait_arg;
 
-    /* 64-bit Texture VRAM allocator state. */
+    // 64-bit Texture VRAM allocator state.
     VramBlock blocks[VRAM_MAX_BLOCKS];
     int16_t head_block;
     VqPage vq_pages[VRAM_MAX_VQ_PAGES];
@@ -767,7 +770,7 @@ static inline uint32_t hw_tmu0_now(void)
 #endif
 }
 
-/* Bound waits by VBlanks, SH-4 TMU0 ticks, or an iteration cap. */
+// Bound waits by VBlanks, SH-4 TMU0 ticks, or an iteration cap.
 static inline bool hw_wait_expired(uint32_t start_blank, uint32_t max_blanks,
                                    uint32_t start_tmu, uint32_t *guard)
 {
@@ -800,7 +803,7 @@ static bool hw_wait_scanline_zero(bool has_sync_status)
 #ifdef __sh__
     if (!has_sync_status)
         return true;
-    /* Bound each phase to ~40 ms on SH-4 TMU0 (781.25 kHz). */
+    // Bound each phase to ~40 ms on SH-4 TMU0 (781.25 kHz).
     uint32_t t0 = hw_tmu0_now();
     uint32_t guard = 0u;
     while (!(pvr_read(PVR_SYNC_STATUS) & SYNC_LINE_MASK)) {
@@ -859,7 +862,7 @@ ShineHwCable shine_hw_detect_cable(void)
 {
 #ifdef __sh__
     uint32_t sr = hw_irq_save();
-    /* Set Port A pins 8 and 9 to input (pull-up off) and sample cable pins. */
+    // Set Port A pins 8 and 9 to input (pull-up off) and sample cable pins.
     SH4_PCTRA = (SH4_PCTRA & 0xfff0ffffu) | 0x000a0000u;
     (void)SH4_PCTRA;
     __asm__ volatile(".rept 8\n\tnop\n\t.endr" : : : "memory");
@@ -903,14 +906,15 @@ static inline uint32_t align_up(uint32_t v, uint32_t a)
     return (v + (a - 1u)) & ~(a - 1u);
 }
 
-/* The Y scaler needs consecutive tiles down each column, even for the
- * 0x401 interlace filter. TA object lists always use row-major tile IDs. */
+// The Y scaler needs consecutive tiles down each column, even for the
+// 0x401 interlace filter. TA object lists always use row-major tile IDs.
 static inline bool regions_by_column(void)
 {
     return g_hw.scaler_ctrl != SCALER_UNITY;
 }
 
-/* Write region array for `bank` in VIEW_32BIT VRAM. */
+// i selects the next region to render. tile selects its object pointers.
+// Only the final region in traversal order may carry REGION_LAST_ENTRY.
 static void write_region_array(uint32_t bank_idx)
 {
     const TaBank *bank = &g_hw.ta_bank[bank_idx];
@@ -920,7 +924,7 @@ static void write_region_array(uint32_t bank_idx)
     if (!tiles)
         return;
 
-    /* All 5 lists get 16-word (64-byte) OPB blocks per tile (code 2). */
+    // All 5 lists get 16-word (64-byte) OPB blocks per tile (code 2).
     const uint32_t stride = 16u * 4u;
     uint32_t op_start = bank->ol_base;
     uint32_t om_start = op_start + stride * tiles;
@@ -985,6 +989,9 @@ static void write_region_array(uint32_t bank_idx)
     }
 }
 
+// Each TA bank retains its own previous mask. Patch changed tiles just
+// before rendering, using the same traversal and entry spacing as the builder.
+// In a two-entry region only the first entry contains list pointers.
 static void sync_bank_region_array(uint32_t bank_idx)
 {
     TaBank *bank = &g_hw.ta_bank[bank_idx];
@@ -1032,8 +1039,8 @@ static void arm_ta_bank(uint32_t bank_idx)
         pvr_write(PVR_SOFT_RESET, 0u);
         g_hw.ta_dirty = false;
     }
-    /* Zero OL_LIMIT across LIST_INIT so CLX2 never faults on the prior
-     * downward OPB pointer (KallistiOS pvr_sync_reg_buffer). */
+    // Zero OL_LIMIT across LIST_INIT so CLX2 never faults on the prior
+    // downward OPB pointer (KallistiOS pvr_sync_reg_buffer).
     pvr_write(PVR_TA_OL_LIMIT, 0u);
     pvr_write(PVR_TA_OL_BASE, bank->ol_base);
     pvr_write(PVR_TA_NEXT_OPB_INIT, bank->next_opb_init);
@@ -1041,14 +1048,14 @@ static void arm_ta_bank(uint32_t bank_idx)
     pvr_write(PVR_TA_ISP_LIMIT, bank->isp_limit);
     pvr_write(PVR_TA_GLOB_TILE,
               ((g_hw.tiles_y - 1u) << 16) | (g_hw.tiles_x - 1u));
-    /* All 5 lists enabled at OPB code 2 (16 words) + downward allocation. */
+    // All 5 lists enabled at OPB code 2 (16 words) + downward allocation.
     pvr_write(PVR_TA_ALLOC_CTRL, 0x00122222u);
     pvr_write(PVR_TA_LIST_INIT, INIT_LISTS);
     (void)pvr_read(PVR_TA_LIST_INIT);
     pvr_write(PVR_TA_OL_LIMIT, bank->ol_limit);
 
-    /* Clear any standing overflow latched during register arming so it cannot
-     * reject the newly opened scene. */
+    // Clear any standing overflow latched during register arming so it cannot
+    // reject the newly opened scene.
     uint32_t faults =
         sb_read(SB_ISTERR) & (IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW);
     if (faults)
@@ -1067,12 +1074,12 @@ static void rearm_active_ta_locked(uint8_t bank_idx)
 
 static void init_default_bg_plane(float w, float h)
 {
-    g_hw.bg_packet[0] = 0x80800000u; /* KM_GREATER | Gouraud */
-    g_hw.bg_packet[1] = 0x20800000u; /* SRC_ONE | DST_ZERO */
+    g_hw.bg_packet[0] = 0x80800000u; // KM_GREATER | Gouraud
+    g_hw.bg_packet[1] = 0x20800000u; // SRC_ONE | DST_ZERO
     g_hw.bg_packet[2] = 0x00000000u;
     g_hw.bg_packet[3] = float_bits(0.0f);
     g_hw.bg_packet[4] = float_bits(0.0f);
-    g_hw.bg_packet[5] = 0x3727c5acu; /* 0.00001f */
+    g_hw.bg_packet[5] = 0x3727c5acu; // 0.00001f
     g_hw.bg_packet[6] = 0xff000000u;
     g_hw.bg_packet[7] = float_bits(w);
     g_hw.bg_packet[8] = float_bits(0.0f);
@@ -1109,6 +1116,8 @@ static inline bool submission_owns_buffers(void)
 
 static void abort_ta_and_dma_locked(uint8_t bank)
 {
+    // A timeout does not release the source buffer. Keep the fault latched
+    // if channel 2 could still be reading from it.
     if (!hw_dma2_stop()) {
         g_hw.dma_fault = true;
         g_hw.stats.ta_busy = 0u;
@@ -1129,7 +1138,7 @@ static void abort_ta_and_dma_locked(uint8_t bank)
     g_hw.ta_bank_state[bank] = TA_BANK_FREE;
 }
 
-/* Stop a render that never signalled its end and free its TA bank. */
+// Stop a render that never signalled its end and free its TA bank.
 static void abort_core_locked(void)
 {
     pvr_write(PVR_SOFT_RESET, RESET_RENDERER);
@@ -1167,14 +1176,15 @@ static int pick_free_fb(void)
     return -1;
 }
 
-/* Must be called with IRQs masked or from inside shine_hw_isr(). */
+// Call with IRQs masked. A finished picture awaiting scanout occupies the
+// only other framebuffer, even when the render core is already idle.
 static void try_start_core_locked(void)
 {
     if (g_hw.stats.core_busy || g_hw.texture_render || g_hw.ready_count > 0u)
         return;
 
     int ready_bank = -1;
-    /* Prefer older bank if both are TA_BANK_READY. */
+    // Prefer older bank if both are TA_BANK_READY.
     if (g_hw.ta_bank_state[0] == TA_BANK_READY &&
         g_hw.ta_bank_state[1] == TA_BANK_READY) {
         ready_bank = (g_hw.bank_serial[0] <= g_hw.bank_serial[1]) ? 0 : 1;
@@ -1223,7 +1233,7 @@ static void try_start_core_locked(void)
 
     uint32_t next = (uint32_t)ready_bank ^ 1u;
     bool in_phase = ((uint32_t)fb == next);
-    /* Flush any pending TA reset while CORE is still idle. */
+    // Flush any pending TA reset while CORE is still idle.
     if (in_phase && g_hw.ta_bank_state[next] == TA_BANK_FREE && g_hw.ta_dirty) {
         pvr_write(PVR_SOFT_RESET, RESET_TA);
         pvr_write(PVR_SOFT_RESET, 0u);
@@ -1234,8 +1244,8 @@ static void try_start_core_locked(void)
     g_hw.render_start_tcnt = hw_timer_now();
     pvr_write(PVR_START_RENDER, 0xffffffffu);
 
-    /* Move TA behind PVR_START_RENDER when chip-isolated; skip after a dropped
-     * render so the freed bank re-arms on its matching SDRAM chip next frame. */
+    // Move TA behind PVR_START_RENDER when chip-isolated; skip after a dropped
+    // render so the freed bank re-arms on its matching SDRAM chip next frame.
     if (in_phase && g_hw.ta_bank_state[next] == TA_BANK_FREE) {
         arm_ta_bank(next);
         g_hw.ta_bank_state[next] = TA_BANK_FILLING;
@@ -1265,7 +1275,7 @@ static void finalize_ta_locked(void)
         isp_dst + BG_COPY_WORDS * 4u > bank->ol_base)
         isp_dst = bank->isp_limit;
 
-    /* SKIP = 1 word past x,y,z (packed ARGB). */
+    // SKIP = 1 word past x,y,z (packed ARGB).
     bank->bg_tag = (1u << 24) | (((isp_dst - bank->isp_base) << 1) & 0x00fffff8u);
     bank->bg_depth = g_hw.bg_depth_bits;
 
@@ -1289,6 +1299,9 @@ static void finalize_ta_locked(void)
     try_start_core_locked();
 }
 
+// DMA completion releases the source data. List interrupts report binning.
+// Either can arrive last. An opaque interrupt can precede the other
+// submissions, so also wait for the foreground to seal the scene.
 static bool ta_lists_complete_locked(void)
 {
     return g_hw.ta_sealed && g_hw.stats.ta_busy && !g_hw.dma_busy &&
@@ -1454,7 +1467,7 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     g_hw.pure_interlace = pure_interlace;
 
     uint32_t bpp_bits = 16u;
-    uint32_t write_fmt = 1u; /* RGB565 */
+    uint32_t write_fmt = 1u; // RGB565
     uint32_t read_depth = 1u;
     switch (cfg->fb_format) {
     case SHINE_HW_FB_RGB555:
@@ -1482,7 +1495,7 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
         break;
     }
 
-    /* Signal generator timing registers. */
+    // Signal generator timing registers.
     uint32_t line_clocks, lines, hblank_start, hblank_end, hsync_w;
     uint32_t vblank_start, vblank_end, vblank_in, vblank_out;
     uint32_t vsync_w, broad_w, eq_w, origin_x, origin_y1, origin_y2;
@@ -1609,8 +1622,8 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     if (g_hw.tiles_y > 18u)
         g_hw.tiles_y = 18u;
 
-    /* Chip 0 (0x000000) holds TA1 + FB0; Chip 1 (0x400000) holds TA0 + FB1.
-     * CORE renders TA[k] into FB[k^1] on one chip while TA and video use the other. */
+    // Chip 0 (0x000000) holds TA1 + FB0; Chip 1 (0x400000) holds TA0 + FB1.
+    // CORE renders TA[k] into FB[k^1] on one chip while TA and video use the other.
     uint32_t fb_bytes = align_up(width * height * (bpp_bits / 8u), 32u);
     uint32_t ta_bytes = (VRAM_CHIP_BUDGET_32 - fb_bytes) & ~127u;
     g_hw.fb_bytes = fb_bytes;
@@ -1650,7 +1663,7 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
         }
     }
 
-    /* Clear framebuffers in VIEW_32BIT so first scanout has zero garbage. */
+    // Clear framebuffers in VIEW_32BIT so first scanout has zero garbage.
     for (uint32_t fb = 0; fb < g_hw.fb_count; ++fb) {
         volatile uint32_t *p = vram32_ptr(g_hw.fb_start[fb]);
         uint32_t words = fb_bytes >> 2;
@@ -1720,7 +1733,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
 
     if (g_hw.initialized)
         shine_hw_shutdown();
-    /* Reinitialization clears the driver state, including the fault latch. */
+    // Reinitialization clears the driver state, including the fault latch.
     if (g_hw.dma_fault && !hw_dma2_stop())
         return false;
 
@@ -1757,8 +1770,8 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     g_hw.render_ta_bank = -1;
     g_hw.render_fb = -1;
 
-    /* Sync to scanline 0 before switching AICA video mode.
-     * Then blank CLX2 scanout and wait for VBlank before resetting TA/CORE. */
+    // Sync to scanline 0 before switching AICA video mode.
+    // Then blank CLX2 scanout and wait for VBlank before resetting TA/CORE.
     (void)hw_wait_scanline_zero((caps & CAP_SYNC_STATUS) != 0u);
     if (!hw_set_aica_cable(cfg->cable)) {
         hw_irq_restore(sr);
@@ -1767,7 +1780,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     pvr_write(PVR_VIDEO_CTRL, pvr_read(PVR_VIDEO_CTRL) | VIDEO_BLANK_BIT);
     (void)hw_wait_vblank_in();
 
-    /* Sample CLX2 chip ID/revision before resetting TA & CORE. */
+    // Sample CLX2 chip ID/revision before resetting TA & CORE.
     uint8_t core_rev = 6u;
 #ifdef __sh__
     uint32_t chip_id = pvr_read(PVR_CHIP_ID);
@@ -1831,7 +1844,7 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
     if (shine_hw_scene_open() || g_hw.texture_render || g_hw.dma_fault)
         return false;
 
-    /* Drain any in-flight TA / CORE / Ch2 DMA work before altering scanout. */
+    // Drain any in-flight TA / CORE / Ch2 DMA work before altering scanout.
     uint32_t guard = 0;
     while ((g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy) &&
            guard++ < 500000u) {
@@ -1859,7 +1872,7 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
 
     ShineHwHost saved_host = g_hw.cfg.host;
     g_hw.cfg = *cfg;
-    /* Keep the installed Level-6 IRQ binding separate from clock updates. */
+    // Keep the installed Level-6 IRQ binding separate from clock updates.
     g_hw.cfg.host.install_irq = saved_host.install_irq;
     g_hw.cfg.host.remove_irq = saved_host.remove_irq;
     if (cfg->host.read_ticks) {
@@ -1999,7 +2012,7 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
 #endif
 
     uint8_t *cur = (uint8_t *)storage;
-    /* Direct TA target for opaque polygons (0x10000000 -> QACR = 0x10). */
+    // Direct TA target for opaque polygons (0x10000000 -> QACR = 0x10).
 #ifdef __sh__
     g_hw.list_base[SHINE_HW_LIST_OPAQUE_POLY] = (uint32_t *)TA_POLYGON_INPUT;
 #else
@@ -2011,7 +2024,7 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
         if (caps[i]) {
             g_hw.list_base[i] = (uint32_t *)cur;
             g_hw.list_cap[i] = caps[i];
-            cur += (size_t)caps[i] + 32u; /* Reserve 32B trailing slot for EOL word. */
+            cur += (size_t)caps[i] + 32u; // Reserve 32B trailing slot for EOL word.
         } else {
             g_hw.list_base[i] = NULL;
             g_hw.list_cap[i] = 0u;
@@ -2227,12 +2240,12 @@ bool shine_hw_share_trans_mod(const void *om_start, uint32_t bytes)
         (start - om_base) > (uintptr_t)(om_cap - bytes))
         return false;
 
-    /* Opening packet must be a modifier-volume header (PCW bits 31..29 = 4). */
+    // Opening packet must be a modifier-volume header (PCW bits 31..29 = 4).
     const uint32_t *hdr = (const uint32_t *)om_start;
     if ((hdr[0] & 0xe0000000u) != 0x80000000u)
         return false;
 
-    /* Share only while TRANS_MOD has no unshared direct packets. */
+    // Share only while TRANS_MOD has no unshared direct packets.
     const uint32_t *tm_base = g_hw.list_base[SHINE_HW_LIST_TRANS_MOD];
     if (!tm_base || g_hw.list_cap[SHINE_HW_LIST_TRANS_MOD] < 32u ||
         g_hw.list_cur[SHINE_HW_LIST_TRANS_MOD] != tm_base)
@@ -2286,8 +2299,8 @@ void shine_hw_reject_scene(void)
     g_hw.stats.list_faults++;
 }
 
-/* Open and close every list each frame so CLX2 terminates all tile OPBs.
- * Skipped lists keep stale pointers; empty lists send a bare header plus EOL. */
+// Open and close every list each frame so CLX2 terminates all tile OPBs.
+// Skipped lists keep stale pointers; empty lists send a bare header plus EOL.
 #define BLANK_LIST(list)                                                       \
     {0x80000000u | ((uint32_t)(list) << 24), 0x00000000u, 0x00800400u,         \
      0x00000000u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,          \
@@ -2303,11 +2316,11 @@ static const uint32_t blank_lists[SHINE_HW_LIST_COUNT - 1u][16]
 
 static void submit_current_lists(void)
 {
-    /* Drain any Store-Queue bursts into P2 deferred lists before closing. */
+    // Drain any Store-Queue bursts into P2 deferred lists before closing.
     hw_sq_retire();
 
-    /* Validate shared TM spans against the final committed OM payload before
-     * any EOL writes or DMA dispatch. */
+    // Validate shared TM spans against the final committed OM payload before
+    // any EOL writes or DMA dispatch.
     uint32_t om_committed = 0u;
     if (g_hw.list_base[SHINE_HW_LIST_OPAQUE_MOD] &&
         g_hw.list_cur[SHINE_HW_LIST_OPAQUE_MOD]) {
@@ -2332,7 +2345,8 @@ static void submit_current_lists(void)
         }
     }
 
-    /* Latch per-scene TRANS_MOD tile mask onto the active TA bank. */
+    // A partial mask saves work during rendering but leaves the geometry
+    // stream intact. Only an empty mask lets us omit the entire DMA payload.
     TaBank *cur_ta_bank = &g_hw.ta_bank[g_hw.active_ta_bank];
     bool use_tm_mask = g_hw.scene_tm_mask_set && !g_hw.texture_render &&
                        g_hw.eff_width == 640u && g_hw.eff_height == 480u &&
@@ -2353,7 +2367,7 @@ static void submit_current_lists(void)
     g_hw.stats.skipped_tm_tiles = 0u;
     g_hw.stats.saved_tm_bytes = 0u;
 
-    /* Close deferred lists in memory and flush D-cache (if P1) for Ch2 DMA. */
+    // Close deferred lists in memory and flush D-cache (if P1) for Ch2 DMA.
     uint8_t send_mask = (uint8_t)(1u << SHINE_HW_LIST_OPAQUE_POLY);
     for (unsigned i = 1u; i < SHINE_HW_LIST_COUNT; ++i) {
         uint8_t *base = (uint8_t *)g_hw.list_base[i];
@@ -2370,8 +2384,8 @@ static void submit_current_lists(void)
                     g_hw.stats.list_bytes[i] = 0u;
                     continue;
                 }
-                /* Build 32B opening TRANS_MOD (0x83...) header + 32B EOL in
-                 * TM's staging base; Ch2 DMA reads the body straight out of OM. */
+                // Build 32B opening TRANS_MOD (0x83...) header + 32B EOL in
+                // TM's staging base; Ch2 DMA reads the body straight out of OM.
                 uint32_t *hdr_eol = (uint32_t *)base;
                 const uint32_t *src0 = g_hw.tm_spans[0].start;
                 hdr_eol[0] = (src0[0] & ~0x07000000u) |
@@ -2414,14 +2428,14 @@ static void submit_current_lists(void)
                 continue;
             }
         }
-        /* Ensure the opening Polygon/Modifier/Sprite header carries list `i`
-         * in PCW[26:24] (e.g. shine_emit_shadow emits 0x81000000 into TM). */
+        // Ensure the opening Polygon/Modifier/Sprite header carries list `i`
+        // in PCW[26:24] (e.g. shine_emit_shadow emits 0x81000000 into TM).
         uint32_t *first_pkt = (uint32_t *)base;
         uint32_t ptype = first_pkt[0] & 0xe0000000u;
         if (ptype == 0x80000000u || ptype == 0xa0000000u)
             first_pkt[0] = (first_pkt[0] & ~0x07000000u) | ((uint32_t)i << 24);
 
-        /* Append 32-byte End-Of-List control block (0x00000000). */
+        // Append 32-byte End-Of-List control block (0x00000000).
         uint32_t *eol = (uint32_t *)(base + bytes);
         for (unsigned w = 0; w < 8u; ++w)
             eol[w] = 0u;
@@ -2442,7 +2456,7 @@ static void submit_current_lists(void)
     if (op_isp_bytes > g_hw.stats.list_max_bytes[SHINE_HW_LIST_OPAQUE_POLY])
         g_hw.stats.list_max_bytes[SHINE_HW_LIST_OPAQUE_POLY] = op_isp_bytes;
 
-    /* Ensure OP has at least an empty polygon header before EOL. */
+    // Ensure OP has at least an empty polygon header before EOL.
     if (!g_hw.opaque_closed && !g_hw.opaque_written) {
         emit_empty_opaque_header();
         g_hw.opaque_written = true;
@@ -2475,9 +2489,9 @@ static void submit_current_lists(void)
                    (send_mask & (1u << SHINE_HW_LIST_TRANS_MOD))) {
             const uint32_t *tm_base = g_hw.list_base[SHINE_HW_LIST_TRANS_MOD];
             dma_enqueue_locked(tm_base, TA_POLYGON_INPUT, 32u);
-            /* When the final shared span reaches the committed OM tail,
-             * its next packet is already the flushed EOL. Include it in
-             * the same Ch2 transfer. Never cross an opaque-only gap. */
+            // When the final shared span reaches the committed OM tail,
+            // its next packet is already the flushed EOL. Include it in
+            // the same Ch2 transfer. Never cross an opaque-only gap.
             bool shared_eol = false;
             for (unsigned s = 0u; s < g_hw.tm_span_count; ++s) {
                 const SharedModSpan *span = &g_hw.tm_spans[s];
@@ -2491,7 +2505,7 @@ static void submit_current_lists(void)
             if (!shared_eol)
                 dma_enqueue_locked(tm_base + 8u, TA_POLYGON_INPUT, 32u);
         } else {
-            /* Send each empty list as its own 64-byte header + EOL Ch2 job. */
+            // Send each empty list as its own 64-byte header + EOL Ch2 job.
             hw_cache_wb_range(blank_lists[i - 1u], 64u);
             dma_enqueue_locked(blank_lists[i - 1u], TA_POLYGON_INPUT, 64u);
         }
@@ -2515,8 +2529,8 @@ void shine_hw_end_scene(void)
     g_hw.display_frame_queued = true;
 }
 
-/* Wait for the ISR to switch TA behind cur_bank's render start.
- * Returns false if cur_bank was discarded or held for chip re-phasing. */
+// Wait for the ISR to switch TA behind cur_bank's render start.
+// Returns false if cur_bank was discarded or held for chip re-phasing.
 static bool wait_for_ta_switch(uint8_t cur_bank)
 {
     uint32_t start_blank = g_hw.vblank_count;
@@ -2531,8 +2545,8 @@ static bool wait_for_ta_switch(uint8_t cur_bank)
         }
         bool done = moved || g_hw.ta_bank_state[cur_bank] == TA_BANK_FREE;
         if (!done && hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
-            /* The scene never started. Stop whatever holds CORE and try once
-             * more; failing that, release the scene. */
+            // The scene never started. Stop whatever holds CORE and try once
+            // more; failing that, release the scene.
             g_hw.stats.render_timeouts++;
             if (g_hw.stats.core_busy)
                 abort_core_locked();
@@ -2568,12 +2582,12 @@ void shine_hw_acquire_next_ta(void)
         g_hw.shutting_down)
         return;
 
-    /* Not active_ta_bank: the interrupt handler may have moved the TA on
-     * already, as this scene's render started. */
+    // The interrupt handler may have armed the next bank while starting
+    // the render. scene_bank still identifies this submission.
     uint8_t cur_bank = g_hw.scene_bank;
     uint8_t next_bank = (uint8_t)(cur_bank ^ 1u);
 
-    /* Wait for cur_bank binning to consume deferred lists before switching TA banks. */
+    // Wait for cur_bank binning to consume deferred lists before switching TA banks.
     uint32_t start_blank = g_hw.vblank_count;
     uint32_t start_tmu = hw_tmu0_now();
     uint32_t guard = 0u;
@@ -2619,7 +2633,7 @@ void shine_hw_acquire_next_ta(void)
         return;
     }
 
-    /* If cur_bank was rejected (overflow) or held for re-phasing, reuse it. */
+    // If cur_bank was rejected (overflow) or held for re-phasing, reuse it.
     bool reuse_cur_bank = (g_hw.ta_bank_state[cur_bank] == TA_BANK_FREE);
     uint8_t acquire_bank = reuse_cur_bank ? cur_bank : next_bank;
 
@@ -2652,7 +2666,7 @@ void shine_hw_acquire_next_ta(void)
         }
     }
 
-    /* Rejected-scene recovery: wait for CORE idle if RESET_TA is pending. */
+    // Rejected-scene recovery: wait for CORE idle if RESET_TA is pending.
     start_blank = g_hw.vblank_count;
     start_tmu = hw_tmu0_now();
     guard = 0u;
@@ -2709,8 +2723,8 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
     uint32_t target_vblank = g_hw.last_flip_vblank + g_hw.vsync_interval;
 
     if (!g_hw.display_frame_queued) {
-        /* No scene was submitted. Drain pending renders and wait one VSync
-         * interval without overwriting display_fb. */
+        // No scene was submitted. Drain pending renders and wait one VSync
+        // interval without overwriting display_fb.
         uint32_t drain_start = g_hw.vblank_count;
         uint32_t start_tmu = hw_tmu0_now();
         uint32_t guard = 0u;
@@ -2747,7 +2761,7 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
     g_hw.stats.flip_pending = 1u;
     shine_hw_acquire_next_ta();
 
-    /* Pace to target_vblank with a bounded fallback if VBlanks stall. */
+    // Pace to target_vblank with a bounded fallback if VBlanks stall.
     uint32_t pace_start = g_hw.vblank_count;
     uint32_t start_tmu = hw_tmu0_now();
     uint32_t guard = 0u;
@@ -2767,7 +2781,8 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
             break;
     }
 
-    /* Advance elastic target without accumulating multi-frame debt. */
+    // After a full missed interval, pace the next picture from this blank.
+    // Keeping the old target would let subsequent flips run back to back.
     uint32_t now_flip_vb = g_hw.flip_vblank_count;
     if ((int32_t)(now_flip_vb - target_vblank) >= (int32_t)g_hw.vsync_interval)
         g_hw.last_flip_vblank = now_flip_vb;
@@ -2782,10 +2797,10 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
     uint32_t t_rel =
         ((uint32_t)(flip_when - t_in) <= (uint32_t)(t_out - t_in)) ? flip_when
                                                                    : t_out;
-    /* A mid-frame OP close starts TA timing while the CPU is still
-     * drawing. Attribute only [flip entry, min(TA complete, release)] to
-     * this picture's wait. Unsigned subtraction also handles timer wrap.
-     * An earlier completion is outside the interval and costs no wait. */
+    // A mid-frame OP close starts TA timing while the CPU is still
+    // drawing. Attribute only [flip entry, min(TA complete, release)] to
+    // this picture's wait. Unsigned subtraction also handles timer wrap.
+    // An earlier completion is outside the interval and costs no wait.
     uint32_t tail = g_hw.ta_done - t_in;
     if (tail <= t_out - t_in)
         g_hw.stats.ta_wait = tail < t_rel - t_in ? tail : t_rel - t_in;
@@ -2831,7 +2846,7 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
         span_bytes > (uint64_t)(VRAM_TOTAL_BYTES - offset_64))
         return false;
 
-    /* Atomically claim an idle CORE for RTT under the IRQ mask. */
+    // Atomically claim an idle CORE for RTT under the IRQ mask.
     uint32_t start_blank = g_hw.vblank_count;
     uint32_t start_tmu = hw_tmu0_now();
     uint32_t guard = 0u;
@@ -3124,8 +3139,8 @@ static void handle_vblank_locked(void)
     if (flip_boundary)
         g_hw.flip_vblank_count++;
 
-    /* Recover if CORE has stalled beyond RENDER_HANG_BLANKS so any queued
-     * scene behind it can proceed. */
+    // Recover if CORE has stalled beyond RENDER_HANG_BLANKS so any queued
+    // scene behind it can proceed.
     if (g_hw.stats.core_busy && !g_hw.texture_render &&
         g_hw.vblank_count - g_hw.render_start_blank > RENDER_HANG_BLANKS) {
         g_hw.stats.render_timeouts++;
@@ -3161,7 +3176,7 @@ static void handle_vblank_locked(void)
         g_hw.last_flip.render = g_hw.fb_render_ticks[next_fb];
     }
 
-    /* Start a waiting TA_BANK_READY scene once the prior frame is on screen. */
+    // Start a waiting TA_BANK_READY scene once the prior frame is on screen.
     try_start_core_locked();
 }
 
@@ -3173,7 +3188,7 @@ int32_t shine_hw_isr(void)
     bool run_hsync = false;
     bool run_eor = false;
 
-    /* Handle TA overflow errors before list completion can start CORE. */
+    // Handle TA overflow errors before list completion can start CORE.
     if (faults & (IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW)) {
         if (faults & IRQ_ERR_ISP_OVERFLOW) {
             sb_write(SB_ISTERR, IRQ_ERR_ISP_OVERFLOW);
@@ -3193,8 +3208,8 @@ int32_t shine_hw_isr(void)
         g_hw.stats.strip_overruns++;
     }
 
-    /* Retire RENDER_END before VBLANK_IN when both arrive together so this
-     * VBlank flips the completed framebuffer immediately. */
+    // Retire RENDER_END before VBLANK_IN when both arrive together so this
+    // VBlank flips the completed framebuffer immediately.
     if (status & IRQ_RENDER_END_TSP) {
         sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
         uint32_t ticks = g_hw.render_start_tcnt - hw_timer_now();
@@ -3283,7 +3298,7 @@ int32_t shine_hw_isr(void)
     return 0;
 }
 
-/* 64-bit Texture VRAM allocator and Small-VQ shared codebook page manager. */
+// 64-bit Texture VRAM allocator and Small-VQ shared codebook page manager.
 
 static int16_t alloc_block_node(void)
 {
@@ -3325,7 +3340,7 @@ uint32_t shine_hw_vram_alloc(uint32_t bytes)
         bytes = VRAM_ALIGN;
     bytes = align_up(bytes, VRAM_ALIGN);
 
-    /* Best-fit search across sorted address-ordered block list. */
+    // Best-fit search across sorted address-ordered block list.
     int16_t best = -1;
     uint32_t best_size = UINT32_MAX;
     for (int16_t cur = g_hw.head_block; cur >= 0;
@@ -3376,14 +3391,14 @@ bool shine_hw_vram_free(uint32_t offset_64)
     VramBlock *b = &g_hw.blocks[cur];
     b->used = 0u;
 
-    /* Coalesce with next free neighbor. */
+    // Coalesce with next free neighbor.
     if (b->next >= 0 && !g_hw.blocks[b->next].used) {
         int16_t nxt = b->next;
         b->size += g_hw.blocks[nxt].size;
         b->next = g_hw.blocks[nxt].next;
         g_hw.blocks[nxt].in_pool = 0u;
     }
-    /* Coalesce with previous free neighbor. */
+    // Coalesce with previous free neighbor.
     if (prev >= 0 && !g_hw.blocks[prev].used) {
         VramBlock *p = &g_hw.blocks[prev];
         p->size += b->size;
@@ -3393,6 +3408,8 @@ bool shine_hw_vram_free(uint32_t offset_64)
     return true;
 }
 
+// Textures of the same shape share a page. Each returned offset names
+// one slot, so freeing it requires the original width and mipmap flag.
 static bool get_vq_shape(uint32_t width, bool mipmapped, VqShape *out)
 {
     switch (width) {
@@ -3444,7 +3461,7 @@ uint32_t shine_hw_vram_alloc_small_vq(uint32_t width, bool mipmapped)
         }
     }
 
-    /* Allocate a new 2 KiB-aligned Small-VQ page. */
+    // Allocate a new 2 KiB-aligned Small-VQ page.
     int16_t target_idx = -1;
     uint32_t aligned_off = 0u;
     for (int16_t cur = g_hw.head_block; cur >= 0;
@@ -3627,7 +3644,7 @@ void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes)
         return;
 
 #ifdef __sh__
-    /* Burst 32-byte-aligned writes through 0x11000000 when TA and Ch2 DMA are idle. */
+    // Burst 32-byte-aligned writes through 0x11000000 when TA and Ch2 DMA are idle.
     if (g_hw.initialized && !g_hw.in_callback &&
         !((offset_64 | (uintptr_t)src) & 3u) && !(offset_64 & 31u) &&
         bytes >= 32u) {
@@ -3734,7 +3751,7 @@ void shine_hw_vram_move(uint32_t dst_offset_64, uint32_t src_offset_64,
         dst_offset_64 >= VRAM_TOTAL_BYTES ||
         bytes > VRAM_TOTAL_BYTES - dst_offset_64)
         return;
-    uint32_t scratch[512]; /* 2 KiB stack chunk */
+    uint32_t scratch[512]; // 2 KiB stack chunk
     if (dst_offset_64 < src_offset_64) {
         uint32_t off = 0u;
         while (off < bytes) {
@@ -3775,7 +3792,8 @@ void shine_hw_vram_compact(ShineHwVramMoveFn on_move, void *user)
         return;
     g_hw.compacting = true;
 
-    /* Slide movable blocks downward between pinned VQ pages and coalesce free space. */
+    // Each live Small-VQ slot refers to its own offset inside a page.
+    // The move callback can relocate only whole allocations, so pin those pages.
     typedef struct {
         uint32_t offset;
         uint32_t size;

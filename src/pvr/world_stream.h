@@ -4,19 +4,17 @@
 #include <shine/world.h>
 
 #ifdef __sh__
-/* Little-endian SHNW. Either the low halfword contains the position and
- * EOL, followed by a palette index, or the high halfword contains EOL.
- * Both forms yield a byte offset into the 16-byte screen point array.
- * For an unprojected stream subtract a quarter to index 12-byte XYZ. */
+// In little-endian SHNW the low halfword holds the offset into 16-byte screen points.
+// Eight-byte corners also put EOL there. Wider corners put EOL in the high halfword.
+// Subtracting a quarter of the offset selects the corresponding 12-byte XYZ record.
 _Static_assert(sizeof(ShineWorldPos) == 12 && sizeof(ShineScreenPos) == 16,
                "SHNW point stride");
 _Static_assert(sizeof(ShineWorldCorner8) == 8 && sizeof(ShineWorldCorner32) == 16,
                "SHNW textured corner stride");
 
-/* Project the even prefix of an all-front block. The scaled matrix is
- * already in XMTRX. Two XYZ records become one aligned 32-byte line with
- * screen XY, inverse Z and the original Z for each point. Interleave both
- * transforms and reciprocals. Store backwards, then advance in the loop delay slot. */
+// XMTRX includes the focal scales. Process pairs known to be in front.
+// Positive depth lets FSRRA(z*z) supply 1/z. Overlap the two reciprocals
+// and overwrite a full 32-byte output line so MOVCA.L can skip the read.
 static inline __attribute__((always_inline)) void
 world_project_pairs(const ShineWorldPos *src, ShineScreenPos *dst,
                     unsigned count, float cx, float cy)
@@ -79,9 +77,9 @@ world_project_pairs(const ShineWorldPos *src, ShineScreenPos *dst,
           "fr8", "fr9", "fr10", "fr11", "memory", "t");
 }
 
-/* A corner can straddle two lines. Bring in the last word of the
- * following record before dispatching the current loads. DT owns T
- * through the BF.S. No instruction between the two modifies T. */
+// A corner can straddle two lines. Bring in the last word of the
+// following record before dispatching the current loads. DT owns T
+// through the BF.S. No instruction between the two modifies T.
 #define WORLD_SOURCE(stride)                                                  \
     "1: mov.l @%[src]+, %[cmd]\n\t"                                           \
     "dt %[n]\n\t"                                                             \
@@ -108,13 +106,13 @@ world_project_pairs(const ShineWorldPos *src, ShineScreenPos *dst,
     [sq] "+&r"(sq), [src] "+&r"(src), [n] "+&r"(n), [ahead] "+&r"(ahead),     \
     [cmd] "=&r"(cmd), [p] "=&r"(p), [tmp] "=&r"(tmp)
 
-/* Projected spans also occur inside clipped blocks. Read neither the next
- * strip nor the palette after the last corner of the span. SQ word 5 is
- * ignored for UV16. Word 7 is unused in both packet formats.
- *
- * SHLR puts parity in T. Add it back into the half count in the branch
- * delay slot and start on the second vertex for an odd length. After
- * that, one loop test and lookahead cover a pair of adjacent SQ lines. */
+// Projected spans also occur inside clipped blocks. Read neither the next
+// strip nor the palette after the last corner of the span. SQ word 5 is
+// ignored for UV16. Word 7 is unused in both packet formats.
+//
+// SHLR leaves the low count bit in T. ADDC rounds the pair count up
+// in the delay slot. Start an odd span halfway through the loop to avoid
+// reading a dummy corner at the end.
 #define WORLD_FIRST(stride)                                                   \
     "shlr %[n]\n\t"                                                           \
     "mov #0, %[tmp]\n\t"                                                      \
@@ -197,10 +195,9 @@ SHZ_FORCE_INLINE uint32_t *world_screen_span(uint32_t *sq, const ShineScreenPos 
     return sq;
 }
 
-/* XMTRX already includes the screen scales. This is the same positive-Z
- * reciprocal (FSRRA(z*z)) and final FMAC as project_positions_fast. Keep
- * the SQ cursor at word 4 until UV/color are written, then walk it back
- * to the 32-byte slot start for PREF. */
+// Match the reciprocal and final FMAC in project_positions_fast so shared edges agree.
+// The cursor reaches word 4 for UV and color. Walk it back to the packet
+// start before PREF commits the store queue.
 #define WORLD_POINT(stride)                                                   \
     WORLD_SOURCE(stride)                                                      \
     "mov %[p], %[tmp]\n\t"                                                    \
@@ -213,8 +210,8 @@ SHZ_FORCE_INLINE uint32_t *world_screen_span(uint32_t *sq, const ShineScreenPos 
     "fldi1 fr11\n\t"                                                          \
     "ftrv xmtrx, fv8\n\t"
 
-/* Sequential blocks can load the next XYZ without waiting for the
- * corner index. PREF addresses stay inside the two streams. */
+// Sequential blocks can load the next XYZ without waiting for the
+// corner index. PREF addresses stay inside the two streams.
 #define WORLD_LINEAR(stride)                                                  \
     "1: fmov.s @%[base]+, fr8\n\t"                                            \
     "fmov.s @%[base]+, fr9\n\t"                                               \

@@ -1,5 +1,5 @@
-/* Packed actor bone runs and single-pass bind-to-workspace projection.
- * Preparation owns the packed layout; projection scatters to original indices. */
+// Packed actor bone runs and single-pass bind-to-workspace projection.
+// Preparation owns the packed layout; projection scatters to original indices.
 #include <shine/actor.h>
 #include <sh4zam/shz_mem.h>
 #include <sh4zam/shz_scalar.h>
@@ -119,6 +119,9 @@ static unsigned gcd_u(unsigned a, unsigned b)
     return a;
 }
 
+// A blended matrix depends only on bone IDs and weight ratios.
+// Merge repeated IDs, sort by bone and divide out the common factor
+// so equivalent blends share a run.
 static bool canonicalize(const ShineWeights *w, CanonWeight *out, unsigned *max_bone)
 {
     uint8_t bones[SHINE_MAX_WEIGHTS] = {0};
@@ -147,7 +150,6 @@ static bool canonicalize(const ShineWeights *w, CanonWeight *out, unsigned *max_
     if (!n)
         return false;
 
-    /* Sort active influences by bone index and reduce weights by GCD. */
     for (unsigned i = 1; i < n; ++i) {
         uint8_t b = bones[i];
         unsigned wt = weights[i];
@@ -188,7 +190,7 @@ typedef struct {
     ActorOffsets offsets;
 } ActorLayout;
 
-/* Classify every vertex once: rigid, shared multi-bone tuple, or rare vertex. */
+// Classify every vertex once: rigid, shared multi-bone tuple, or rare vertex.
 static size_t measure_actor(const ShineDynamicMesh *mesh, const ShineWeights *weights,
                             size_t count, CanonWeight *canon,
                             int16_t *group, ActorLayout *L)
@@ -220,7 +222,7 @@ static size_t measure_actor(const ShineDynamicMesh *mesh, const ShineWeights *we
             if (!claimed[j] && same_tuple(&canon[i], &canon[j]))
                 ++matches;
         }
-        /* Two or more vertices sharing a multi-bone tuple amortize one 3x4 blend. */
+        // Two or more vertices sharing a multi-bone tuple amortize one 3x4 blend.
         if (matches >= 2) {
             int16_t tid = (int16_t)L->tuples++;
             L->tuple_verts += matches;
@@ -278,7 +280,8 @@ ShineActor *shine_actor_prepare(void *storage, size_t bytes,
     BlendedVertex *rare = (BlendedVertex *)(base + L.offsets.rare_off);
     uint16_t *idx = (uint16_t *)(base + L.offsets.indices_off);
 
-    /* Pack rigid runs grouped by bone. */
+    // Only the indices change order. Strips and projected points still
+    // refer to the original bind vertices.
     uint16_t cursor = 0;
     for (unsigned b = 0; b < L.bones; ++b) {
         bones[b].first = cursor;
@@ -289,7 +292,8 @@ ShineActor *shine_actor_prepare(void *storage, size_t bytes,
         bones[b].count = (uint16_t)(cursor - bones[b].first);
     }
 
-    /* Pack shared multi-bone tuple runs from the single measurement decision. */
+    // Every member has the same weight ratios, so the first supplies
+    // the normalized factors for the entire run.
     for (unsigned t = 0; t < L.tuples; ++t) {
         TupleRun *tr = &tuples[t];
         tr->first = cursor;
@@ -314,7 +318,7 @@ ShineActor *shine_actor_prepare(void *storage, size_t bytes,
         tr->count = (uint16_t)(cursor - tr->first);
     }
 
-    /* Pack rare unique multi-bone vertices. */
+    // A unique blend carries its vertex index directly, saving a run descriptor.
     unsigned ri = 0;
     for (unsigned v = 0; v < mesh->vertex_count; ++v) {
         if (group[v] != GROUP_RARE)
@@ -355,7 +359,7 @@ const ShineDynamicMesh *shine_actor_mesh(const ShineActor *actor)
     return actor ? &actor->mesh : NULL;
 }
 
-/* Read IEEE-754 bits directly so -ffast-math cannot assume finiteness. */
+// Read IEEE-754 bits directly so -ffast-math cannot assume finiteness.
 static inline bool finite_pos(const float *p)
 {
     uint32_t bits;
@@ -397,16 +401,16 @@ typedef struct {
     bool tint_amb;
 } ActorLighting;
 
-/* When blended normals cancel, fall back to the highest active bone ID,
- * matching shine_skin's sorted-bone finish order. */
+// When blended normals cancel, fall back to the highest active bone ID,
+// matching shine_skin's sorted-bone finish order.
 static inline uint8_t fallback_bone_index(const uint8_t bones[SHINE_MAX_WEIGHTS],
                                           unsigned active)
 {
     return bones[active - 1u];
 }
 
-/* Project and shade one run from bind vertices. NULL fallback_bone selects
- * rigid bone-local shading; non-NULL supplies the blended fallback bone. */
+// Project and shade one run from bind vertices. NULL fallback_bone selects
+// rigid bone-local shading; non-NULL supplies the blended fallback bone.
 static void project_run(const ShineView *view, const shz_mat4x4_t *cam_model,
                         const shz_mat4x4_t *bone, const shz_mat4x4_t *fallback_bone,
                         const ShineVertex *bind, const uint16_t *indices,
@@ -415,6 +419,9 @@ static void project_run(const ShineView *view, const shz_mat4x4_t *cam_model,
 {
     shz_xmtrx_load_apply_4x4(cam_model, bone);
 
+    // A rigid bone preserves angles. Rotate each light into bone space
+    // once and leave the normals alone. A blend can change their lengths,
+    // so blended vertices need individual normal transforms.
     shz_vec3_t local_dirs[SHINE_MAX_LIGHTS] = {0};
     shz_vec3_t local_half = shz_vec3_init(0, 0, 0);
     if (!fallback_bone && L->count >= 1) {
@@ -547,7 +554,7 @@ ShineBlockResult shine_project_actor(const ShineView *view,
         !finite_pos(&view->focal_x) || !finite_pos(&view->focal_y))
         return SHINE_BLOCK_INVALID;
 
-    /* Pre-fold focal scales and actor-to-world transform once per actor. */
+    // Pre-fold focal scales and actor-to-world transform once per actor.
     shz_mat4x4_t cam_model;
     if (transform) {
         shz_xmtrx_load_apply_4x4(&view->camera, transform);
@@ -576,7 +583,8 @@ ShineBlockResult shine_project_actor(const ShineView *view,
         L.colors[li] = view->lights[li].color;
     }
 
-    /* Direction toward the camera for single-pass specular/rim glints. */
+    // The first light supplies the highlight. A single view direction
+    // approximates the direction to the eye across the whole actor.
     if (L.count >= 1 && L.highlight_rgb) {
         shz_vec3_t view_dir = shz_vec3_normalize_safe(shz_vec3_init(
             -view->camera.col[0].z, -view->camera.col[1].z, -view->camera.col[2].z));

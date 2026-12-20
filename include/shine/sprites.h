@@ -8,14 +8,16 @@
 extern "C" {
 #endif
 
-/* Pixel rectangle, reciprocal depth and normalized texture coordinates.
- * Larger depth values cover smaller ones. Use white for untinted textures. */
+// Pixel rectangle, reciprocal depth and normalized texture coordinates.
+// Larger depth values cover smaller ones. Use white for untinted textures.
 typedef struct {
     float x, y, width, height, depth;
     float u0, v0, u1, v1;
     uint32_t argb;
 } ShineSprite;
 
+// The frame copies the sprite and borrows the material. A nonpositive
+// depth rejects a single sprite. Batches skip such items individually.
 bool shine_draw_sprite(const ShineMaterial *material, ShineSprite sprite);
 
 typedef struct {
@@ -24,7 +26,7 @@ typedef struct {
     size_t count;
 } ShineSprites;
 
-/* A camera-facing square. Both the center and half-size are in world units. */
+// A camera-facing square. Both the center and half-size are in world units.
 typedef struct {
     shz_vec3_t position;
     float radius;
@@ -35,12 +37,12 @@ typedef struct {
     const ShineMaterial *material;
     const ShineParticle *items;
     size_t count;
-    float u0, v0, u1, v1; /* Shared atlas rectangle. All zeros use the full image. */
+    float u0, v0, u1, v1; // Shared atlas rectangle. All zeros use the full image.
 } ShineParticles;
 
-/* One submission per batch, in array order. Keep the batch, material and
- * items unchanged until frame end. Sprites with nonpositive depth or size
- * and particles behind the near plane are skipped. Flip UVs to mirror. */
+// One submission per batch, in array order. Keep the batch, material and
+// items unchanged until frame end. Sprites with nonpositive depth or size
+// and particles behind the near plane are skipped. Flip UVs to mirror.
 bool shine_draw_sprites(const ShineSprites *batch);
 bool shine_draw_particles(const ShineParticles *batch);
 

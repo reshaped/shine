@@ -1,3 +1,5 @@
+// Local maps already cover duplicates within a block. Only representatives
+// shared by different blocks need space in the per-instance cache.
 #include "seams_priv.h"
 
 enum {
@@ -25,8 +27,8 @@ size_t shine_seams_size(const ShineMesh *mesh)
         if (!n || n > SHINE_BLOCK_VERTICES || count > SHINE_SEAM_SLOT_MASK)
             return 0;
     }
-    /* Two directory offsets per block, two potential entries per vertex,
-     * two sort buffers and a byte histogram. */
+    // Two directory offsets per block, two potential entries per vertex,
+    // two sort buffers and a byte histogram.
     return (SHINE_SEAM_OFFSET_STRIDE * mesh->block_count + 1 +
             (SHINE_SEAM_OFFSET_STRIDE + SEAM_SORT_BUFFERS) * count +
             SEAM_HIST_BUCKETS) * sizeof(uint32_t);
@@ -39,9 +41,9 @@ static inline const uint8_t *triple(const ShineMesh *mesh, uint32_t ref,
     return mesh->data + block->vertex_offset + (ref & SEAM_LOCAL_MASK) * stride + field;
 }
 
-/* Stable byte passes keep equal triples ordered by block. The first and
- * last references then tell us whether a group crosses a block boundary.
- * Packed vertices share one grid across the whole file. */
+// Stable byte passes keep equal triples ordered by block. The first and
+// last references then tell us whether a group crosses a block boundary.
+// Packed vertices share one grid across the whole file.
 static uint32_t collect(const ShineMesh *mesh, const uint32_t *offsets,
                         uint32_t *entries, uint32_t *refs, uint32_t *temp,
                         uint32_t *histogram, bool normals)
@@ -141,8 +143,8 @@ bool shine_seams_prepare(ShineSeams *out, const ShineMesh *mesh,
     uint32_t positions = collect(mesh, offsets, entries, refs, temp, histogram, false);
     uint32_t normals = collect(mesh, offsets, entries, refs, temp, histogram, true);
 
-    /* Compact entries in place (kept <= j) and renumber slots in block order.
-     * The high byte of each kept entry stores its local vertex index. */
+    // Compact entries in place (kept <= j) and renumber slots in block order.
+    // The high byte of each kept entry stores its local vertex index.
     for (unsigned i = 0; i < positions; ++i)
         refs[i] = SHINE_SEAM_NO_SLOT;
     for (unsigned i = 0; i < normals; ++i)
@@ -189,12 +191,15 @@ bool shine_pipeline_reuse(ShinePipeline *p, const ShineSeams *seams,
     if (!cache || ((uintptr_t)cache & 3) || bytes < seams->cache_bytes)
         return false;
 
-    /* The unused tail of the preparation buffer is a common cache. */
+    // A caller can reuse the sort workspace after preparation. Only the
+    // compact directory at the start of the buffer must stay intact.
     uintptr_t base = (uintptr_t)seams->offsets, start = (uintptr_t)cache;
     if (start < base ? base - start < seams->cache_bytes : start - base < seams->bytes)
         return false;
 
     unsigned char *raw = (unsigned char *)cache;
+    // The next instance may have a different transform or lighting.
+    // Clear just the validity bytes to avoid touching unused results.
     uint8_t *valid = raw + shine_seam_valid_offset(seams->positions, seams->normals);
     for (unsigned i = 0; i < seams->positions + seams->normals; ++i)
         valid[i] = 0;

@@ -10,17 +10,19 @@
 #include <shine/pvr/packet.h>
 #include <shine/transfer.h>
 
-/* Records start with screen X, Y, and 1/Z. Trailing words hold packed ARGB,
- * scalar intensity (with highlights above 1), or signed two-sided light. */
+// Records start with screen X, Y, and 1/Z. Trailing words hold packed ARGB,
+// scalar intensity (with highlights above 1), or signed two-sided light.
 typedef enum {
     SHINE_PVR_PACKED_COLORS,
     SHINE_PVR_INTENSITY,
     SHINE_PVR_SIGNED_LIGHT
 } ShinePvrShading;
 
+// Interleaved records can start before screen X. A signed index selects
+// the record relative to vertices, then x_offset locates the projected point.
 typedef struct {
     const void *vertices;
-    size_t stride, x_offset; /* byte stride and offset of screen x */
+    size_t stride, x_offset; // byte stride and offset of screen x
     float uv_scale;
     float ambient;
     ShinePvrShading shading;
@@ -34,9 +36,9 @@ static inline const float *shine_pvr_strip_point(const ShinePvrStrip *strip,
     return (const float *)(record + strip->x_offset);
 }
 
-/* A corner with a valid tile address also rules out a shared outside
- * edge. Unsigned order excludes negative coordinates and nonfinite
- * values before converting pixels to tile indices. */
+// A corner with a valid tile address also rules out a shared outside
+// edge. Unsigned order excludes negative coordinates and nonfinite
+// values before converting pixels to tile indices.
 SHZ_FORCE_INLINE bool shine_pvr_tile_point(const float *p, float width, float height)
 {
     const shz_alias_uint32_t *words = (const shz_alias_uint32_t *)p;
@@ -44,13 +46,13 @@ SHZ_FORCE_INLINE bool shine_pvr_tile_point(const float *p, float width, float he
            words[1] < SHZ_CONVERT(uint32_t, height);
 }
 
-/* A strip crossing the eye can project onto opposite sides of the screen.
- * Compare each vertex to the four side planes before clipping at Z = 1.
- * Multiplying a screen inequality by negative Z reverses its direction.
- * If one plane excludes every vertex it excludes the cut points too.
- *
- * Allow sixteen pixels for reconstruction and interpolation at the near
- * plane. Leave long edges and extreme projections to the full clipper. */
+// A strip crossing the eye can project onto opposite sides of the screen.
+// Compare each vertex to the four side planes before clipping at Z = 1.
+// Multiplying a screen inequality by negative Z reverses its direction.
+// If one plane excludes every vertex it excludes the cut points too.
+//
+// Allow sixteen pixels for reconstruction and interpolation at the near
+// plane. Leave long edges and extreme projections to the full clipper.
 static inline bool shine_pvr_crossing_outside(const ShinePvrStrip *strip,
     const int16_t *corners, size_t count, float width, float height)
 {
@@ -78,9 +80,9 @@ static inline bool shine_pvr_crossing_outside(const ShinePvrStrip *strip,
     return count != 0;
 }
 
-/* Test projected strips only after near clipping. A single screen edge
- * must exclude every corner by more than two pixels. Keep extreme
- * projections and stop at the first corner inside the viewport. */
+// Test projected strips only after near clipping. A single screen edge
+// must exclude every corner by more than two pixels. Keep extreme
+// projections and stop at the first corner inside the viewport.
 static inline __attribute__((always_inline)) bool
 shine_pvr_strip_outside(const ShinePvrStrip *strip, const int16_t *corners,
                         size_t count, float width, float height)
@@ -115,8 +117,8 @@ shine_pvr_strip_outside(const ShinePvrStrip *strip, const int16_t *corners,
     return false;
 }
 
-/* Use the same four point addresses for the viewport test, winding and
- * submission. Check the projection range only on a shared outside edge. */
+// Use the same four point addresses for the viewport test, winding and
+// submission. Check the projection range only on a shared outside edge.
 static inline __attribute__((always_inline)) bool
 shine_pvr_quad_outside(const float *a, const float *b, const float *c,
                        const float *d, float width, float height)
@@ -133,9 +135,9 @@ shine_pvr_quad_outside(const float *a, const float *b, const float *c,
            shz_fabsf(d[0]) < 32000.0f && shz_fabsf(d[1]) < 32000.0f;
 }
 
-/* Copy projected coordinates and packed colors with word moves. SH-4 can
- * address these fields by displacement. Computed lighting stays in the FPU.
- * The output packet must be separate from the point and UV streams. */
+// Copy projected coordinates and packed colors with word moves. SH-4 can
+// address these fields by displacement. Computed lighting stays in the FPU.
+// The output packet must be separate from the point and UV streams.
 static inline __attribute__((always_inline)) void
 shine_pvr_uv_corner(ShinePvrVertex *SHZ_RESTRICT out, const ShinePvrStrip *strip,
                     const float *vertex, const int16_t *uv, bool back,
@@ -218,7 +220,7 @@ shine_pvr_uv_corner(ShinePvrVertex *SHZ_RESTRICT out, const ShinePvrStrip *strip
     shine_pvr_commit(out);
 }
 
-/* Three or four resolved points. Pass null for d to send a triangle. */
+// Three or four resolved points. Pass null for d to send a triangle.
 static inline __attribute__((always_inline)) void
 shine_pvr_uv_short(ShinePvrVertex *out, const ShinePvrStrip *strip,
                    const int16_t *corners, const float *a, const float *b,
@@ -232,8 +234,8 @@ shine_pvr_uv_short(ShinePvrVertex *out, const ShinePvrStrip *strip,
         shine_pvr_uv_corner(out + 3, strip, d, corners + 10, back, SHINE_PVR_EOL);
 }
 
-/* Four resolved points in strip order. UVs come from the live corner
- * stream, even on animated strips. */
+// Four resolved points in strip order. UVs come from the live corner
+// stream, even on animated strips.
 static inline __attribute__((always_inline)) void
 shine_pvr_uv_quad(ShinePvrVertex *out, const ShinePvrStrip *strip,
                   const int16_t *corners, const float *a, const float *b,
@@ -242,10 +244,10 @@ shine_pvr_uv_quad(ShinePvrVertex *out, const ShinePvrStrip *strip,
     shine_pvr_uv_short(out, strip, corners, a, b, c, d, back);
 }
 
-/* Send one visible run, in order, to an open 32-byte vertex stream.
- * Each corner is a vertex index followed by signed fixed-point U and V.
- * Supply at least three corners. The caller owns both store queues and
- * selects the list and material before this call. */
+// Send one visible run, in order, to an open 32-byte vertex stream.
+// Each corner is a vertex index followed by signed fixed-point U and V.
+// Supply at least three corners. The caller owns both store queues and
+// selects the list and material before this call.
 static inline __attribute__((always_inline)) ShinePvrVertex *
 shine_pvr_uv_strip(ShinePvrVertex *out, const ShinePvrStrip *strip,
                    const int16_t *corners, size_t count, bool back)

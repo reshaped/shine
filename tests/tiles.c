@@ -1,3 +1,5 @@
+// A missed tile can erase a shadow. Extra tiles cost work but preserve it.
+// Sample the swept area independently of the bounds calculation.
 #include <shine/pvr/tiles.h>
 #include <assert.h>
 #include <string.h>
@@ -18,8 +20,8 @@ static void diagonal(int mirror)
     for (int y = 0; y < 15; ++y)
         assert(!hits.rows[y] && !corners.rows[y]);
 
-    /* Two batches straddle the screen. Include either slope, all edges
-     * and the area between the near and far ring of the extrusion. */
+    // Two batches straddle the screen. Include either slope, all edges
+    // and the area between the near and far ring of the extrusion.
     float points[4][4] = {
         {-43.125f, -62.875f}, {-39.25f, -87}, {545, 499.75f}, {560, 505},
     };
@@ -80,7 +82,7 @@ int main(void)
     assert(!shine_pvr_tile_bounds(&rect, points, 0));
     assert(!shine_pvr_tile_bounds(&rect, (const char *)points + 1, 1));
 
-    /* An earlier negative has already clamped the minima to zero. */
+    // An earlier negative has already clamped the minima to zero.
     static const uint32_t invalid[] = {
         0x47000000, 0xc7000000, 0x7f800000, 0xff800000, 0x7fc00123, 0xffc00123,
     };

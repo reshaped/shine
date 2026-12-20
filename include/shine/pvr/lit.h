@@ -5,17 +5,17 @@
 #include <shine/pvr/sq.h>
 #include <shine/pvr/uv16.h>
 
-/* Separate corner attributes from the points projected by shine_project_lit.
- * A joint can share its transformed position across strips and UV seams.
- * command is the upper half of SHINE_PVR_VERTEX or SHINE_PVR_EOL. */
+// Separate corner attributes from the points projected by shine_project_lit.
+// A joint can share its transformed position across strips and UV seams.
+// command is the upper half of SHINE_PVR_VERTEX or SHINE_PVR_EOL.
 typedef struct ShineLitCorner {
     uint16_t point, command;
     int16_t u, v;
 } ShineLitCorner;
 
-/* The baker validates indices, strip endings and signed UV range. The caller
- * reserves one 32-byte packet per corner and binds the intensity header.
- * Each projected point contains x, y, inverse z and diffuse intensity. */
+// The baker validates indices, strip endings and signed UV range. The caller
+// reserves one 32-byte packet per corner and binds the intensity header.
+// Each projected point contains x, y, inverse z and diffuse intensity.
 static inline uint32_t *shine_sq_emit_lit_corners(uint32_t *sq, const float *points,
                                                   const ShineLitCorner *corners,
                                                   unsigned count, float uv_scale)
@@ -30,13 +30,14 @@ static inline uint32_t *shine_sq_emit_lit_corners(uint32_t *sq, const float *poi
     return sq;
 }
 
-/* Exact float UVs for repeated poses. When the bottom 12 mantissa bits of
- * both inputs are zero, the same eight bytes can carry the point's byte
- * offset and the packet command. Includes all k/1024 for |k| < 4096. */
+// Packing is lossless when both UVs have 12 low bits clear.
+// U holds the byte offset of a 16-byte point. V holds the packet command.
+// Every k/1024 with |k| < 4096 fits.
 typedef struct ShineLitSample {
     uint32_t u_point, v_command;
 } ShineLitSample;
 
+// A point index above 255 or an unrepresentable UV leaves *sample unchanged.
 static inline bool shine_lit_sample(ShineLitSample *sample, unsigned point,
                                     bool end, float u, float v)
 {
@@ -48,8 +49,8 @@ static inline bool shine_lit_sample(ShineLitSample *sample, unsigned point,
     return true;
 }
 
-/* Each sample consumes one 32-byte slot. Samples and projected XYZI
- * records must be word aligned. The caller validates point indices. */
+// Each sample consumes one 32-byte slot. Samples and projected XYZI
+// records must be word aligned. The caller validates point indices.
 static inline uint32_t *shine_sq_emit_lit_samples(uint32_t *sq, const float *points,
                                                   const ShineLitSample *samples,
                                                   unsigned count)
@@ -109,11 +110,11 @@ static inline uint32_t *shine_sq_emit_lit_samples(uint32_t *sq, const float *poi
     return sq;
 }
 
-/* Zero-copy strips for animated meshes. Each signed length is followed by
- * abs(length) unsigned point indices, each optionally followed by two signed
- * UV halfwords. The compiler validates all extents and reserves one packet
- * per corner. The intensity path preserves the incoming point order for
- * either winding. Clipped geometry is submitted separately. */
+// Zero-copy strips for animated meshes. Each signed length is followed by
+// abs(length) unsigned point indices, each optionally followed by two signed
+// UV halfwords. The compiler validates all extents and reserves one packet
+// per corner. The intensity path preserves the incoming point order for
+// either winding. Clipped geometry is submitted separately.
 static inline uint32_t *shine_sq_emit_lit_strips(uint32_t *sq, const float *points,
                                                  const int16_t *src, unsigned strips,
                                                  bool textured, float uv_scale)
@@ -124,9 +125,9 @@ static inline uint32_t *shine_sq_emit_lit_strips(uint32_t *sq, const float *poin
         if (n < 3)
             break;
 #ifdef __sh__
-        /* Six bytes per textured corner. Alternate the point loads with
-         * signed UV conversion. DT supplies both the EOL bit and the
-         * loop branch. The instructions in between preserve T. */
+        // Six bytes per textured corner. Alternate the point loads with
+        // signed UV conversion. DT supplies both the EOL bit and the
+        // loop branch. The instructions in between preserve T.
         if (textured) {
             unsigned p, cmd, t;
             __asm__ volatile(
@@ -198,10 +199,10 @@ static inline uint32_t *shine_sq_gloss_corner(uint32_t *sq, const ShineGlossPoin
                                     i < ambient ? ambient : i, p->spec);
 }
 
-/* Single-sided untextured strips of unclipped glossy points. The signed
- * lengths establish winding before mirroring. Reopen a strip on the first
- * front-facing triangle after a back face. Reserve at most three packets
- * per triangle, including restarts. */
+// Single-sided untextured strips of unclipped glossy points. The signed
+// lengths establish winding before mirroring. Reopen a strip on the first
+// front-facing triangle after a back face. Reserve at most three packets
+// per triangle, including restarts.
 static inline uint32_t *shine_sq_emit_gloss_strips(uint32_t *sq,
     const ShineGlossPoint *points, const int16_t *src, unsigned strips,
     float ambient, float mirror)

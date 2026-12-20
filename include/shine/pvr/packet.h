@@ -13,21 +13,22 @@
 #define SHINE_PVR_VERTEX 0xe0000000u
 #define SHINE_PVR_EOL    0xf0000000u
 
-/* One TA parameter fills one store queue. The header selects the interpretation
- * of the final two words. UVs retain both full precision floats. */
+// One TA parameter fills one store queue. The header selects the interpretation
+// of the final two words. UVs retain both full precision floats.
 typedef struct {
     uint32_t flags;
     float x, y, z, u, v;
     uint32_t argb, oargb;
 } ShinePvrVertex;
 
+// An intensity header makes the TA read the color words as two float factors.
 typedef struct {
     uint32_t flags;
     float x, y, z, u, v, intensity, offset;
 } ShinePvrIntensity;
 
-/* The caller owns the store queues and maps them to the TA. Share the
- * cursor with any other producer writing the same list. */
+// The caller owns the store queues and maps them to the TA. Share the
+// cursor with any other producer writing the same list.
 SHINE_PACKET_INLINE void *shine_pvr_target(uint32_t *cursor)
 {
     *cursor ^= 32;
@@ -37,7 +38,7 @@ SHINE_PACKET_INLINE void *shine_pvr_target(uint32_t *cursor)
 SHINE_PACKET_INLINE void shine_pvr_commit(void *packet)
 {
 #ifdef __sh__
-    /* Fence only the 32-byte queue slot so caller loops keep registers live. */
+    // Fence only the 32-byte queue slot so caller loops keep registers live.
     __asm__ volatile("pref @%[p]"
                      : "+m"(*(uint8_t (*)[32])packet)
                      : [p] "r"(packet));
@@ -46,8 +47,8 @@ SHINE_PACKET_INLINE void shine_pvr_commit(void *packet)
 #endif
 }
 
-/* The first four header words are shared by packed polygons and sprites.
- * A sprite also uses the face color in word 4. */
+// The first four header words are shared by packed polygons and sprites.
+// A sprite also uses the face color in word 4.
 SHINE_PACKET_INLINE void shine_pvr_header(uint32_t *cursor, const uint32_t words[4],
                                           uint32_t color)
 {

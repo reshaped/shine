@@ -1,5 +1,5 @@
-/* Exercise the public frame scheduler without touching hardware queues.
- * The Python test provides fresh files from the command-line baker. */
+// Exercise the public frame scheduler without touching hardware queues.
+// The Python test provides fresh files from the command-line baker.
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
@@ -177,12 +177,12 @@ static void world(const char *path, bool textured)
         assert(header.tcw == ((1u << 27) | 0x400u));
         assert((header.tsp & 63) == (2 << 3 | 3));
 
-        /* Verify open_world preserves baked blend, fog, clamp, and flip bits in tsp_base. */
+        // Verify open_world preserves baked blend, fog, clamp, and flip bits in tsp_base.
         ShineWorldHeader *wh = (ShineWorldHeader *)(void *)data;
         ShineWorldMaterialDesc *md =
             (ShineWorldMaterialDesc *)(void *)(data + wh->materials_offset);
         uint32_t saved_tsp = md->tsp_base;
-        md->tsp_base = 0x94962000u; /* alpha blend + clamp/flip + bilinear */
+        md->tsp_base = 0x94962000u; // alpha blend + clamp/flip + bilinear
         assert(open_world(&scene, data, n, &header, 1, stamps, 2, &slot, 1));
         assert((header.tsp & ~0x3fu) == (0x94962000u & ~0x3fu));
         assert((header.tsp & 0x3fu) == (2u << 3 | 3u));
@@ -233,21 +233,21 @@ static void test_materials_and_formats(void)
                                          SHINE_FLIP_U | SHINE_FLIP_V | SHINE_SUPERSAMPLE, 1);
     assert(m4.header[0] != 0);
     assert(((m4.header[3] >> 21) & 63u) == 17u);
-    assert((m4.header[2] & (1u << 12)) != 0); /* SUPERSAMPLE */
+    assert((m4.header[2] & (1u << 12)) != 0); // SUPERSAMPLE
 
     ShineTexture pal8 = {.width = 64, .height = 64, .levels = 7,
                          .format = SHINE_PAL8, .palette_bank = 3,
                          .vram = (void *)0xa4002000u};
     ShineMaterial m8 = shine_material(&pal8, SHINE_ALPHA, SHINE_RECEIVE_SHADOW);
     assert(m8.header[0] != 0);
-    assert((m8.header[0] & (1u << 7)) != 0); /* Translucent SHINE_RECEIVE_SHADOW */
+    assert((m8.header[0] & (1u << 7)) != 0); // Translucent SHINE_RECEIVE_SHADOW
     assert(((m8.header[3] >> 25) & 3u) == 3u);
 
     ShineTexture bump = {.width = 32, .height = 32, .levels = 1,
                          .format = SHINE_BUMP, .vram = (void *)0xa4004000u};
     ShineMaterial mb = shine_material(&bump, SHINE_OPAQUE, 0);
-    assert((mb.header[0] & (1u << 2)) != 0);  /* PCW_OFFSET */
-    assert((mb.header[1] & (1u << 24)) != 0); /* ISP_OFFSET */
+    assert((mb.header[0] & (1u << 2)) != 0);  // PCW_OFFSET
+    assert((mb.header[1] & (1u << 24)) != 0); // ISP_OFFSET
 
     ShineTexture yuv = {.width = 64, .height = 32, .levels = 1,
                         .format = SHINE_YUV422, .vram = (void *)0xa4008000u};
@@ -259,14 +259,14 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
                                const char *model_path)
 {
     (void)view;
-    /* 1. Custom ShineRenderer + RAM ShineWriter */
+    // 1. Custom ShineRenderer + RAM ShineWriter
     ShineRendererSize rneed = shine_renderer_size(32, 16);
     alignas(32) uint8_t rmem[8192];
     assert(rneed.bytes <= sizeof rmem);
     ShineRenderer *renderer = shine_renderer_open(rmem, sizeof rmem, 32, 16);
     assert(renderer != NULL);
 
-    /* 2. ShineStage (BVH + single-allocation open) */
+    // 2. ShineStage (BVH + single-allocation open)
     size_t stage_bytes = load(stage_path);
     alignas(32) uint8_t stage_blob[16384];
     assert(stage_bytes <= sizeof stage_blob);
@@ -278,7 +278,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     ShineStage *city = shine_stage_open(smem, sizeof smem, stage_blob, stage_bytes, NULL, 0);
     assert(city != NULL);
 
-    /* 3. ShineModel + instancing */
+    // 3. ShineModel + instancing
     size_t mesh_bytes = load(model_path);
     alignas(32) uint8_t mesh_blob[16384];
     assert(mesh_bytes <= sizeof mesh_blob);
@@ -289,8 +289,8 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     ShineModel van;
     assert(shine_model_init(&van, &van_mesh, &van_mat, 1));
 
-    /* 4. Fused ShineActor (rigid runs + shared multi-bone tuple + oargb highlight).
-     * Camera sits at z=0 looking +Z at actor at z=3, so front-facing normals point -Z! */
+    // 4. Fused ShineActor (rigid runs + shared multi-bone tuple + oargb highlight).
+    // Camera sits at z=0 looking +Z at actor at z=3, so front-facing normals point -Z!
     const ShineVertex bind_verts[4] = {
         {-0.5f, -0.5f, -3.0f, 0, 0, -1, 0, 0, 0xff808080u},
         { 0.5f, -0.5f, -3.0f, 0, 0, -1, 1, 0, 0xff808080u},
@@ -300,10 +300,10 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     const uint8_t strip_bytes[5] = {4, 0, 1, 2, 3};
     const ShineDynamicMesh bind_mesh = {bind_verts, strip_bytes, 4, sizeof strip_bytes};
     const ShineWeights weights[4] = {
-        {{0, 0, 0, 0}, {255, 0, 0, 0}},     /* rigid bone 0 */
-        {{0, 0, 0, 0}, {255, 0, 0, 0}},     /* rigid bone 0 */
-        {{0, 1, 0, 0}, {128, 128, 0, 0}},   /* shared 50/50 tuple (bones 0,1) */
-        {{0, 1, 0, 0}, {128, 128, 0, 0}},   /* shared 50/50 tuple (bones 0,1) */
+        {{0, 0, 0, 0}, {255, 0, 0, 0}},     // rigid bone 0
+        {{0, 0, 0, 0}, {255, 0, 0, 0}},     // rigid bone 0
+        {{0, 1, 0, 0}, {128, 128, 0, 0}},   // shared 50/50 tuple (bones 0,1)
+        {{0, 1, 0, 0}, {128, 128, 0, 0}},   // shared 50/50 tuple (bones 0,1)
     };
     ShineTexture hero_tex = {.width = 32, .height = 32, .levels = 1,
                              .format = SHINE_RGB565, .vram = (void *)0xa4001000u};
@@ -321,7 +321,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     shz_mat4x4_init_identity(&pose[1]);
     pose[1].pos.x = 0.1f;
 
-    /* 5. Native 64 B hardware sprite batch (4 uniform-tint HUD glyphs) */
+    // 5. Native 64 B hardware sprite batch (4 uniform-tint HUD glyphs)
     ShineMaterial hud_mat = shine_material(NULL, SHINE_ALPHA, 0);
     const ShineSprite glyphs[4] = {
         {10, 10, 16, 16, 5.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0xffffffffu},
@@ -331,8 +331,8 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     };
     ShineSprites hud = {&hud_mat, glyphs, 4};
 
-    /* 6. Shadow volume: wide face 0 (320x240) and tiny face 1 (2x0).
-     * Terminal selection promotes face 0 to the terminal 0x81000040 header. */
+    // 6. Shadow volume: wide face 0 (320x240) and tiny face 1 (2x0).
+    // Terminal selection promotes face 0 to the terminal 0x81000040 header.
     const ShineShadowPoint sp[4] = {
         {0.0f, 0.0f, 0.5f}, {320.0f, 0.0f, 0.5f}, {0.0f, 240.0f, 0.5f},
         {10.0f, 10.0f, 0.5f}
@@ -343,7 +343,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     ShineShadow culled_shadow = {sp, si, 2, &empty_receivers};
     ShineShadow active_shadow = {sp, si, 2, NULL};
 
-    /* Submit a complete +Z frame covering stage, models, actor, and HUD. */
+    // Submit a complete +Z frame covering stage, models, actor, and HUD.
     ShineView stage_view = shine_view(shz_vec3_init(0, 0, 0), shz_vec3_init(0, 0, 1),
                                       60, 640, 480);
     stage_view.light_count = 1;
@@ -378,8 +378,8 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert(st->hardware_sprites == 4);
     assert(writer.max_packets < 256);
 
-    /* Check actor offset-color highlight, terminal wide shadow face (320.0f),
-     * and deduplicated native sprite header (0xa2000001u). */
+    // Check actor offset-color highlight, terminal wide shadow face (320.0f),
+    // and deduplicated native sprite header (0xa2000001u).
     size_t emitted = 256 - writer.max_packets;
     bool saw_offset_hdr = false, saw_oargb = false;
     bool saw_terminal_wide = false;
@@ -410,7 +410,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert(saw_terminal_wide);
     assert(sprite_hdrs == 1);
 
-    /* Direct SHINE_WRITE_TA streaming must match SHINE_WRITE_RAM byte-for-byte. */
+    // Direct SHINE_WRITE_TA streaming must match SHINE_WRITE_RAM byte-for-byte.
     alignas(32) uint32_t ta_packets[256][8];
     memset(ta_packets, 0, sizeof ta_packets);
     ShineWriter ta_writer = shine_writer_ta(ta_packets);
@@ -427,7 +427,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert((uint8_t *)ta_writer.dest == (uint8_t *)ta_packets + emitted * 32u);
     assert(memcmp(ta_packets, packets, emitted * 32u) == 0);
 
-    /* Untextured actor highlight must fold into vertex RGB with Offset == 0. */
+    // Untextured actor highlight must fold into vertex RGB with Offset == 0.
     ShineMaterial plain_actor_mat = shine_material(NULL, SHINE_OPAQUE, SHINE_DOUBLE_SIDED);
     ShineActor *plain_hero = shine_actor_prepare(amem, sizeof amem, &bind_mesh,
                                                  weights, 4, 2, &plain_actor_mat);
@@ -440,7 +440,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert((packets[0][0] & (1u << 2)) == 0 && (packets[0][1] & (1u << 24)) == 0);
     assert(packets[1][7] == 0 && (packets[1][6] & 0xffu) > 0x80u);
 
-    /* Multi-light + 90-deg blended-bone normal parity against shine_skin + shine_project_dynamic_mesh. */
+    // Multi-light + 90-deg blended-bone normal parity against shine_skin + shine_project_dynamic_mesh.
     const ShineVertex parity_bind[3] = {
         {0.0f, 0.0f, 0.0f, 0.70710678f, 0.0f, 0.70710678f, 0, 0, 0xffdcdcdcu},
         {0.5f, 0.0f, 0.0f, 0.70710678f, 0.0f, 0.70710678f, 1, 0, 0xffdcdcdcu},
@@ -449,9 +449,9 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     const uint8_t parity_strip[4] = {3, 0, 1, 2};
     const ShineDynamicMesh parity_mesh = {parity_bind, parity_strip, 3, sizeof parity_strip};
     const ShineWeights parity_w[3] = {
-        {{0, 0, 0, 0}, {255, 0, 0, 0}},   /* rigid */
-        {{0, 1, 0, 0}, {128, 128, 0, 0}}, /* rare blended 50/50 */
-        {{0, 1, 0, 0}, {64, 192, 0, 0}},  /* rare blended 25/75 */
+        {{0, 0, 0, 0}, {255, 0, 0, 0}},   // rigid
+        {{0, 1, 0, 0}, {128, 128, 0, 0}}, // rare blended 50/50
+        {{0, 1, 0, 0}, {64, 192, 0, 0}},  // rare blended 25/75
     };
     ShineActor *p_actor = shine_actor_prepare(amem, sizeof amem, &parity_mesh,
                                               parity_w, 3, 2, &plain_actor_mat);
@@ -461,7 +461,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert(skin != NULL);
     shz_mat4x4_t rot_pose[2];
     shz_mat4x4_init_identity(&rot_pose[0]);
-    shz_mat4x4_init_rotation_z(&rot_pose[1], 1.57079632679f); /* 90 deg around Z */
+    shz_mat4x4_init_rotation_z(&rot_pose[1], 1.57079632679f); // 90 deg around Z
     ShineView two_light = stage_view;
     two_light.light_count = 2;
     two_light.ambient = shz_vec3_init(0.1f, 0.1f, 0.1f);
@@ -488,8 +488,8 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
         }
     }
 
-    /* Split cell draws around a strip draw must preserve translucent geometry
-     * and camera projection across XMTRX changes. */
+    // Split cell draws around a strip draw must preserve translucent geometry
+    // and camera projection across XMTRX changes.
     typedef struct {
         ShineWorldHeader hdr;
         ShineWorldMaterialDesc mat;
@@ -557,7 +557,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     f = shine_frame_begin_writer(renderer, &stage_view, &writer, ram_open, ram_close);
     uint16_t both_cells[2] = {0, 1};
     assert(f && shine_frame_draw_cells(f, tstage, both_cells, 2) && shine_frame_end(f));
-    assert(32 - writer.max_packets == 7); /* 1 shared header + 3 + 3 corners */
+    assert(32 - writer.max_packets == 7); // 1 shared header + 3 + 3 corners
 
     alignas(32) uint32_t split_pkts[32][8] = {{0}};
     writer = shine_writer_ram(split_pkts, 32);
@@ -568,45 +568,45 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert(shine_frame_draw_strip(f, bind_verts, 3, &clobber_xf, &plain_actor_mat));
     assert(shine_frame_draw_cells(f, tstage, &cell_b, 1));
     assert(shine_frame_end(f));
-    /* 4 opaque packets (1 header + 3 strip verts) + 7 translucent stage packets = 11. */
+    // 4 opaque packets (1 header + 3 strip verts) + 7 translucent stage packets = 11.
     assert(32 - writer.max_packets == 11);
     assert(memcmp(&split_pkts[4], &ref_pkts[0], 7 * 32u) == 0);
 
-    /* L3: Misaligned RAM writer rejected up front; tight packet budgets never emit partial primitives. */
+    // L3: Misaligned RAM writer rejected up front; tight packet budgets never emit partial primitives.
     ShineWriter misaligned = shine_writer_ram((uint8_t *)packets + 4, 32);
     assert(shine_frame_begin_writer(renderer, &stage_view, &misaligned, ram_open, ram_close) == NULL);
 
-    /* Strip needs 1 header + 3 verts = 4 packets; budget 3 emits 0 packets. */
+    // Strip needs 1 header + 3 verts = 4 packets; budget 3 emits 0 packets.
     writer = shine_writer_ram(packets, 3);
     f = shine_frame_begin_writer(renderer, &stage_view, &writer, ram_open, ram_close);
     assert(f && shine_frame_draw_strip(f, bind_verts, 3, &hero_xf, &plain_actor_mat));
     assert(!shine_frame_end(f) && writer.max_packets == 3);
 
-    /* Native sprite needs 1 header + 2 packets = 3; budget 2 emits 0 packets. */
+    // Native sprite needs 1 header + 2 packets = 3; budget 2 emits 0 packets.
     writer = shine_writer_ram(packets, 2);
     f = shine_frame_begin_writer(renderer, &stage_view, &writer, ram_open, ram_close);
     assert(f && shine_frame_draw_sprite(f, &hud_mat, glyphs[0]));
     assert(!shine_frame_end(f) && writer.max_packets == 2);
 
-    /* Two consecutive sprites with matching tint share 1 header (5 packets). */
+    // Two consecutive sprites with matching tint share 1 header (5 packets).
     writer = shine_writer_ram(packets, 8);
     f = shine_frame_begin_writer(renderer, &stage_view, &writer, ram_open, ram_close);
     assert(f && shine_frame_draw_sprite(f, &hud_mat, glyphs[0]));
     assert(shine_frame_draw_sprite(f, &hud_mat, glyphs[1]) && shine_frame_end(f));
     assert(8 - writer.max_packets == 5);
 
-    /* 2-face shadow volume needs 6 packets; budget 5 emits 0 packets. */
+    // 2-face shadow volume needs 6 packets; budget 5 emits 0 packets.
     writer = shine_writer_ram(packets, 5);
     f = shine_frame_begin_writer(renderer, &stage_view, &writer, ram_open, ram_close);
     assert(f && shine_frame_draw_shadow(f, &active_shadow));
     assert(!shine_frame_end(f) && writer.max_packets == 5);
 
-    /* SIZE-02: overflowing renderer counts fail cleanly with {0, 0} / NULL. */
+    // SIZE-02: overflowing renderer counts fail cleanly with {0, 0} / NULL.
     assert(shine_renderer_size(UINT_MAX, 1).bytes == 0);
     assert(shine_renderer_size(UINT_MAX / 32u + 1u, 1).bytes == 0);
     assert(shine_renderer_open(rmem, sizeof rmem, UINT_MAX, 1) == NULL);
 
-    /* ACTOR-08: 4-but-not-8-aligned storage is rejected on 64-bit hosts without writes. */
+    // ACTOR-08: 4-but-not-8-aligned storage is rejected on 64-bit hosts without writes.
     if (alignof(void *) > 4u) {
         memset(amem, 0x5a, sizeof amem);
         assert(shine_actor_prepare(amem + 4, sizeof amem - 4, &bind_mesh,
@@ -615,7 +615,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
             assert(amem[i] == 0x5au);
     }
 
-    /* MATERIAL-09: shine_material() smooth opaque header passes SHNW binding. */
+    // MATERIAL-09: shine_material() smooth opaque header passes SHNW binding.
     typedef struct {
         ShineWorldHeader hdr;
         ShineWorldMaterialDesc mat;
@@ -662,8 +662,8 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     ShineStage *sp_stage = shine_stage_open(tsmem, sizeof tsmem, &spb, sizeof spb, NULL, 0);
     assert(sp_stage != NULL);
 
-    /* WRITER-11: zero-capacity RAM writers fail on visible stages.
-     * Culled stages remain clean no-ops for both NULL and non-NULL buffers. */
+    // WRITER-11: zero-capacity RAM writers fail on visible stages.
+    // Culled stages remain clean no-ops for both NULL and non-NULL buffers.
     ShineWriter empty_null = shine_writer_ram(NULL, 0);
     f = shine_frame_begin_writer(renderer, &stage_view, &empty_null, ram_open, ram_close);
     assert(f && shine_frame_draw_stage(f, sp_stage) && !shine_frame_end(f));
@@ -681,7 +681,7 @@ static void test_frontpage_api(const ShineView *view, const char *stage_path,
     assert(f && shine_frame_draw_stage(f, sp_stage) && shine_frame_end(f));
     assert(shine_frame_stats(f)->rejected == 0);
 
-    /* SPRITE-10: bump and offset-color sprites take the quad path and zero word 7. */
+    // SPRITE-10: bump and offset-color sprites take the quad path and zero word 7.
     ShineTexture bump_tex = {.width = 32, .height = 32, .levels = 1,
                              .format = SHINE_BUMP, .vram = (void *)0xa4002000u};
     ShineMaterial bump_mat = shine_material(&bump_tex, SHINE_OPAQUE, 0);
@@ -711,7 +711,7 @@ static void check_pass_callback(const void *data)
 
 static void test_round2_runtime(void)
 {
-    /* HOT_PIPELINE-03: +INFINITY view dimensions are rejected without mutating p. */
+    // HOT_PIPELINE-03: +INFINITY view dimensions are rejected without mutating p.
     ShineView inf_view = shine_view(shz_vec3_init(0, 0, 0), shz_vec3_init(0, 0, 1),
                                     60, 640, 480);
     uint32_t inf_bits = 0x7f800000u;
@@ -720,7 +720,7 @@ static void test_round2_runtime(void)
     assert(!shine_pipeline_init(&pipe, &inf_view));
     assert(pipe.view == NULL);
 
-    /* HOT_PIPELINE-02: exact unrounded front endpoint clipping at constant x=1/8. */
+    // HOT_PIPELINE-02: exact unrounded front endpoint clipping at constant x=1/8.
     ShineView clip_view = {
         .width = 512.0f, .height = 512.0f,
         .focal_x = 1.0f, .focal_y = 1.0f, .near_z = 1.0f / 64.0f
@@ -728,10 +728,10 @@ static void test_round2_runtime(void)
     shz_mat4x4_init_identity(&clip_view.camera);
     ShineWorkspace clip_work;
     memset(&clip_work, 0, sizeof clip_work);
-    /* Vertex 0 behind (z=-16384), vertex 1 front (z=+16384), vertex 2 front (z=+16384). */
+    // Vertex 0 behind (z=-16384), vertex 1 front (z=+16384), vertex 2 front (z=+16384).
     clip_work.points[0].point = (ShinePoint){0.125f, 0.0f, -16384.0f, 0.0f};
     clip_work.view_xy[0] = shz_vec2_init(0.125f, 0.0f);
-    /* Front pixel x = 256 + 0.125/16384 rounds to 256.0f in binary32! */
+    // Front pixel x = 256 + 0.125/16384 rounds to 256.0f in binary32!
     clip_work.points[1].point = (ShinePoint){256.0f, 256.0f, 16384.0f, 1.0f / 16384.0f};
     clip_work.view_xy[1] = shz_vec2_init(0.125f, 0.0f);
     clip_work.points[2].point = (ShinePoint){256.0f, 260.0f, 16384.0f, 1.0f / 16384.0f};
@@ -742,7 +742,7 @@ static void test_round2_runtime(void)
     assert(fabsf(clip_fwd.edge[0].point.x - 264.0f) < 0.01f);
     assert(fabsf(clip_rev.edge[0].point.x - 264.0f) < 0.01f);
 
-    /* HOT_ACTOR-01: unnormalized length-100 normal clamps highlight before cast. */
+    // HOT_ACTOR-01: unnormalized length-100 normal clamps highlight before cast.
     ShineVertex a_verts[3] = {
         {-1.0f, 0.0f, 5.0f, 0.0f, 0.0f, -100.0f, 0.0f, 0.0f, 0xffffffffu},
         { 1.0f, 0.0f, 5.0f, 0.0f, 0.0f, -100.0f, 1.0f, 0.0f, 0xffffffffu},
@@ -779,7 +779,7 @@ static void test_round2_runtime(void)
            SHINE_BLOCK_VISIBLE);
     assert(a_work.points[0].oargb == 0x00ff0000u);
 
-    /* Stage tests: primary vs alternate vs LOD cell behavior. */
+    // Stage tests: primary vs alternate vs LOD cell behavior.
     typedef struct {
         ShineWorldHeader hdr;
         ShineWorldMaterialDesc mat;
@@ -813,15 +813,15 @@ static void test_round2_runtime(void)
         .tex_group = SHINE_WORLD_NO_TEX, .tex_slot = SHINE_WORLD_NO_TEX,
         .list = SHINE_WLIST_OPAQUE, .flags = SHINE_WFLAG_PLAIN
     };
-    /* Block 0: primary cell 0 tagged with coarse cell 2 at x=95, z=100. */
+    // Block 0: primary cell 0 tagged with coarse cell 2 at x=95, z=100.
     mcs.pos0[0] = (ShineWorldPos){95.0f, -5.0f, 100.0f};
     mcs.pos0[1] = (ShineWorldPos){95.0f,  5.0f, 100.0f};
     mcs.pos0[2] = (ShineWorldPos){95.0f,  0.0f, 100.0f};
-    /* Block 1 (cell 1, alternate variant == 1): in front at z=10. */
+    // Block 1 (cell 1, alternate variant == 1): in front at z=10.
     mcs.pos1[0] = (ShineWorldPos){-1.0f, -1.0f, 10.0f};
     mcs.pos1[1] = (ShineWorldPos){ 1.0f, -1.0f, 10.0f};
     mcs.pos1[2] = (ShineWorldPos){ 0.0f,  1.0f, 10.0f};
-    /* Block 2 (cell 2, coarse LOD variant): same off-axis bounds, different color. */
+    // Block 2 (cell 2, coarse LOD variant): same off-axis bounds, different color.
     mcs.pos2[0] = mcs.pos0[0]; mcs.pos2[1] = mcs.pos0[1]; mcs.pos2[2] = mcs.pos0[2];
     for (unsigned i = 0; i < 3; ++i) {
         uint16_t fl = i == 2 ? SHINE_CORNER_EOL : 0;
@@ -855,7 +855,7 @@ static void test_round2_runtime(void)
     mcs.cells[0].reserved = SHINE_STAGE_LOD_TAG | 2u;
     mcs.cells[1].first[SHINE_WLIST_OPAQUE] = 1;
     mcs.cells[1].count[SHINE_WLIST_OPAQUE] = 1;
-    mcs.cells[1].variant = 1; /* ordinary alternate */
+    mcs.cells[1].variant = 1; // ordinary alternate
     mcs.cells[2].first[SHINE_WLIST_OPAQUE] = 2;
     mcs.cells[2].count[SHINE_WLIST_OPAQUE] = 1;
     mcs.cells[2].variant = SHINE_STAGE_LOD_VARIANT;
@@ -864,8 +864,8 @@ static void test_round2_runtime(void)
     ShineStage *st = shine_stage_open(sbuf, sizeof sbuf, &mcs, sizeof mcs, NULL, 0);
     assert(st != NULL);
 
-    /* HOT_STAGE-04 & 06: off-axis focal=100, x=95, z=100, extent=10 -> 10 px.
-     * Automatic BVH skips variant==1; detail=8 keeps fine (0xff111111), detail=12 picks coarse (0xff333333). */
+    // HOT_STAGE-04 & 06: off-axis focal=100, x=95, z=100, extent=10 -> 10 px.
+    // Automatic BVH skips variant==1; detail=8 keeps fine (0xff111111), detail=12 picks coarse (0xff333333).
     ShineView lod_view = {
         .width = 400.0f, .height = 200.0f,
         .focal_x = 100.0f, .focal_y = 100.0f, .near_z = 1.0f
@@ -876,7 +876,7 @@ static void test_round2_runtime(void)
     assert(shine_stage_prepare_view(st, &lod_view) == (1u << SHINE_WLIST_OPAQUE));
     ShineWriter sw = shine_writer_ram(spkt, 16);
     assert(shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &sw, NULL));
-    assert(16 - sw.max_packets == 4); /* only cell 0 emitted, not variant 1 */
+    assert(16 - sw.max_packets == 4); // only cell 0 emitted, not variant 1
     assert(spkt[1][6] == 0xff111111u);
 
     shine_stage_set_detail(st, 12.0f);
@@ -885,14 +885,14 @@ static void test_round2_runtime(void)
     assert(shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &sw, NULL));
     assert(16 - sw.max_packets == 4 && spkt[1][6] == 0xff333333u);
 
-    /* Alternate cell 1 remains explicitly selectable. */
+    // Alternate cell 1 remains explicitly selectable.
     const uint16_t alt_cid = 1;
     assert(shine_stage_prepare_cells(st, &lod_view, &alt_cid, 1) == (1u << SHINE_WLIST_OPAQUE));
     sw = shine_writer_ram(spkt, 16);
     assert(shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &sw, NULL));
     assert(spkt[1][6] == 0xff222222u);
 
-    /* HOT_STAGE-01: failed prepare clears prepared without advancing stamp/stats. */
+    // HOT_STAGE-01: failed prepare clears prepared without advancing stamp/stats.
     uint16_t stamp_before = shine_stage_scene(st)->frame_stamp;
     unsigned drawn_before = shine_stage_stats(st)->blocks_drawn;
     assert(shine_stage_prepare_cells(st, &lod_view, NULL, 1) == 0);
@@ -901,20 +901,20 @@ static void test_round2_runtime(void)
     sw = shine_writer_ram(spkt, 16);
     assert(!shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &sw, NULL));
 
-    /* HOT_STAGE-02: invalid cell IDs rejected uniformly on both sides of cell_count. */
+    // HOT_STAGE-02: invalid cell IDs rejected uniformly on both sides of cell_count.
     const uint16_t bad_short[2] = {0, 99};
     const uint16_t bad_long[4] = {0, 1, 99, 0};
     assert(shine_stage_prepare_cells(st, &lod_view, bad_short, 2) == 0);
     assert(shine_stage_prepare_cells(st, &lod_view, bad_long, 4) == 0);
 
-    /* HOT_STAGE-08: two incomplete emissions increment lists_full to 2. */
+    // HOT_STAGE-08: two incomplete emissions increment lists_full to 2.
     assert(shine_stage_prepare_cells(st, &lod_view, &alt_cid, 1) == (1u << SHINE_WLIST_OPAQUE));
     ShineWriter tiny = shine_writer_ram(spkt, 1);
     assert(!shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &tiny, NULL));
     assert(!shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &tiny, NULL));
     assert(shine_stage_stats(st)->lists_full == 2);
 
-    /* Renderer and frame safety checks. */
+    // Renderer and frame safety checks.
     ShineRendererSize rsz = shine_renderer_size(8, 4);
     alignas(32) uint8_t rbuf1[4096], rbuf2[4096];
     assert(rsz.bytes <= sizeof rbuf1);
@@ -922,7 +922,7 @@ static void test_round2_runtime(void)
     ShineRenderer *r2 = shine_renderer_open(rbuf2, sizeof rbuf2, 8, 4);
     assert(r1 && r2);
 
-    /* HOT_FRAME-04: NULL writer fails cleanly. */
+    // HOT_FRAME-04: NULL writer fails cleanly.
     assert(shine_frame_begin_writer(r1, &lit_view, NULL, ram_open, ram_close) == NULL);
 
     alignas(32) uint32_t fpkt[64][8];
@@ -930,32 +930,32 @@ static void test_round2_runtime(void)
     ShineFrame *f = shine_frame_begin_writer(r1, &lit_view, &fw, ram_open, ram_close);
     assert(f != NULL);
 
-    /* HOT_FRAME-02: reopening active renderer storage fails cleanly. */
+    // HOT_FRAME-02: reopening active renderer storage fails cleanly.
     assert(shine_renderer_open(rbuf1, sizeof rbuf1, 8, 4) == NULL);
-    /* HOT_FRAME-07: second renderer cannot begin while first is active. */
+    // HOT_FRAME-07: second renderer cannot begin while first is active.
     assert(shine_frame_begin_writer(r2, &lit_view, &fw, ram_open, ram_close) == NULL);
 
-    /* HOT_FRAME-01: mutating exposed stats.queued does not drop deferred draws. */
+    // HOT_FRAME-01: mutating exposed stats.queued does not drop deferred draws.
     ShineMaterial blend_m = shine_material(NULL, SHINE_ALPHA, 0);
     ShineSprite sp = {.x = 4, .y = 4, .width = 16, .height = 16, .depth = 1.0f, .argb = ~0u};
     assert(shine_frame_draw_sprite(f, &blend_m, sp));
     shine_frame_pvr(f)->stats.queued = 0;
-    /* HOT_FRAME-03: pass callback can read shine_active_view(), nested draw fails. */
+    // HOT_FRAME-03: pass callback can read shine_active_view(), nested draw fails.
     pass_saw_view = false;
     pass_nested_rejected = false;
     assert(shine_frame_draw_pass(f, SHINE_SOLID, check_pass_callback, f));
     assert(pass_saw_view && pass_nested_rejected);
-    /* HOT_FRAME-06: NULL actor rejected cleanly. */
+    // HOT_FRAME-06: NULL actor rejected cleanly.
     assert(!shine_frame_draw_actor(f, NULL, NULL, pose, 1));
     assert(!shine_frame_end(f));
-    assert(64 - fw.max_packets == 3); /* deferred sprite still emitted despite stats.queued=0! */
+    assert(64 - fw.max_packets == 3); // deferred sprite still emitted despite stats.queued=0!
 
-    /* Now r2 can begin cleanly after r1 ended. */
+    // Now r2 can begin cleanly after r1 ended.
     fw = shine_writer_ram(fpkt, 64);
     ShineFrame *f2 = shine_frame_begin_writer(r2, &lit_view, &fw, ram_open, ram_close);
     assert(f2 != NULL && shine_frame_end(f2));
 
-    /* Sprite tests: UV16 quad normalization, sub-ULP width, particle count. */
+    // Sprite tests: UV16 quad normalization, sub-ULP width, particle count.
     ShineTexture tex = {.width = 32, .height = 32, .levels = 1,
                         .format = SHINE_RGB565, .vram = (void *)0xa4002000u};
     ShineMaterial uv16_cull = shine_material(&tex, SHINE_OPAQUE, 0);
@@ -978,19 +978,19 @@ static void test_round2_runtime(void)
     assert((fpkt[0][0] & SHINE_PCW_UV16_BIT) == 0);
     assert((fpkt[0][1] & (SHINE_ISP_CULL_MASK | SHINE_ISP_UV16_BIT)) == 0);
 
-    /* HOT_SPRITES-03: 3 visible particles with 0 budget -> transformed == 1, strips == 0. */
+    // HOT_SPRITES-03: 3 visible particles with 0 budget -> transformed == 1, strips == 0.
     ShineParticle parts[3] = {
         {shz_vec3_init(0, 0, 5), 1.0f, ~0u},
         {shz_vec3_init(0, 0, 6), 1.0f, ~0u},
         {shz_vec3_init(0, 0, 7), 1.0f, ~0u}
     };
     ShineParticles pbatch = {.items = parts, .count = 3, .material = &plain_m};
-    fw = shine_writer_ram(fpkt, 1); /* not enough for 1 header + 2 sprite packets */
+    fw = shine_writer_ram(fpkt, 1); // not enough for 1 header + 2 sprite packets
     f = shine_frame_begin_writer(r1, &lit_view, &fw, ram_open, ram_close);
     assert(f && shine_frame_draw_particles(f, &pbatch) && !shine_frame_end(f));
     assert(shine_frame_stats(f)->transformed == 1 && shine_frame_stats(f)->strips == 0);
 
-    /* HOT_DRAW-01 & 03: malformed live strips rejected; finite writer stops on first fail. */
+    // HOT_DRAW-01 & 03: malformed live strips rejected; finite writer stops on first fail.
     uint8_t bad_stream[1] = {3};
     ShineDynamicMesh bad_mesh = {.vertices = a_verts, .strips = bad_stream,
                                  .vertex_count = 3, .strip_bytes = 1};
@@ -999,7 +999,7 @@ static void test_round2_runtime(void)
     assert(f && shine_frame_draw_dynamic_mesh(f, &bad_mesh, NULL, &plain_m) && !shine_frame_end(f));
     assert(shine_frame_stats(f)->vertices == 0 && shine_frame_stats(f)->rejected == 1);
 
-    /* Budget 5 blocks a 5-vert strip and stops before the 3-vert strip. */
+    // Budget 5 blocks a 5-vert strip and stops before the 3-vert strip.
     ShineVertex s5_verts[5] = {
         {-1, 0, 5, 0, 0, -1, 0, 0, ~0u}, {0, 0, 5, 0, 0, -1, 0, 0, ~0u},
         { 0, 1, 5, 0, 0, -1, 0, 0, ~0u}, {1, 0, 5, 0, 0, -1, 0, 0, ~0u},
@@ -1023,7 +1023,7 @@ static void test_round2_runtime(void)
 
 static void test_round3_regressions(void)
 {
-    /* HDR_SHADOW_FIELD-01 & 03: zero-plane hull with NULL planes; NaN fails closed. */
+    // HDR_SHADOW_FIELD-01 & 03: zero-plane hull with NULL planes; NaN fails closed.
     ShineShadowHull hull = {{-1, -1, -1}, {1, 1, 1}, 0, 0};
     ShineShadowField sf = {&hull, NULL, 1};
     assert(shine_shadow_field_test(&sf, 0.0f, 0.0f, 0.0f));
@@ -1033,7 +1033,7 @@ static void test_round3_regressions(void)
     memcpy(&nan_f, &nan_bits, sizeof nan_f);
     assert(!shine_shadow_field_test(&sf, nan_f, 0.0f, 0.0f));
 
-    /* HDR_UV16-01: NaN whose payload sits in low 16 bits stays NaN, never Inf. */
+    // HDR_UV16-01: NaN whose payload sits in low 16 bits stays NaN, never Inf.
     float snan_f;
     uint32_t snan_bits = 0x7f800001u;
     memcpy(&snan_f, &snan_bits, sizeof snan_f);
@@ -1042,26 +1042,26 @@ static void test_round3_regressions(void)
     assert(shine_uv16_half(shine_bits_f32(0x7f800000u)) == 0x7f80u);
     assert(shine_uv16_half(shine_bits_f32(0xff800000u)) == 0xff80u);
 
-    /* PVR_MATERIAL-01: texture spanning past 8 MiB VRAM end is rejected. */
+    // PVR_MATERIAL-01: texture spanning past 8 MiB VRAM end is rejected.
     ShineTexture oob_tex = {
         .vram = (void *)(uintptr_t)0x047fff00u,
         .format = SHINE_RGB565, .width = 64, .height = 64, .levels = 1
     };
     assert(shine_material(&oob_tex, SHINE_OPAQUE, 0).header[0] == 0);
 
-    /* PVR_SHADOW-01: huge finite off-screen vertex still marks volume visible. */
+    // PVR_SHADOW-01: huge finite off-screen vertex still marks volume visible.
     ShineShadowPoint sp[3] = {{-1e10f, -10.0f, 0.5f}, {1e10f, -10.0f, 0.5f}, {320.0f, 1e10f, 0.5f}};
     uint16_t si[3] = {0, 1, 2};
     ShineShadow huge_sh = {sp, si, 1, NULL};
     assert(shine_shadow_visible(&huge_sh, NULL));
 
-    /* PVR_PVR-02: shine_pvr_begin rejects misaligned SQ address word. */
+    // PVR_PVR-02: shine_pvr_begin rejects misaligned SQ address word.
     ShinePvr pvr_bad;
     ShineView v = shine_view(shz_vec3_init(0, 0, 0), shz_vec3_init(0, 0, -1), 60, 640, 480);
     uint32_t bad_cur = 16u;
     assert(!shine_pvr_begin(&pvr_bad, &v, &bad_cur));
 
-    /* HDR_GEOMETRY-01 & 02: midpoint and plane rounding must not false-cull. */
+    // HDR_GEOMETRY-01 & 02: midpoint and plane rounding must not false-cull.
     shz_mat4x4_t tx;
     shz_mat4x4_init_translation(&tx, -(float)(1u << 24) - 2.0f, 0.0f, 0.0f);
     shz_xmtrx_load_4x4(&tx);
@@ -1076,7 +1076,7 @@ static void test_round3_regressions(void)
                                 shz_vec3_init(16.0f, 0.0f, 1.0f),
                                 1.0f, 1.0f, 2.0f, 2.0f, 0.0f));
 
-    /* HDR_WALL-01 & 02: rounded box center / huge box must not false-occlude. */
+    // HDR_WALL-01 & 02: rounded box center / huge box must not false-occlude.
     ShinePvrWall wall = {0};
     shine_pvr_wall_offer(&wall, shz_vec3_init(-16, -16, 0.1f), shz_vec3_init(656, -16, 0.1f),
                          shz_vec3_init(-16, 496, 0.1f), shz_vec3_init(656, 496, 0.1f),
@@ -1089,7 +1089,7 @@ static void test_round3_regressions(void)
     float whi[3] = {1.0f, 1.0f, (float)(1u << 28)};
     assert(!shine_pvr_wall_hides(&wall, wlo, whi, &proj));
 
-    /* HDR_CONTOUR-01 & 03: far_offset overflow fails and clears side count. */
+    // HDR_CONTOUR-01 & 03: far_offset overflow fails and clears side count.
     int16_t tet_strips[] = {4, 0, 1, 2, 3, 4, 2, 3, 0, 1};
     ShineContourFace faces[SHINE_CONTOUR_FACES];
     unsigned fc = shine_contour_compile(faces, 4, tet_strips, 10, 2);
@@ -1103,7 +1103,7 @@ static void test_round3_regressions(void)
     assert(shine_contour_indices(faces, fc, 32768u, tet_pts, ldir, out_idx, &side_cnt) == 0);
     assert(side_cnt == 0);
 
-    /* Baked and runtime connectivity must preserve both winding and order. */
+    // Baked and runtime connectivity must preserve both winding and order.
     const ShineContourLink tetra[] = {
         {0, 1, 2, 1, 3, 2}, {1, 3, 2, 2, 3, 0},
         {2, 3, 0, 3, 1, 0}, {3, 1, 0, 0, 1, 2}
@@ -1126,8 +1126,8 @@ static void test_round3_regressions(void)
         }
     }
 
-    /* Every receding, open exit extrapolates to the same point without
-     * changing the projected edge in the viewport. Test all four sides. */
+    // Every receding, open exit extrapolates to the same point without
+    // changing the projected edge in the viewport. Test all four sides.
     for (unsigned axis = 0; axis < 4; ++axis) {
         float step = (axis & 1) ? 256.f : -256.f;
         shz_vec3_t ray = shz_vec3_init(axis < 2 ? step : 0, axis < 2 ? 0 : step, 32);
@@ -1155,8 +1155,8 @@ static void test_round3_regressions(void)
         assert(!shine_pvr_extrusion_fan(rings, 3, delta, proj.cx, proj.cy, &tip));
     }
 
-    /* A receding shadow can end just inside the screen while its
-     * vanishing point lies below it. Preserve the true far cap. */
+    // A receding shadow can end just inside the screen while its
+    // vanishing point lies below it. Preserve the true far cap.
     {
         float pts[] = {-1, 0, 50, 1, 2, 60, 0, -2, 45};
         float rings[24];
@@ -1175,7 +1175,7 @@ static void test_round3_regressions(void)
         assert(shine_pvr_extrusion(&proj, pts, 3, ray, rings) == SHINE_EXTRUSION_CLIP);
     }
 
-    /* HDR_OCCLUDER-01: NaN end depth must never authorize a trim. */
+    // HDR_OCCLUDER-01: NaN end depth must never authorize a trim.
     ShineOccluder occ;
     assert(shine_pvr_occluder(&occ, shz_vec3_init(0, 0, 1.0f),
                               shz_vec3_init(128, 0, 1.0f),
@@ -1188,8 +1188,8 @@ static void test_round3_regressions(void)
     assert(ext_pts[8] == 32.0f);
 }
 
-/* Every point of a shortened end ring lies inside the surface's inset
- * edges and behind its depth cutoff. */
+// Every point of a shortened end ring lies inside the surface's inset
+// edges and behind its depth cutoff.
 static void check_trim_planes(const ShineOccluder *surface, const float *ring)
 {
     for (unsigned i = 0; i < 3; ++i, ring += 4) {
@@ -1215,8 +1215,7 @@ static void test_extrusion_trim(void)
     assert(shine_pvr_extrusion(&view, cap, 3, shz_vec3_init(0, 40, 3), original) ==
            SHINE_EXTRUSION_OPEN);
 
-    /* The cut moves only the end ring, toward the cap, and leaves the
-     * fourth lane of each record alone. */
+    // Only the end ring moves toward the cap. The fourth lane belongs to the caller.
     memcpy(cut, original, sizeof cut);
     assert(shine_pvr_trim_extrusion(cut, 3, &floor, 1));
     assert(!memcmp(cut, original, 12 * sizeof(float)));
@@ -1226,7 +1225,7 @@ static void test_extrusion_trim(void)
     }
     check_trim_planes(&floor, cut + 12);
 
-    /* A surface behind the end, or one too narrow for it, cuts nothing. */
+    // A surface behind the end, or one too narrow for it, cuts nothing.
     ShineOccluder behind = floor, narrow = floor;
     behind.plane[behind.edges] = shz_vec3_init(0, 0, .01f);
     narrow.right = original[12];
@@ -1248,7 +1247,7 @@ static void test_sphere_view(void)
     assert(!shine_sphere_visible(&v, shz_vec3_init(-12, 0, 10), 1));
     assert(!shine_sphere_visible(&v, shz_vec3_init(0, 9, 10), 1));
 
-    /* Reuse the same address with a scaled and sheared camera. */
+    // Reuse the same address with a scaled and sheared camera.
     m.col[0].x = 3;
     m.col[0].z = -2;
     v = shine_sphere_view(&m, 320, -320, 320, 240, 1);
@@ -1256,8 +1255,8 @@ static void test_sphere_view(void)
     assert(shine_sphere_visible(&v, shz_vec3_init(0, 0, -2), 2));
     assert(!shine_sphere_visible(&v, shz_vec3_init(16, 0, 10), 1));
 
-    /* Independently pull all five plane normals through the matrix in
-     * double precision. Include rank-deficient transforms. */
+    // Independently pull all five plane normals through the matrix in
+    // double precision. Include rank-deficient transforms.
     uint32_t state = 1;
     for (unsigned sample = 0; sample < 1024; ++sample) {
         for (unsigned i = 0; i < 3; ++i) {
@@ -1310,7 +1309,7 @@ static void test_pvr_submit_pro_regressions(void)
     ShineDynamicMesh dyn = {0};
     assert(shine_dynamic_mesh_init(&dyn, verts, 3, strips, sizeof strips));
 
-    /* PVR_SUBMIT_PRO-05: zero PCW or bad blend rejected on immediate emit. */
+    // PVR_SUBMIT_PRO-05: zero PCW or bad blend rejected on immediate emit.
     uint32_t pkts[32][8] __attribute__((aligned(32)));
     ShineWriter w = shine_writer_ram(pkts, 32);
     ShinePvr pvr;
@@ -1326,7 +1325,7 @@ static void test_pvr_submit_pro_regressions(void)
     shine_emit_geometry(&pvr, &g_bad, SHINE_SOLID);
     assert(pvr.stats.rejected == 2u && pvr.stats.headers == 0u);
 
-    /* PVR_SUBMIT_PRO-06: DRAW_PASS invalidates cached header before entry. */
+    // PVR_SUBMIT_PRO-06: DRAW_PASS invalidates cached header before entry.
     ShineMaterial solid = shine_material(NULL, SHINE_OPAQUE, 0);
     w = shine_writer_ram(pkts, 32);
     ShineRendererSize rs = shine_renderer_size(8, 8);
@@ -1403,10 +1402,10 @@ static void test_outline(void)
         {.sx = 1, .sy = 1, .ooz = .75f},
     };
     static const int16_t strips[] = {
-        5, 0, 1, 2, 0, 1,       /* front, back, front */
-        -3, 2, 1, 0,             /* reversed */
-        3, 2, 1, 0,              /* culled */
-        4, 0, 1, 2, 3,           /* continuous */
+        5, 0, 1, 2, 0, 1,       // front, back, front
+        -3, 2, 1, 0,             // reversed
+        3, 2, 1, 0,              // culled
+        4, 0, 1, 2, 3,           // continuous
         2, 0, 1,
     };
     static const unsigned order[] = {0, 1, 2, 2, 0, 1, 2, 1, 0, 0, 1, 2, 3};
@@ -1428,8 +1427,8 @@ static const uint32_t cel_colors[] = {0xff102030u, 0xff90abcdu};
 static void test_cel_strips(void)
 {
     const ShineProjection view = {1, 1, 0, 0};
-    /* The shared BC edge crosses y=.5. Check both uses of the directed
-     * intersection, including the signed UV on the first and last point. */
+    // The shared BC edge crosses y=.5. Check both uses of the directed
+    // intersection, including the signed UV on the first and last point.
     static const ShineCelPoint points[] = {
         {1, 0, 0, .5f, 1, 0, 0, 2},
         {0, 0, 1, .5f, -1, 0, 2, 2},
@@ -1438,7 +1437,7 @@ static void test_cel_strips(void)
     };
     static const int16_t strips[] = {
         4, 0, -256, 0, 1, -256, 256, 2, 256, 0, 3, 256, 256,
-        -3, 0, -256, 0, 1, -256, 256, 2, 256, 0, /* back face */
+        -3, 0, -256, 0, 1, -256, 256, 2, 256, 0, // back face
         0
     };
     _Alignas(32) uint32_t out[10 * 8 + 1] = {0};

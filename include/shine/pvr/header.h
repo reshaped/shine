@@ -4,7 +4,7 @@
 #include <shine/pvr/packet.h>
 #include <sh4zam/shz_cdefs.h>
 
-/* Shared PowerVR2 CLX2 polygon header control bits (PCW, ISP, TSP). */
+// Shared PowerVR2 CLX2 polygon header control bits (PCW, ISP, TSP).
 enum {
     SHINE_HEADER_PCW_WORD  = 0u,
     SHINE_HEADER_ISP_WORD  = 1u,
@@ -35,7 +35,7 @@ enum {
     SHINE_TSP_UV_SIZE_MASK = 0x3fu
 };
 
-/* Both header layouts store four contiguous ARGB words. */
+// Both header layouts store four contiguous ARGB words.
 SHZ_FORCE_INLINE void shine_pvr_face_color(uint32_t *out, const float *argb)
 {
     const shz_alias_uint32_t *src = (const shz_alias_uint32_t *)argb;
@@ -45,10 +45,10 @@ SHZ_FORCE_INLINE void shine_pvr_face_color(uint32_t *out, const float *argb)
     out[3] = src[3];
 }
 
-/* Write to an open, 32-byte aligned list and return its first vertex slot.
- * Packed color needs just the four control words. A diffuse intensity uses
- * the other half of that packet. With specular, both ARGB vectors move to
- * a second packet. The input vectors need only float alignment. */
+// Write to an open, 32-byte aligned list and return its first vertex slot.
+// Packed color needs just the four control words. A diffuse intensity uses
+// the other half of that packet. With specular, both ARGB vectors move to
+// a second packet. The input vectors need only float alignment.
 static inline __attribute__((always_inline)) void *
 shine_pvr_texture_header(void *queue, uint32_t pcw, uint32_t isp, uint32_t tsp,
                          uint32_t texture, const float *color,
@@ -72,9 +72,9 @@ shine_pvr_texture_header(void *queue, uint32_t pcw, uint32_t isp, uint32_t tsp,
     return words + 8;
 }
 
-/* Switch textures on consecutive intensity strips in the same list.
- * Color type 3 reuses both face colors from the last intensity header.
- * Keep the offset mode unchanged and send just one queue. */
+// Switch textures on consecutive intensity strips in the same list.
+// Color type 3 reuses both face colors from the last intensity header.
+// Keep the offset mode unchanged and send just one queue.
 SHZ_FORCE_INLINE void *
 shine_pvr_retexture(void *queue, uint32_t pcw, uint32_t isp, uint32_t tsp,
                     uint32_t texture)

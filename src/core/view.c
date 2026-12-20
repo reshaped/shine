@@ -1,3 +1,5 @@
+// The camera looks along positive view Z. Its basis vectors form rows,
+// even though SH4ZAM stores the matrix by columns.
 #include <shine/view.h>
 #include <sh4zam/shz_trig.h>
 
@@ -9,6 +11,8 @@ ShineView shine_view(shz_vec3_t eye, shz_vec3_t target, float vertical_fov,
     shz_vec3_t forward = shz_vec3_normalize_or(shz_vec3_sub(target, eye),
                                                shz_vec3_init(0, 0, -1));
     shz_vec3_t world_up = shz_vec3_init(0, 1, 0);
+    // Looking straight up or down makes the cross product vanish.
+    // Project world X onto the view plane to fix the camera's roll.
     shz_vec3_t fallback_right = shz_vec3_normalize_or(
         shz_vec3_sub(shz_vec3_init(1, 0, 0), shz_vec3_scale(forward, forward.x)),
         shz_vec3_init(1, 0, 0));

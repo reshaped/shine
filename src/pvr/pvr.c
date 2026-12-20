@@ -1,3 +1,5 @@
+// Each renderer copies the camera and lights for its current view.
+// Model list spans depend on block order and blend, so they survive view changes.
 #include "draw.h"
 
 _Static_assert(sizeof(ShinePvrVertex) == SHINE_PACKET_ALIGN, "Packed vertex size");
@@ -12,6 +14,7 @@ static bool begin_view(ShinePvr *pvr, const ShineView *view,
         return false;
     pvr->view = *view;
     pvr->pipeline = pipeline;
+    // The temporary pipeline still points at the caller's view.
     pvr->pipeline.view = &pvr->view;
     pvr->cursor = cursor;
     pvr->writer = writer;
@@ -68,6 +71,8 @@ bool shine_model_init(ShineModel *out, const ShineMesh *mesh,
         !materials || count < mesh->material_count)
         return false;
 
+    // Each half-open span may include blocks for other lists. The draw loop
+    // checks the material again so interleaved blocks keep their order.
     ShineModel model = {.mesh = mesh, .materials = materials};
     for (unsigned i = 0; i < mesh->block_count; ++i) {
         if (mesh->blocks[i].material >= mesh->material_count)

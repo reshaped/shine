@@ -4,8 +4,8 @@
 #include <stdint.h>
 #include <sh4zam/shz_vector.h>
 
-/* An index consumes one signed halfword. The output cursor is also the
- * next input, so the SH-4 can advance it in the same instruction. */
+// An index consumes one signed halfword. The output cursor is also the
+// next input, so the SH-4 can advance it in the same instruction.
 SHZ_FORCE_INLINE int shine_next_index(int16_t **cursor)
 {
 #if SHZ_BACKEND == SHZ_SH4
@@ -21,9 +21,9 @@ SHZ_FORCE_INLINE int shine_next_index(int16_t **cursor)
 #endif
 }
 
-/* Consecutive floats, four-byte aligned. The SH-4 has post-increment
- * loads and pre-decrement stores for individual FPU registers. Use those
- * directly so packed vertices need no alignment padding or FPSCR changes. */
+// Consecutive floats, four-byte aligned. The SH-4 has post-increment
+// loads and pre-decrement stores for individual FPU registers. Use those
+// directly so packed vertices need no alignment padding or FPSCR changes.
 SHZ_FORCE_INLINE shz_vec2_t shine_load2(const void *p)
 {
     shz_vec2_t v;
@@ -114,7 +114,7 @@ SHZ_FORCE_INLINE void shine_store4(void *p, float x, float y, float z, float w)
 #endif
 }
 
-/* Screen X, Y, reciprocal depth and two texture coordinates. */
+// Screen X, Y, reciprocal depth and two texture coordinates.
 SHZ_FORCE_INLINE void shine_store5(void *p, float x, float y, float z, float u, float v)
 {
 #if SHZ_BACKEND == SHZ_SH4

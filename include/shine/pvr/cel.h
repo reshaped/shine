@@ -13,10 +13,10 @@ typedef struct {
     float x, y, ooz, u, v;
 } ShineCelCut;
 
-/* Intersect a visible edge with the zero-light boundary. One endpoint
- * has positive intensity and the other has nonpositive intensity. Preserve
- * edge direction: reversing the lerp can move a shared edge by an ulp.
- * Emit one interior vertex and optionally save it for the adjacent face. */
+// Intersect a visible edge with the zero-light boundary. One endpoint
+// has positive intensity and the other has nonpositive intensity. Preserve
+// edge direction: reversing the lerp can move a shared edge by an ulp.
+// Emit one interior vertex and optionally save it for the adjacent face.
 static inline uint32_t *shine_sq_emit_cel_cut(uint32_t *sq,
     const ShineProjection *view, const ShineCelCorner *a, const ShineCelCorner *b,
     uint32_t color, ShineCelCut *save)
@@ -53,14 +53,14 @@ static inline const uint8_t (*shine_cel_order(void))[4]
     return order;
 }
 
-/* Emit a five-packet flat-shaded strip for a triangle that crosses the light
- * boundary. Vertices must be projected and lit must be 0 or 1. The first
- * and last corners are always light and dark respectively. The middle
- * packet is a cut on AB or BC. A second cut trades places with the third
- * original corner depending on which half contains two originals.
- *
- * Pass the preceding triangle's BC result as prior only for a shared AB
- * edge. Save BC if it crosses. prior and save must be disjoint or null. */
+// Emit a five-packet flat-shaded strip for a triangle that crosses the light
+// boundary. Vertices must be projected and lit must be 0 or 1. The first
+// and last corners are always light and dark respectively. The middle
+// packet is a cut on AB or BC. A second cut trades places with the third
+// original corner depending on which half contains two originals.
+//
+// Pass the preceding triangle's BC result as prior only for a shared AB
+// edge. Save BC if it crosses. prior and save must be disjoint or null.
 static inline uint32_t *shine_sq_emit_cel_face(uint32_t *sq,
     const ShineProjection *view, const ShineCelCorner tri[3],
     const uint32_t colors[2], const ShineCelCut *prior, ShineCelCut *save)
@@ -95,9 +95,9 @@ static inline uint32_t *shine_sq_emit_cel_face(uint32_t *sq,
     return shine_sq_emit_vtx_pos(sq, SHINE_PVR_EOL, &last->point->sx, &last->u, colors[0]);
 }
 
-/* Textured, flat-shaded, near-plane-clear input. Each signed length is
- * followed by triples of (uint16 point index, int16 u, int16 v). The
- * light boundary takes at most five packets per triangle. */
+// Textured, flat-shaded, near-plane-clear input. Each signed length is
+// followed by triples of (uint16 point index, int16 u, int16 v). The
+// light boundary takes at most five packets per triangle.
 static inline void shine_sq_cel_corner(uint32_t *sq, const ShineCelPoint *p,
                                      const int16_t *corner, float scale,
                                      uint32_t command, const uint32_t *colors)
@@ -196,7 +196,7 @@ _Static_assert(sizeof(ShineCelPoint) == 32 && sizeof(ShineCelIndexed) == 116,
                "SH-4 cel strip layout");
 #endif
 
-/* Winding, strip restart and light cuts in one loop. */
+// Winding, strip restart and light cuts in one loop.
 static inline __attribute__((always_inline)) uint32_t *
 shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
     const ShineCelPoint *vertices, float scale, ShineCelState *work,
@@ -215,9 +215,9 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
     register ShineCelState *state __asm__("r11") = work;
     register float unit __asm__("fr12") = scale;
     __asm__ volatile(
-        /* r8 addresses the first corner of the current face. r9 is the SQ
-         * cursor. r10 and r11 address the point array and work record.
-         * r4/r13/r5 track A/B/C. A nonzero r7 indicates an open strip. */
+        // r8 addresses the first corner of the current face. r9 is the SQ
+        // cursor. r10 and r11 address the point array and work record.
+        // r4/r13/r5 track A/B/C. A nonzero r7 indicates an open strip.
         "0: mov.w @r8+,r4\n\t"
         "fldi1 fr15\n\t"
         "cmp/pz r4\n\t"
@@ -251,8 +251,8 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         "fsub fr4,fr13\n\t"
         "mov #0,r7\n\t"
         "fsub fr5,fr14\n\t"
-        /* Keep B.xy and AB.xy across the loop. Round dx*ey before
-         * fusing (-dy)*ex exactly as in the scalar winding test. */
+        // Keep B.xy and AB.xy across the loop. Round dx*ey before
+        // fusing (-dy)*ex exactly as in the scalar winding test.
         "3: mov.w @(12,r8),r0\n\t"
         "mov #5,r2\n\t"
         "extu.w r0,r5\n\t"
@@ -296,7 +296,7 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         " mov #-32,r2\n\t"
         "bra 21f\n\t"
         " mov r13,r4\n\t"
-        /* A back face closes the current interval and drops the cut. */
+        // A back face closes the current interval and drops the cut.
         "10: tst r7,r7\n\t"
         "bt.s 20f\n\t"
         " mov #0,r6\n\t"
@@ -322,8 +322,8 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         " mov.l r0,@(8,r11)\n\t"
         "bra 99f\n\t"
         " nop\n\t"
-        /* Emit B and close, or enter at 40 with the point, UV
-         * address and command supplied by the caller. */
+        // Label 38 closes the strip with B. Callers entering at 40
+        // supply the point, UV address and command themselves.
         "38: mov r8,r7\n\t"
         "mov r13,r3\n\t"
         "add #6,r7\n\t"
@@ -356,8 +356,8 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         "pref @r9\n\t"
         "rts\n\t"
         " add #32,r9\n\t"
-        /* Adjacent splits share the last BC cut. An indexed stream
-         * also retains the converted UVs of the shared corners. */
+        // Adjacent splits share the last BC cut. An indexed stream
+        // also retains the converted UVs of the shared corners.
         "11: shll2 r1\n\t"
         "add r2,r2\n\t"
         "or r2,r1\n\t"
@@ -437,8 +437,8 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         "fmov.s @(r0,r11),fr12\n\t"
         "shll16 r5\n\t"
         "shll8 r5\n\t"
-        /* Keep the live AB slope and winding in fr13..15. Reuse the
-         * strip registers for the plan and projection. All calls are local. */
+        // Keep the live AB slope and winding in fr13..15. Reuse the
+        // strip registers for the plan and projection. All calls are local.
         "bsr 10f\n\t"
         " mov.b @r10, r0\n\t"
         "mov.b @(3,r10), r0\n\t"
@@ -487,7 +487,7 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         " mov.b @(2,r10), r0\n\t"
         "bra 30f\n\t"
         " nop\n\t"
-        /* Original corner, or a saved cut with contiguous XYZUV. */
+        // Original corner, or a saved cut with contiguous XYZUV.
         "10: add r8, r0\n\t"
         "mov.l @r0+, r1\n\t"
         "add #4, r1\n\t"
@@ -506,7 +506,7 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
         "pref @r9\n\t"
         "rts\n\t"
         " add #32, r9\n\t"
-        /* BC is the only cut that can be reused by a neighbour. */
+        // BC is the only cut that can be reused by a neighbour.
         "60: tst #4, r0\n\t"
         "bt 22f\n\t"
         "21: mov r8, r0\n\t"
@@ -623,10 +623,10 @@ static inline uint32_t *shine_sq_emit_cel_strips(uint32_t *sq,
 #endif
 }
 
-/* Uniform-color strips, with either bare indices or index/U/V triples.
- * Signed lengths give the initial winding. Emit each front-facing interval
- * as one strip and retain the shared edge at a restart. Input must be
- * clear of the near plane. Reserve three packets per triangle. */
+// Uniform-color strips, with either bare indices or index/U/V triples.
+// Signed lengths give the initial winding. Emit each front-facing interval
+// as one strip and retain the shared edge at a restart. Input must be
+// clear of the near plane. Reserve three packets per triangle.
 static inline uint32_t *shine_sq_unlit_corner(uint32_t *sq, uint32_t cmd,
     const ShineCelPoint *pt, uint32_t color, const int16_t *idx, float unit)
 {
@@ -677,8 +677,8 @@ static inline uint32_t *shine_sq_emit_unlit_scalar(uint32_t *sq,
     return sq;
 }
 
-/* The front-face loop is identical for outlines and textured unlit
- * surfaces. Only fetch UVs for corners which survive winding tests. */
+// The front-face loop is identical for outlines and textured unlit
+// surfaces. Only fetch UVs for corners which survive winding tests.
 SHINE_SQ_INLINE uint32_t *shine_sq_unlit_kernel(uint32_t *sq,
     const ShineCelPoint *points, const int16_t *indices, unsigned strips,
     uint32_t color, float unit, int textured)
@@ -686,8 +686,8 @@ SHINE_SQ_INLINE uint32_t *shine_sq_unlit_kernel(uint32_t *sq,
 #if defined(__sh__) && defined(__OPTIMIZE__)
     if (!strips)
         return sq;
-    /* On entry to a write src addresses C.u. A and B trail by two
-     * and one triples. The last EOL writes C before advancing. */
+    // On entry to a write src addresses C.u. A and B trail by two
+    // and one triples. The last EOL writes C before advancing.
 #define SHINE_UNLIT_WRITE(xyz, cmd, delta)                                   \
     ".if %O[tex]\n\t"                                                        \
     "mov %[src],r5\n\t"                                                      \
@@ -757,8 +757,8 @@ SHINE_SQ_INLINE uint32_t *shine_sq_unlit_kernel(uint32_t *sq,
         "fmov.s @r6,fr5\n\t"
         "fsub fr4,fr2\n\t"
         "fsub fr5,fr3\n\t"
-        /* A/B in r1/r2 point at sx. A zero r1 means an open strip.
-         * Keep AB and B.xy in fr2..5, C.xy in fr6..7. */
+        // A/B in r1/r2 point at sx. A zero r1 means an open strip.
+        // Keep AB and B.xy in fr2..5, C.xy in fr6..7.
         "2:\n\t"
         ".if %O[tex]\n\t"
         "add #4,%[src]\n\t"
@@ -830,7 +830,7 @@ static inline uint32_t *shine_sq_emit_outline(uint32_t *sq,
     return shine_sq_unlit_kernel(sq, points, indices, strips, color, 0.f, 0);
 }
 
-/* Textured triples require a nonzero UV scale. */
+// Textured triples require a nonzero UV scale.
 static inline uint32_t *shine_sq_emit_unlit_uv(uint32_t *sq,
     const ShineCelPoint *points, const int16_t *indices, unsigned strips,
     uint32_t color, float unit)

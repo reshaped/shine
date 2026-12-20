@@ -4,6 +4,8 @@
 #include <shine/geometry.h>
 #include <shine/project.h>
 
+// A closed side reaches the viewport edge. Objects extending past that
+// side stay hidden because the viewport clips the excess.
 enum {
     SHINE_PVR_WALL_EDGE_LEFT   = 1u << 0,
     SHINE_PVR_WALL_EDGE_RIGHT  = 1u << 1,
@@ -11,7 +13,7 @@ enum {
     SHINE_PVR_WALL_EDGE_BOTTOM = 1u << 3
 };
 
-#define SHINE_PVR_WALL_COORD_MAX     8192.0f /* Max screen |X|, |Y| in pixels */
+#define SHINE_PVR_WALL_COORD_MAX     8192.0f // Max screen |X|, |Y| in pixels
 #define SHINE_PVR_WALL_INV_Z_MIN     0x1p-14f
 #define SHINE_PVR_WALL_INV_Z_MAX     1.0f
 #define SHINE_PVR_WALL_INSET_PX      4.0f
@@ -19,15 +21,15 @@ enum {
 #define SHINE_PVR_WALL_DEPTH_FACTOR  1.04f
 #define SHINE_PVR_WALL_DEPTH_MARGIN  1.0f
 
-/* Largest opaque screen rectangle offered in this view. Clear area = 0 on
- * view or target change. depth is conservative view-space Z (not 1/Z). */
+// Largest opaque screen rectangle offered in this view. Clear area = 0 on
+// view or target change. depth is conservative view-space Z (not 1/Z).
 typedef struct {
     float area, depth;
     float left, right, top, bottom;
     uint32_t closed_edges;
 } ShinePvrWall;
 
-/* True for binary32 screen X, Y in (-8192, 8192) and 1/Z in [2^-14, 1). */
+// True for binary32 screen X, Y in (-8192, 8192) and 1/Z in [2^-14, 1).
 static inline bool shine_pvr_wall_vertex_in_range(shz_vec3_t p)
 {
     return SHZ_CONVERT(uint32_t, shz_fabsf(p.x)) < SHZ_CONVERT(uint32_t, SHINE_PVR_WALL_COORD_MAX) &&
@@ -36,8 +38,8 @@ static inline bool shine_pvr_wall_vertex_in_range(shz_vec3_t p)
            SHZ_CONVERT(uint32_t, p.z) < SHZ_CONVERT(uint32_t, SHINE_PVR_WALL_INV_Z_MAX);
 }
 
-/* Offer a guaranteed opaque quad strip (X/Y/inv_z) for a positive viewport.
- * Rejection leaves *wall unchanged. */
+// Offer a guaranteed opaque quad strip (X/Y/inv_z) for a positive viewport.
+// Rejection leaves *wall unchanged.
 static inline void shine_pvr_wall_offer(ShinePvrWall *wall,
     shz_vec3_t a, shz_vec3_t b, shz_vec3_t c, shz_vec3_t d,
     float width, float height)
@@ -96,8 +98,8 @@ static inline void shine_pvr_wall_offer(ShinePvrWall *wall,
                          (u >= height ? SHINE_PVR_WALL_EDGE_BOTTOM : 0u);
 }
 
-/* Test finite ordered model-space [low, high] using active affine XMTRX and
- * matching projection. True certifies occlusion; false means not proven. */
+// Test finite ordered model-space [low, high] using active affine XMTRX and
+// matching projection. True certifies occlusion; false means not proven.
 static inline bool shine_pvr_wall_hides(const ShinePvrWall *wall,
     const float low[3], const float high[3], const ShineProjection *screen)
 {

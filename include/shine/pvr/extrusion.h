@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <shine/project.h>
 
-/* Projected extrusion ring layout: consecutive rings of count 4-float records.
- * Lanes 0..2 hold (screen_x/screen_y/inv_z); lane 3 is unused. */
+// Projected extrusion ring layout: consecutive rings of count 4-float records.
+// Lanes 0..2 hold (screen_x/screen_y/inv_z); lane 3 is unused.
 #define SHINE_EXTRUSION_CUT_PAD_PX     8.0f
 #define SHINE_EXTRUSION_START_PAD_PX   (SHINE_EXTRUSION_CUT_PAD_PX - 0.5f)
 #define SHINE_EXTRUSION_MAX_EXTEND_T   2.0f
@@ -13,14 +13,15 @@
 #define SHINE_EXTRUSION_COORD_LIMIT    32768.0f
 #define SHINE_EXTRUSION_FAN_INBOARD_PX 64.0f
 
+// Only OPEN lets the caller omit the far cap. CLIP may leave partial rings.
 typedef enum {
-    SHINE_EXTRUSION_CLIP,   /* Fallback to general clipper; discard output. */
-    SHINE_EXTRUSION_CLOSED, /* Both caps project inside the view. */
-    SHINE_EXTRUSION_OPEN    /* Far ring lies on one cut plane 8 px off view. */
+    SHINE_EXTRUSION_CLIP,   // Fallback to general clipper; discard output.
+    SHINE_EXTRUSION_CLOSED, // Both caps project inside the view.
+    SHINE_EXTRUSION_OPEN    // Far ring lies on one cut plane 8 px off view.
 } ShineExtrusion;
 
-/* Internal helper for shine_pvr_extrusion's validated receding-ray case.
- * Requires count > 0 and disjoint output[8*count]. Discard output on CLIP. */
+// Internal helper for shine_pvr_extrusion's validated receding-ray case.
+// Requires count > 0 and disjoint output[8*count]. Discard output on CLIP.
 static inline ShineExtrusion shine_pvr_closed_extrusion(const ShineProjection *view,
     const float *points, unsigned count, shz_vec3_t ray, float *output)
 {
@@ -45,10 +46,10 @@ static inline ShineExtrusion shine_pvr_closed_extrusion(const ShineProjection *v
     return SHINE_EXTRUSION_CLOSED;
 }
 
-/* Project count view-space XYZ points and ray into disjoint output[8*count].
- * Writes near ring then far ring (4 floats/record, lanes 0..2 valid).
- * OPEN cuts all rays on one plane 8 px outside a viewport edge with |XY| < 32768.
- * Zero count or CLIP leaves output unusable. */
+// Project count view-space XYZ points and ray into disjoint output[8*count].
+// Writes near ring then far ring (4 floats/record, lanes 0..2 valid).
+// OPEN cuts all rays on one plane 8 px outside a viewport edge with |XY| < 32768.
+// Zero count or CLIP leaves output unusable.
 static inline ShineExtrusion shine_pvr_extrusion(const ShineProjection *view,
     const float *points, unsigned count, shz_vec3_t ray, float *output)
 {
@@ -80,7 +81,7 @@ static inline ShineExtrusion shine_pvr_extrusion(const ShineProjection *view,
         float y = shz_opaquef(p.y * view->scale_y);
         float sx = shz_opaquef(x * iz);
         float sy = shz_opaquef(y * iz);
-        /* Keep every start at least 0.5 px inside the cut so rays go forward. */
+        // Keep every start at least 0.5 px inside the cut so rays go forward.
         if (SHZ_CONVERT(uint32_t, shz_fabsf(sx)) >
                 SHZ_CONVERT(uint32_t, view->cx + SHINE_EXTRUSION_START_PAD_PX) ||
             SHZ_CONVERT(uint32_t, shz_fabsf(sy)) >
@@ -107,23 +108,23 @@ static inline ShineExtrusion shine_pvr_extrusion(const ShineProjection *view,
                 return SHINE_EXTRUSION_CLIP;
         }
 
-        /* t = distance / span. Keep both intersection and depth scaled by span. */
+        // t = distance / span. Keep both intersection and depth scaled by span.
         float distance = shz_fabsf(limit * p.z - (cut_y ? y : x));
         float depth_at_edge = shz_fmaf(distance, dz, p.z * span);
         if (depth_at_edge < span)
             return SHINE_EXTRUSION_CLIP;
-        /* Extend a receding ray only when its endpoint gap stays offscreen. */
+        // Extend a receding ray only when its endpoint gap stays offscreen.
         if (distance > span && (dz <= 0 || distance > SHINE_EXTRUSION_MAX_EXTEND_T * span ||
                                 distance - span > SHINE_EXTRUSION_MAX_GAP_PX * (p.z + dz))) {
             if (dz <= 0)
                 return SHINE_EXTRUSION_CLIP;
-            /* The vanishing point can be outside while every finite end is
-             * still on screen. Keep both caps in that case. Reproject all
-             * rays, including any already cut against the exit plane. */
+            // The vanishing point can be outside while every finite end is
+            // still on screen. Keep both caps in that case. Reproject all
+            // rays, including any already cut against the exit plane.
             return shine_pvr_closed_extrusion(view, points - 3 * i, count,
                                                 ray, output - 4 * i);
         }
-        /* Bound the final submitted off-axis coordinate to tile-safe < 32768. */
+        // Bound the final submitted off-axis coordinate to tile-safe < 32768.
         float other = shz_fmaf(distance, cut_y ? dx : dy, (cut_y ? x : y) * span);
         if (shz_fabsf(other) > depth_at_edge * SHINE_EXTRUSION_COORD_LIMIT)
             return SHINE_EXTRUSION_CLIP;
@@ -138,12 +139,12 @@ static inline ShineExtrusion shine_pvr_extrusion(const ShineProjection *view,
     return SHINE_EXTRUSION_OPEN;
 }
 
-/* For a receding ray, (x/z, y/z, 1/z) moves along a line to a common
- * vanishing point. Beyond the shared exit plane of an untrimmed OPEN ring
- * every continuation stays outside the view. Each silhouette edge may
- * therefore use one triangle to that point. Use a small positive reciprocal
- * depth at infinity and limit the relative perturbation there to 2^-22.
- * Never use a ground-trimmed ring or an extrusion that needs a far cap. */
+// For a receding ray, (x/z, y/z, 1/z) moves along a line to a common
+// vanishing point. Beyond the shared exit plane of an untrimmed OPEN ring
+// every continuation stays outside the view. Each silhouette edge may
+// therefore use one triangle to that point. Use a small positive reciprocal
+// depth at infinity and limit the relative perturbation there to 2^-22.
+// Never use a ground-trimmed ring or an extrusion that needs a far cap.
 static inline bool shine_pvr_extrusion_fan(const float *rings, unsigned count,
     shz_vec3_t delta, float cx, float cy, shz_vec3_t *tip)
 {
@@ -172,10 +173,10 @@ static inline bool shine_pvr_extrusion_fan(const float *rings, unsigned count,
     return true;
 }
 
-/* Test whether open rings can fan to vanishing point (cx + dx/dz, cy + dy/dz).
- * Supply untrimmed open rings and delta = (ray.x*scale_x, ray.y*scale_y, ray.z).
- * Requires every exit at most 64 px inboard of the selected corner edges;
- * sets tip.z = 2^-32 (positive offset from ideal 0 inv_z). False leaves *tip untouched. */
+// Test whether open rings can fan to vanishing point (cx + dx/dz, cy + dy/dz).
+// Supply untrimmed open rings and delta = (ray.x*scale_x, ray.y*scale_y, ray.z).
+// Requires every exit at most 64 px inboard of the selected corner edges;
+// sets tip.z = 2^-32 (positive offset from ideal 0 inv_z). False leaves *tip untouched.
 static inline bool shine_pvr_corner_fan(const float *rings, unsigned count,
     shz_vec3_t delta, float cx, float cy, shz_vec3_t *tip)
 {
@@ -200,7 +201,7 @@ static inline bool shine_pvr_corner_fan(const float *rings, unsigned count,
     return true;
 }
 
-/* Replace far ring (lanes 0..2) in place so two rings sit at fractions [0, 1/4]. */
+// Replace far ring (lanes 0..2) in place so two rings sit at fractions [0, 1/4].
 static inline void shine_pvr_quarter_extrusion(float *points, unsigned count)
 {
     float *end = points + (size_t)SHINE_VOLUME_RECORD_FLOATS * count;
@@ -211,8 +212,8 @@ static inline void shine_pvr_quarter_extrusion(float *points, unsigned count)
     }
 }
 
-/* Expand 2 input rings into 3 rings (lanes 0..2) at fractions [0, 1/2, 1].
- * Caller supplies storage for 3*count records (12*count floats). */
+// Expand 2 input rings into 3 rings (lanes 0..2) at fractions [0, 1/2, 1].
+// Caller supplies storage for 3*count records (12*count floats).
 static inline void shine_pvr_bisect_extrusion(float *points, unsigned count)
 {
     size_t stride = (size_t)SHINE_VOLUME_RECORD_FLOATS * count;
@@ -228,9 +229,9 @@ static inline void shine_pvr_bisect_extrusion(float *points, unsigned count)
     }
 }
 
-/* Expand 2 input rings into 4 rings (lanes 0..2).
- * Cuts sit at 0..1/4..5/8..1, or 0..3/8..3/4..1 when late.
- * Caller supplies storage for 4*count records. */
+// Expand 2 input rings into 4 rings (lanes 0..2).
+// Cuts sit at 0..1/4..5/8..1, or 0..3/8..3/4..1 when late.
+// Caller supplies storage for 4*count records.
 static inline void shine_pvr_trisect_extrusion(float *points, unsigned count, bool late)
 {
     float first = late ? 0.375f : 0.25f;

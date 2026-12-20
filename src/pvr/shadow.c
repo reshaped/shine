@@ -1,8 +1,10 @@
+// Cull a modifier volume as a unit. Dropping an individual face can
+// change which pixels count as inside the volume.
 #include "draw.h"
 #include <string.h>
 
-/* A modifier triangle spans two store queues. Its third point straddles
- * the boundary, leaving six unused words after the depth. */
+// A modifier triangle spans two store queues. Its third point straddles
+// the boundary, leaving six unused words after the depth.
 typedef struct {
     uint32_t flags;
     ShineShadowPoint a, b;
@@ -191,7 +193,7 @@ SHZ_FORCE_INLINE void emit_shadow_face(PacketBatch *b,
           "=m"(*(uint32_t (*)[8])head)
         : [d] "r"(head), [p0] "r"(p0), [p1] "r"(p1), [p2] "r"(p2),
           [eol] "r"(eol), "m"(*p0), "m"(*p1), "m"(*p2));
-    /* Words 2..7 of the second modifier queue are unused padding on CLX2. */
+    // Words 2..7 of the second modifier queue are unused padding on CLX2.
     __asm__ volatile(
         "mov.l  @(4, %[p2]), %[t0]\n\t"
         "mov.l  @(8, %[p2]), %[t1]\n\t"
@@ -228,8 +230,8 @@ static void faces(Renderer *r, const ShineShadowPoint *points,
 
 void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
 {
-    /* PowerVR2 registers the terminal triangle across every tile of the volume.
-     * Promoting the widest face to terminal saves per-tile modifier visits. */
+    // PowerVR2 registers the terminal triangle across every tile of the volume.
+    // Promoting the widest face to terminal saves per-tile modifier visits.
     static const uint32_t body[4] = {SHADOW_MOD_BODY_PCW, 0, 0, 0};
     static const uint32_t last[4] = {SHADOW_MOD_LAST_PCW, SHADOW_MOD_LAST_ISP, 0, 0};
     size_t terminal = 0;
@@ -237,6 +239,8 @@ void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
         return;
 
     size_t count = shadow->triangle_count;
+    // Reserve through the terminal triangle before emitting any chunk.
+    // A partial volume would leave its last modifier header missing.
     size_t need = 2u * count + (count > 1 ? 2u : 1u);
     if (!renderer_reserve(r, need))
         return;

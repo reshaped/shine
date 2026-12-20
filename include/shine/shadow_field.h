@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-/* Static shadow query field for dynamic objects entering baked world shadows.
- * Each hull stores a world AABB and outward planes (ax+by+cz+d <= 0). */
+// Static shadow query field for dynamic objects entering baked world shadows.
+// Each hull stores a world AABB and outward planes (ax+by+cz+d <= 0).
 
 typedef struct {
     float nx, ny, nz, d;
@@ -21,16 +21,16 @@ typedef struct {
     uint16_t plane_count;
 } ShineShadowHull;
 
-/* Borrowed arrays: hulls holds hull_count entries. Each nonempty hull range
- * [first_plane, first_plane + plane_count) must lie within live planes. */
+// Borrowed arrays: hulls holds hull_count entries. Each nonempty hull range
+// [first_plane, first_plane + plane_count) must lie within live planes.
 typedef struct {
     const ShineShadowHull *hulls;
     const ShineShadowPlane *planes;
     uint32_t hull_count;
 } ShineShadowField;
 
-/* Returns true if (x, y, z) lies inside any hull (AABB alone if plane_count
- * is 0). Null field, null hulls, zero hulls, or NaN coordinates return false. */
+// Returns true if (x, y, z) lies inside any hull (AABB alone if plane_count
+// is 0). Null field, null hulls, zero hulls, or NaN coordinates return false.
 static inline bool shine_shadow_field_test(const ShineShadowField *field,
                                            float x, float y, float z)
 {

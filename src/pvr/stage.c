@@ -1,4 +1,4 @@
-/* Stage arena layout, preorder cell BVH, LOD selection, and prepared emission. */
+// Stage arena layout, preorder cell BVH, LOD selection, and prepared emission.
 #include <shine/stage.h>
 #include <shine/pvr/header.h>
 #include "draw.h"
@@ -13,17 +13,17 @@ enum {
     STAGE_NO_CELL       = 0xffffu,
     STAGE_NODE_CULLED   = 0xffu,
     STAGE_MAX_CELLS     = 32768u,
-    /* Median split of up to 32,768 leaves reaches depth at most 15 (16 levels). */
+    // Median split of up to 32,768 leaves reaches depth at most 15 (16 levels).
     STAGE_BVH_MAX_DEPTH = 16u
 };
 
 typedef struct {
     float low[3], high[3];
-    uint16_t skip;   /* Next node index when subtree is culled */
-    uint16_t cell;   /* Leaf cell ID, or STAGE_NO_CELL for interior node */
-    uint16_t coarse; /* Coarse LOD substitute cell ID, or STAGE_NO_CELL */
-    uint8_t  lists;  /* Reserved alignment pad */
-    uint8_t  depth;  /* Tree depth (0..STAGE_BVH_MAX_DEPTH - 1) */
+    uint16_t skip;   // Next node index when subtree is culled
+    uint16_t cell;   // Leaf cell ID, or STAGE_NO_CELL for interior node
+    uint16_t coarse; // Coarse LOD substitute cell ID, or STAGE_NO_CELL
+    uint8_t  lists;  // Reserved alignment pad
+    uint8_t  depth;  // Tree depth (0..STAGE_BVH_MAX_DEPTH - 1)
 } ShineStageNode;
 
 _Static_assert(sizeof(ShineStageNode) == 32, "One BVH node per SH-4 cache line");
@@ -152,7 +152,7 @@ static bool compute_cell_leaf(const ShineWorldScene *sc, uint16_t cid,
                               ShineStageNode *leaf)
 {
     const ShineWorldCell *cell = &sc->cells[cid];
-    /* Automatic BVH admits only primary cells; alternates stay explicit. */
+    // Automatic BVH admits only primary cells; alternates stay explicit.
     if (cell->variant != 0)
         return false;
 
@@ -167,7 +167,7 @@ static bool compute_cell_leaf(const ShineWorldScene *sc, uint16_t cid,
         if (target < sc->cell_count &&
             sc->cells[target].variant == SHINE_STAGE_LOD_VARIANT) {
             coarse = (uint16_t)target;
-            /* Union coarse bounds conservatively if custom assets protrude. */
+            // Union coarse bounds conservatively if custom assets protrude.
             (void)accumulate_cell_bounds(sc, coarse, lo, hi, &seeded);
         }
     }
@@ -265,8 +265,8 @@ ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
             ++primary;
     }
 
-    /* Seed primary leaves at nodes[primary - 1 .. 2*primary - 2].
-     * Each subtree satisfies start - cursor >= count - 1, keeping leaves safe. */
+    // Seed primary leaves at nodes[primary - 1 .. 2*primary - 2].
+    // Each subtree satisfies start - cursor >= count - 1, keeping leaves safe.
     if (primary > 0) {
         unsigned leaf_base = primary - 1u;
         unsigned w = 0;
@@ -277,7 +277,7 @@ ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
                 ++w;
         }
 
-        /* Iterative in-place top-down BVH over nodes[leaf_base .. 2*primary - 2]. */
+        // Iterative in-place top-down BVH over nodes[leaf_base .. 2*primary - 2].
         struct BuildJob {
             unsigned start, count, depth;
         } stack[STAGE_BVH_MAX_DEPTH + 1u];
@@ -319,7 +319,7 @@ ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
             float sx = chi[0] - clo[0], sy = chi[1] - clo[1], sz = chi[2] - clo[2];
             unsigned axis = (sx >= sy && sx >= sz) ? 0u : (sz >= sy ? 2u : 1u);
 
-            /* Median partition nodes[s .. s + cnt - 1] on overflow-safe midpoints. */
+            // Median partition nodes[s .. s + cnt - 1] on overflow-safe midpoints.
             unsigned mid = s + cnt / 2;
             unsigned ql = s, qh = s + cnt - 1;
             while (ql < qh) {
@@ -356,12 +356,12 @@ ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
             out_node->coarse = STAGE_NO_CELL;
             out_node->lists = 0;
             out_node->depth = (uint8_t)depth;
-            /* A full binary subtree with cnt leaves occupies 2*cnt - 1 nodes. */
+            // A full binary subtree with cnt leaves occupies 2*cnt - 1 nodes.
             out_node->skip = (uint16_t)(idx + 2u * cnt - 1u);
 
             unsigned left_cnt = cnt / 2;
             unsigned right_cnt = cnt - left_cnt;
-            /* Push right then left so left subtree writes immediately after idx. */
+            // Push right then left so left subtree writes immediately after idx.
             stack[sp++] = (struct BuildJob){s + left_cnt, right_cnt, job.depth + 1u};
             stack[sp++] = (struct BuildJob){s, left_cnt, job.depth + 1u};
         }
@@ -455,6 +455,8 @@ static bool prepare_stage_camera(ShineStage *stage, const ShineView *view,
         !(view->focal_x > 0 && view->focal_y > 0))
         return false;
 
+    // Several cell selections can share a frame. Start a new stamp only
+    // for a new view so overlapping selections draw shared blocks once.
     if (frame_id != 0 && stage->prepared && stage->last_frame_id == frame_id)
         return true;
 
@@ -473,6 +475,8 @@ static bool prepare_stage_camera(ShineStage *stage, const ShineView *view,
     shz_vec3_t x = view->camera.left.xyz;
     shz_vec3_t y = view->camera.up.xyz;
     shz_vec3_t z = view->camera.forward.xyz;
+    // Recover the eye from the inverse affine transform. A transpose
+    // alone would give cone culling the wrong eye for a scaled camera.
     shz_vec3_t a = shz_vec3_cross(y, z);
     float det = shz_vec3_dot(x, a);
     if (shz_fabsf(det) > 1e-6f) {
@@ -496,8 +500,8 @@ static bool prepare_stage_camera(ShineStage *stage, const ShineView *view,
     return true;
 }
 
-/* Test a BVH node AABB against active frustum planes.
- * Returns STAGE_NODE_CULLED when culled, else narrowed child plane mask. */
+// Test a BVH node AABB against active frustum planes.
+// Returns STAGE_NODE_CULLED when culled, else narrowed child plane mask.
 static inline uint8_t test_bvh_node(const ShineWorldFrame *f, const float low[3],
                                     const float high[3], uint8_t active)
 {
@@ -538,6 +542,8 @@ static inline uint16_t pick_cell_lod(const ShineStage *stage, const ShineStageNo
     const ShineWorldPlane *near_p = &stage->frame.planes[0];
     float depth = shz_fipr(near_p->a, near_p->b, near_p->c, near_p->d,
                            cx, cy, cz, 1.0f) + stage->frame.near_z;
+    // Close to the cell, center depth can understate its apparent size.
+    // Keep full detail until the center is more than one box diagonal away.
     if (depth > stage->frame.near_z && depth > diameter &&
         diameter * stage->focal_max < stage->detail_pixels * depth)
         return n->coarse;
@@ -590,6 +596,8 @@ unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
             chosen_cnt = (unsigned)cell_count;
         }
     } else {
+        // A parent wholly inside a plane clears that test for both children.
+        // Preorder keeps the parent mask available when a skip reaches a sibling.
         uint8_t masks[STAGE_BVH_MAX_DEPTH];
         masks[0] = (uint8_t)stage->frame.active_planes;
         unsigned vis_count = 0;
@@ -659,6 +667,8 @@ static bool emit_stage_cells_list(ShineStage *stage, const uint16_t *cells,
         uint32_t *last_sq = (uint32_t *)writer->dest;
         if (!last_sq)
             return false;
+        // The SQ cursor names the last queue used. The world writer takes
+        // the next address. Only bit 5 selects between the two queues.
         void *next_ta = (void *)(uintptr_t)(SHINE_SQ_TA_BASE | ((*last_sq ^ 32u) & 32u));
         void *end = shine_world_scene_draw_ex(
             &stage->scene, &stage->frame,

@@ -1,3 +1,5 @@
+// SHN1 stores the directory before the per-block data. Validate the exact
+// layout emitted by tools/mesh.py before exposing pointers into the file.
 #include <shine/mesh.h>
 #include <float.h>
 #include <string.h>
@@ -5,7 +7,7 @@
 typedef struct {
     uint8_t magic[4];
     uint32_t size, blocks, materials, flags;
-    uint32_t reserved[3];
+    uint32_t reserved[3]; // SHN1 requires zero through the end of the first cache line.
 } Header;
 
 enum {
@@ -21,8 +23,8 @@ _Static_assert(sizeof(ShineVertex) == 36, "SHN1 vertex");
 _Static_assert(sizeof(ShineGrid) == 2 * SHINE_MESH_LINE_BYTES, "SHN1 shared grid");
 _Static_assert(sizeof(ShinePackedVertex) == 16, "SHN1 compact vertex");
 
-/* Sections end on SHINE_MESH_LINE_BYTES boundaries. File size is a multiple
- * of that line size, so rounding a checked end cannot overflow. */
+// Sections end on SHINE_MESH_LINE_BYTES boundaries. File size is a multiple
+// of that line size, so rounding a checked end cannot overflow.
 static size_t align_line(size_t end)
 {
     return (end + SHINE_MESH_LINE_BYTES - 1) & ~(size_t)(SHINE_MESH_LINE_BYTES - 1);
@@ -128,6 +130,8 @@ static bool valid_maps(const ShineMesh *mesh, const ShineBlock *block,
             unsigned source = map[i];
             if (source == i)
                 continue;
+            // The projection loop makes one forward pass. A reference must
+            // lead directly to a result that already exists.
             if (source > i || map[source] != source)
                 return false;
             for (size_t byte = 0; byte < widths[k]; ++byte) {

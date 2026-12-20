@@ -5,7 +5,9 @@
 #include <shine/pvr.h>
 #include <shine/pvr/sq.h>
 
+// The caller opens the target list and owns the writer until emission finishes.
 typedef ShinePvr Renderer;
+// Geometry selects one source per draw. A model supplies its own material table.
 typedef ShineGeometry Geometry;
 
 _Static_assert(offsetof(ShineProjected, point.x) == 0 &&
@@ -23,12 +25,16 @@ SHZ_FORCE_INLINE ShineList list_for(ShineBlend blend)
            blend == SHINE_CUTOUT ? SHINE_PUNCH : SHINE_BLENDED;
 }
 
+// Each packet fills a store queue. Direct TA destinations must stay
+// inside the 8 MiB window beginning at SHINE_SQ_TA_BASE.
 enum {
     SHINE_PACKET_ALIGN      = 32u,
     SHINE_PACKET_ALIGN_MASK = SHINE_PACKET_ALIGN - 1u,
     SHINE_SQ_TA_WINDOW      = 0x800000u
 };
 
+// Check the entire batch before writing its header. Only batch_open_reserved
+// debits a finite packet budget.
 SHZ_FORCE_INLINE bool renderer_reserve(Renderer *r, size_t packets)
 {
     if (__builtin_expect(r->cursor != NULL, 1))
@@ -58,8 +64,8 @@ SHZ_FORCE_INLINE bool renderer_reserve(Renderer *r, size_t packets)
     return true;
 }
 
-/* Unified batch cursor across SQ-toggle, direct TA FIFO, and P2/P1 RAM writers.
- * Stepping via (cur + add_step) ^ xor_step keeps inner vertex loops branchless. */
+// Unified batch cursor across SQ-toggle, direct TA FIFO, and P2/P1 RAM writers.
+// Stepping via (cur + add_step) ^ xor_step keeps inner vertex loops branchless.
 typedef struct {
     ShineSqStream stream;
     uintptr_t start_cur;
@@ -103,6 +109,8 @@ SHZ_FORCE_INLINE uint32_t *batch_slot(PacketBatch *b)
     return dst;
 }
 
+// The toggle cursor remembers the last queue used. Linear writers
+// publish the next free address, even for a partially filled batch.
 SHZ_FORCE_INLINE void batch_end(PacketBatch *b, Renderer *r)
 {
     if (__builtin_expect(b->xor_step != 0u, 1)) {
@@ -117,6 +125,7 @@ SHZ_FORCE_INLINE void batch_end(PacketBatch *b, Renderer *r)
     r->writer->dest = (uint8_t *)r->writer->dest + (b->cur - b->start_cur);
 }
 
+// A sprite tint lives outside the four material words and can force a new header.
 SHZ_FORCE_INLINE bool header_matches(const Renderer *r, const uint32_t words[4], uint32_t color)
 {
     const uint32_t *b = r->header;
@@ -171,6 +180,8 @@ SHZ_FORCE_INLINE void batch_projected(PacketBatch *b, const ShineProjected *p, u
 {
     uint32_t *out = batch_slot(b);
 #ifdef __sh__
+    // Skip view Z between Y and reciprocal Z. The paired stores then
+    // fill the packet backwards, leaving the first word for the command.
     const uint8_t *s = (const uint8_t *)__builtin_assume_aligned(p, 32);
     uint32_t *d = out + 8;
     __asm__ volatile(
@@ -199,19 +210,20 @@ SHZ_FORCE_INLINE void batch_projected(PacketBatch *b, const ShineProjected *p, u
 }
 
 #ifdef SHINE_OCRAM
-/* Shared 6,688-byte OCRAM overlay owned by one active draw at a time. */
+// Shared 6,688-byte OCRAM overlay owned by one active draw at a time.
 extern ShineWorkspace shine_ocram_work;
 #endif
 
+// Single sprites use the same UV precision test and quad fallback as batches.
 void shine_emit_sprite(Renderer *renderer, const ShineMaterial *material, ShineSprite sprite);
-/* Shared workspace is exclusive from projection through the last strip emit.
- * Match renderer->view to the projection when clipping. Strips must hold valid
- * indices into the current projection; emission stops on writer exhaustion. */
+// Shared workspace is exclusive from projection through the last strip emit.
+// Match renderer->view to the projection when clipping. Strips must hold valid
+// indices into the current projection; emission stops on writer exhaustion.
 ShineWorkspace *shine_active_workspace(void);
 void shine_emit_workspace_strips(Renderer *renderer, const ShineMaterial *material,
                                  const uint8_t *strips, unsigned bytes);
-/* Nonzero frame_id reuses the cached view and stamp within one unchanged picture.
- * Returned cell slices remain valid until the next stage preparation. */
+// Nonzero frame_id reuses the cached view and stamp within one unchanged picture.
+// Returned cell slices remain valid until the next stage preparation.
 unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
                                    uint32_t frame_id, const uint16_t *cells,
                                    size_t cell_count, bool explicit_cells,

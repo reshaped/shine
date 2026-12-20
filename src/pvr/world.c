@@ -1,3 +1,6 @@
+// Cell references select blocks in list order. Whole blocks can stream
+// straight to the TA. Border blocks share projected points across strips
+// so clipping and the packet count use the same coordinates.
 #include <shine/world.h>
 #include "world_stream.h"
 #include "world_cull.h"
@@ -11,8 +14,8 @@
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
 
-/* 2 KiB projected-position scratchpad (128 * 16 B).
- * Under SHINE_OCRAM, this uses the declared world_pos overlay member. */
+// 2 KiB projected-position scratchpad (128 * 16 B).
+// Under SHINE_OCRAM, this uses the declared world_pos overlay member.
 #ifdef SHINE_OCRAM
 ShineWorkspace shine_ocram_work __attribute__((aligned(32), section(".ocram")));
 #define world_pos (shine_ocram_work.world_pos)
@@ -66,8 +69,8 @@ static inline const uint32_t *corner_palette(const void *data, unsigned count,
     return (const uint32_t *)(end + sizeof(uint32_t));
 }
 
-/* Retain pre-projection coordinates only for blocks crossing the near
- * plane. Reconstructing them from screen coordinates perturbs shared edges. */
+// Retain pre-projection coordinates only for blocks crossing the near
+// plane. Reconstructing them from screen coordinates perturbs shared edges.
 static float view_xy[SHINE_WORLD_MAX_POS][2] __attribute__((aligned(32)));
 
 static inline float world_inv_z(float z)
@@ -79,6 +82,8 @@ static inline float world_inv_z(float z)
 #endif
 }
 
+// Index the box as [low XYZ, high XYZ]. The sign of each coefficient
+// selects the corners with maximum and minimum signed plane distance.
 static inline ShineWorldPlane make_plane(float a, float b, float c, float d)
 {
     uint8_t px = a >= 0.0f ? 3u : 0u;
@@ -111,18 +116,18 @@ static void build_frame(ShineWorldFrame *f, const shz_mat4x4_t *view_mtx,
     float cx = view->cx, cy = view->cy;
     float rx = view->width - cx, by = view->height - cy;
 
-    /* Near plane: z >= near_z */
+    // Near plane: z >= near_z
     f->planes[WORLD_PLANE_NEAR] = make_plane(r2x, r2y, r2z, r2w - view->near_z);
-    /* Left: u + cx*z >= 0 */
+    // Left: u + cx*z >= 0
     f->planes[WORLD_PLANE_LEFT] = make_plane(r0x + cx * r2x, r0y + cx * r2y,
                                              r0z + cx * r2z, r0w + cx * r2w);
-    /* Right: (width - cx)*z - u >= 0 */
+    // Right: (width - cx)*z - u >= 0
     f->planes[WORLD_PLANE_RIGHT] = make_plane(rx * r2x - r0x, rx * r2y - r0y,
                                               rx * r2z - r0z, rx * r2w - r0w);
-    /* Top: v + cy*z >= 0 */
+    // Top: v + cy*z >= 0
     f->planes[WORLD_PLANE_TOP] = make_plane(r1x + cy * r2x, r1y + cy * r2y,
                                             r1z + cy * r2z, r1w + cy * r2w);
-    /* Bottom: (height - cy)*z - v >= 0 */
+    // Bottom: (height - cy)*z - v >= 0
     f->planes[WORLD_PLANE_BOTTOM] = make_plane(by * r2x - r1x, by * r2y - r1y,
                                                by * r2z - r1z, by * r2w - r1w);
 
@@ -203,7 +208,7 @@ test_frustum_aabb_masked(const ShineWorldFrame *f,
         if (plane_eval(p0, low, high, p0->px, p0->py, p0->pz) < 0.0f)
             return WORLD_VIS_OUTSIDE;
     }
-    /* Near classification stays mandatory before unchecked reciprocal projection. */
+    // Near classification stays mandatory before unchecked reciprocal projection.
     if (plane_eval(p0, low, high, p0->nx, p0->ny, p0->nz) < 1e-3f)
         status = WORLD_VIS_NEAR;
 
@@ -220,7 +225,7 @@ test_frustum_aabb_masked(const ShineWorldFrame *f,
     return status == WORLD_VIS_FRONT && contained ? WORLD_VIS_INSIDE : status;
 }
 
-/* Legacy blocks and normal cones leave the endpoint test to the CPU. */
+// Legacy blocks and normal cones leave the endpoint test to the CPU.
 static __attribute__((noinline)) shz_vec3_t
 block_extents(shz_vec3_t low, shz_vec3_t high, shz_vec3_t center)
 {
@@ -252,7 +257,7 @@ test_frustum_aabb(const ShineWorldFrame *f, const ShineWorldBlock *b)
     return world_cull_bounds(p, e, f->abs_planes);
 }
 
-/* Conservative world-space normal-cone backface rejection without sqrt. */
+// Conservative world-space normal-cone backface rejection without sqrt.
 static __attribute__((noinline)) bool
 cone_backfacing(const ShineWorldFrame *f, const ShineWorldBlock *b)
 {
@@ -269,7 +274,7 @@ cone_backfacing(const ShineWorldFrame *f, const ShineWorldBlock *b)
     float neg_s = -s - b->r_over_cos;
     if (neg_s <= 0.0f)
         return false;
-    /* Form the perpendicular vector directly to avoid l_sq - s*s cancellation. */
+    // Form the perpendicular vector directly to avoid l_sq - s*s cancellation.
     float px = dx - s * ax;
     float py = dy - s * ay;
     float pz = dz - s * az;
@@ -279,8 +284,8 @@ cone_backfacing(const ShineWorldFrame *f, const ShineWorldBlock *b)
     return (neg_s * neg_s) > (b->tan_sq * bound_sq);
 }
 
-/* Project two unclipped positions (one 32-byte line) per iteration.
- * Pairing hides reciprocal latency behind the next point's FTRV and line alloc. */
+// Project two unclipped positions (one 32-byte line) per iteration.
+// Pairing hides reciprocal latency behind the next point's FTRV and line alloc.
 static __attribute__((noinline)) void
 project_positions_fast(const ShineWorldPos *src, unsigned count, float cx, float cy)
 {
@@ -313,9 +318,9 @@ project_positions_fast(const ShineWorldPos *src, unsigned count, float cx, float
     }
 }
 
-/* Checked projection for near-crossing blocks. Points behind near_z store
- * (u, v, 0, z) for exact near-plane clipping. Pairs front vertices to overlap
- * XMTRX FTRV with reciprocal latency. */
+// Checked projection for near-crossing blocks. Points behind near_z store
+// (u, v, 0, z) for exact near-plane clipping. Pairs front vertices to overlap
+// XMTRX FTRV with reciprocal latency.
 static __attribute__((noinline)) unsigned
 project_positions_checked(const ShineWorldPos *src, unsigned count,
                           float cx, float cy, float near_z)
@@ -416,8 +421,8 @@ static inline ClipVert make_clip_vert(const ShineScreenPos *sp,
 
 static inline ClipVert clip_edge(const ShineWorldFrame *f, const ClipVert *a, const ClipVert *b)
 {
-    /* When a is far enough away, the intersection fraction rounds to 1
-     * and loses the contribution from a. Start at b for that range. */
+    // When a is far enough away, the intersection fraction rounds to 1
+    // and loses the contribution from a. Start at b for that range.
     if (SHZ_UNLIKELY(a->z - f->near_z > (f->near_z - b->z) * 0x1p16f)) {
         const ClipVert *tmp = a;
         a = b;
@@ -453,10 +458,10 @@ static uint32_t *emit_clip_vert(uint32_t *sq, uint32_t cmd, const ClipVert *v,
     return shine_sq_emit_vtx(sq, cmd, v->x, v->y, v->inv_z, v->u, v->v, v->argb);
 }
 
-/* Keep room for later, wider floors. A string of narrow triangles along
- * a kerb can otherwise exhaust the candidate list. Only the final three
- * slots have successively larger two-, four- and eight-tile preferences.
- * A single-slot collector always accepts its first valid surface. */
+// Keep room for later, wider floors. A string of narrow triangles along
+// a kerb can otherwise exhaust the candidate list. Only the final three
+// slots have successively larger two-, four- and eight-tile preferences.
+// A single-slot collector always accepts its first valid surface.
 static inline void publish_occluder(const ShineWorldFrame *f)
 {
     unsigned n = *f->occluder_count;
@@ -488,7 +493,7 @@ static inline void record_occluder_tri(const ShineWorldFrame *f, shz_vec3_t a,
 #define SHINE_WORLD_NOINLINE_COMPACT __attribute__((noinline))
 #endif
 
-/* Clip a partially crossing triangle (1 or 2 vertices inside) at z = near_z. */
+// Clip a partially crossing triangle (1 or 2 vertices inside) at z = near_z.
 static __attribute__((noinline)) uint32_t *
 emit_clipped_tri(uint32_t *sq, const ShineWorldFrame *f,
                  const ClipVert *a, const ClipVert *b, const ClipVert *c,
@@ -521,7 +526,7 @@ emit_clipped_tri(uint32_t *sq, const ShineWorldFrame *f,
         return sq;
     }
 
-    /* inside == 2: quad (strip of 4 vertices preserving winding). */
+    // inside == 2: quad (strip of 4 vertices preserving winding).
     const ClipVert *in0, *in1, *out0;
     if (!ia)      { out0 = a; in0 = b; in1 = c; }
     else if (!ib) { out0 = b; in0 = c; in1 = a; }
@@ -540,8 +545,8 @@ emit_clipped_tri(uint32_t *sq, const ShineWorldFrame *f,
         shz_vec3_t p2 = shz_vec3_init(v2.x, v2.y, v2.inv_z);
         shz_vec3_t p3 = shz_vec3_init(v3.x, v3.y, v3.inv_z);
         float bottom = f->view.height;
-        /* A quad wholly above the exit line or below the screen hides no
-         * sample there. */
+        // A quad wholly above the exit line or below the screen hides no
+        // sample there.
         if (!(p0.y < f->occluder_exit_y && p1.y < f->occluder_exit_y &&
               p2.y < f->occluder_exit_y && p3.y < f->occluder_exit_y) &&
             !(p0.y >= bottom && p1.y >= bottom && p2.y >= bottom && p3.y >= bottom)) {
@@ -560,7 +565,7 @@ emit_clipped_tri(uint32_t *sq, const ShineWorldFrame *f,
     return sq;
 }
 
-/* Parallel red+blue RGB565 unpack (~10 ALU ops vs 18). */
+// Parallel red+blue RGB565 unpack (~10 ALU ops vs 18).
 static inline uint32_t unpack_rgb565(uint16_t c)
 {
     uint32_t rb = (((uint32_t)c & 0xf800u) << 8) | (((uint32_t)c & 0x001fu) << 3);
@@ -584,7 +589,7 @@ static inline uint32_t unpack_rgb565(uint16_t c)
                                  (c)->uv16, (col));                           \
 } while (0)
 
-/* Stream one unclipped 8-byte palette-indexed block (2 corners per SQ pair). */
+// Stream one unclipped 8-byte palette-indexed block (2 corners per SQ pair).
 static inline uint32_t *stream_corners_indexed(uint32_t *sq,
                                                const ShineWorldCorner8 *corners,
                                                unsigned count, bool plain,
@@ -613,7 +618,7 @@ static inline uint32_t *stream_corners_indexed(uint32_t *sq,
     return sq;
 }
 
-/* Stream one unclipped 8-byte compact RGB565+UV16 block (2 corners per SQ pair). */
+// Stream one unclipped 8-byte compact RGB565+UV16 block (2 corners per SQ pair).
 static inline uint32_t *stream_corners_compact(uint32_t *sq,
                                                const ShineWorldCorner8 *corners,
                                                unsigned count, bool plain)
@@ -641,7 +646,7 @@ static inline uint32_t *stream_corners_compact(uint32_t *sq,
     return sq;
 }
 
-/* Stream one unclipped 12-byte UV16 block straight to Store Queues. */
+// Stream one unclipped 12-byte UV16 block straight to Store Queues.
 static inline uint32_t *stream_corners_uv16(uint32_t *sq,
                                             const ShineWorldCorner16 *corners,
                                             unsigned count, bool plain)
@@ -683,7 +688,7 @@ static inline uint32_t *stream_corners_uv16(uint32_t *sq,
     return sq;
 }
 
-/* Stream one unclipped 16-byte float-UV block straight to Store Queues. */
+// Stream one unclipped 16-byte float-UV block straight to Store Queues.
 static inline uint32_t *stream_corners_uv32(uint32_t *sq,
                                             const ShineWorldCorner32 *corners,
                                             unsigned count, bool plain)
@@ -818,8 +823,8 @@ stream_direct_block_cold(uint32_t *sq, const ShineWorldPos *pos,
     return sq;
 }
 
-/* Direct XYZ -> XMTRX -> Store Queue writer for low-reuse unclipped blocks.
- * Skips the world_pos scratchpad completely. */
+// Direct XYZ -> XMTRX -> Store Queue writer for low-reuse unclipped blocks.
+// Skips the world_pos scratchpad completely.
 static __attribute__((noinline)) uint32_t *
 stream_direct_block(uint32_t *sq, const ShineWorldPos *pos, ShineCornerMode mode,
                     const void *data, unsigned n, bool plain,
@@ -973,8 +978,8 @@ static inline bool same_pvr_header(const ShinePvrHeader *a, const ShinePvrHeader
     return a->pcw == b->pcw && a->isp == b->isp && a->tsp == b->tsp && a->tcw == b->tcw;
 }
 
-/* True when hdr is a two-sided opaque GREATER/GEQUAL depth-writing surface
- * that no user clip can cut short of its outline. */
+// A ground occluder must write opaque depth with GREATER or GEQUAL.
+// Face culling or a user clip could leave holes inside its projected outline.
 static inline bool is_ground_occluder_hdr(const ShineWorldFrame *f,
                                           const ShinePvrHeader *hdr)
 {
@@ -986,22 +991,22 @@ static inline bool is_ground_occluder_hdr(const ShineWorldFrame *f,
            isp_depth_greater_or_gequal(hdr->isp);
 }
 
-/* One AND across a strip classifies it. FRONT alone passes unchanged, zero
- * crosses the near plane, and any other result shares a rejecting plane.
- * A word per position maps the baked byte offset with one SHLR2. */
+// One AND across a strip classifies it. FRONT alone passes unchanged, zero
+// crosses the near plane, and any other result shares a rejecting plane.
+// A word per position maps the baked byte offset with one SHLR2.
 static uint32_t edge_codes[SHINE_WORLD_MAX_POS] __attribute__((aligned(32)));
 
-/* A strip crossing the eye can still lie entirely outside one side plane.
- * Test scaled view coordinates before division, including negative Z.
- * Only evaluate these planes for strips with corners on both sides of
- * the near plane. Ordinary front strips retain their exact screen test,
- * and entirely rear strips need no arithmetic. A front corner must fail the
- * actual projected test before it can reject a mixed strip.
- *
- * Bound the magnitudes of X, Y and each side slope times Z by 2^24 near.
- * Leave a 2^8 near margin (128 binary32 epsilons at that bound) for the
- * plane evaluation, edge interpolation, division and reprojection. Outside
- * this domain use ordinary clipping. Don't reconstruct X,Y from inv_z. */
+// A strip crossing the eye can still lie entirely outside one side plane.
+// Test scaled view coordinates before division, including negative Z.
+// Only evaluate these planes for strips with corners on both sides of
+// the near plane. Ordinary front strips retain their exact screen test,
+// and entirely rear strips need no arithmetic. A front corner must fail the
+// actual projected test before it can reject a mixed strip.
+//
+// Bound the magnitudes of X, Y and each side slope times Z by 2^24 near.
+// At that bound, the 2^8 near margin covers 128 binary32 epsilons.
+// This allows for plane evaluation, interpolation and reprojection.
+// Outside this range use ordinary clipping with the original view coordinates.
 static __attribute__((noinline)) bool
 classify_crossings(const uint8_t *data, unsigned count, unsigned stride,
                    const ShineWorldFrame *f)
@@ -1046,7 +1051,7 @@ static inline unsigned edge_code(const uint8_t *raw)
     return world_strip_code(edge_codes, raw);
 }
 
-/* Emit one unclipped front-run corner straight from world_pos without UV16 round-trip. */
+// Emit one unclipped front-run corner straight from world_pos without UV16 round-trip.
 static inline uint32_t *emit_front_corner(uint32_t *sq, uint32_t cmd,
                                           const uint32_t *palette,
                                           const uint8_t *raw,
@@ -1072,8 +1077,8 @@ static inline uint32_t *emit_front_corner(uint32_t *sq, uint32_t cmd,
                  : shine_sq_emit_vtx_pos(sq, cmd, xyz, &vtx->u, vtx->argb);
 }
 
-/* Consume exactly the projected vertices already emitted, across one
- * or more complete strips. No surface may bridge an EOL. */
+// Consume exactly the projected vertices already emitted, across one
+// or more complete strips. No surface may bridge an EOL.
 static SHINE_WORLD_NOINLINE_COMPACT void
 collect_ground(const ShineWorldFrame *frame, const uint8_t *data, unsigned count,
                ShineCornerMode mode)
@@ -1108,10 +1113,9 @@ typedef struct {
     unsigned stride, eol;
 } EdgeCursor;
 
-/* A positive count is a span of complete strips with the original EOL
- * bits. A negative count is a single strip requiring near clipping.
- * Separate the visibility scan from emission so it needs no stream,
- * material, palette or occlusion state in the hot corner loop. */
+// Count corners. Positive spans keep the original strip endings.
+// A negative span names one strip to clip. Zero ends the scan.
+// The scan needs only corner flags and outcodes, leaving material state to the emitter.
 static SHINE_WORLD_NOINLINE_COMPACT int
 edge_span(EdgeCursor *cursor, const ShineWorldFrame *frame)
 {
@@ -1145,8 +1149,8 @@ edge_span(EdgeCursor *cursor, const ShineWorldFrame *frame)
     return span;
 }
 
-/* On an edge block, keep complete authored strips intact. With stream == NULL
- * run exactly the same visibility and clipping decisions without writing. */
+// On an edge block, keep complete authored strips intact. With stream == NULL
+// run exactly the same visibility and clipping decisions without writing.
 static SHINE_WORLD_NOINLINE_COMPACT unsigned
 edge_strips(ShineSqStream *stream, const ShineWorldFrame *frame,
             const ShineWorldBlock *b,
@@ -1198,8 +1202,8 @@ edge_strips(ShineSqStream *stream, const ShineWorldFrame *frame,
             unsigned inside = 3 - outside / WORLD_BEHIND;
             if (!inside)
                 continue;
-            /* Emit each uninterrupted front run as one strip. Repeat its
-             * first corner on an odd restart to preserve winding parity. */
+            // Emit each uninterrupted front run as one strip. Repeat its
+            // first corner on an odd restart to preserve winding parity.
             if (inside == 3) {
                 unsigned stop = i + 1;
                 while (stop < n && !(edge_code(start + stop * stride) & WORLD_BEHIND))
@@ -1227,6 +1231,8 @@ edge_strips(ShineSqStream *stream, const ShineWorldFrame *frame,
             ClipVert v0 = corner(palette, i & 1 ? d : a, mode);
             ClipVert v1 = corner(palette, i & 1 ? a : d, mode);
             ClipVert v2 = corner(palette, c, mode);
+            // A cut may replace the final corner. Give every new triangle
+            // the flat color of the original strip's provoking vertex.
             if (b->flags & SHINE_WFLAG_FLAT)
                 v0.argb = v1.argb = v2.argb;
             ++stats->triangles_clipped;
@@ -1298,8 +1304,8 @@ wall_hides_block(const ShinePvrWall *wall, const ShineWorldBlock *b,
     return shine_pvr_wall_hides(wall, b->low, b->high, &unit);
 }
 
-/* Offer two-sided opaque depth-writing 4-corner quads from world_pos[] to expand
- * the active screen-space occluder wall. */
+// Offer two-sided opaque depth-writing 4-corner quads from world_pos[] to expand
+// the active screen-space occluder wall.
 static SHINE_WORLD_NOINLINE_COMPACT float
 offer_block_walls(ShinePvrWall *wall, const ShineWorldView *view,
                   const ShinePvrHeader *hdr, const void *raw_data,
@@ -1352,8 +1358,8 @@ typedef struct {
     ShinePvrHeader local_hdr;
 } WorldDrawCtx;
 
-/* Out-of-line border and wall-occluder path (4 register args).
- * Keeps hot-loop pointers in SH-4 GPRs without spilling to the stack. */
+// Out-of-line border and wall-occluder path (4 register args).
+// Keeps hot-loop pointers in SH-4 GPRs without spilling to the stack.
 static __attribute__((noinline)) bool
 draw_border_block(WorldDrawCtx *ctx, const ShineWorldBlock *b,
                   WorldFrustumClass vis, bool can_offer)
@@ -1388,6 +1394,9 @@ draw_border_block(WorldDrawCtx *ctx, const ShineWorldBlock *b,
             vis = WORLD_VIS_INSIDE;
     }
     unsigned header = !same_pvr_header(cur_hdr, hdr);
+    // A triangle crossing the near plane can expand to four vertices.
+    // Count the surviving packets only when that bound would reject the block.
+    // The block must fit in full so a retry cannot duplicate a partial strip.
     unsigned need = (behind ? 4u : 1u) * b->corner_count + header;
     if (SHZ_UNLIKELY(ctx->packets_left < need)) {
         unsigned exact = vis == WORLD_VIS_INSIDE ? b->corner_count :
@@ -1415,8 +1424,8 @@ draw_border_block(WorldDrawCtx *ctx, const ShineWorldBlock *b,
         ctx->packets_left -= emitted + header;
         st->corners_emitted += emitted;
         ++st->blocks_drawn;
-        /* A point left behind the near plane keeps inv_z = 0 and fails
-         * the wall's range check. */
+        // A point left behind the near plane keeps inv_z = 0 and fails
+        // the wall's range check.
         if (SHZ_UNLIKELY(can_offer && emitted >= 4))
             ctx->wall_z = offer_block_walls(frame->wall, &frame->view, hdr, data,
                                             b->corner_count, mode, ctx->wall_z);
@@ -1475,9 +1484,8 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
         ? frame->wall_span_k
         : -1.0f;
 
-    /* Snapshot the immutable binding once. Reloading the bank descriptor
-     * after every possible store or stream call can repeatedly displace
-     * the live draw context from the direct-mapped operand cache. */
+    // Keep the immutable pointers local. Reloading the descriptor after
+    // each store can evict the draw context from the direct-mapped operand cache.
     const uint8_t *blob = ctx.blob;
     const ShinePvrHeader *headers = ctx.headers;
     const ShineWorldBlock *blocks = scene->blocks;
@@ -1552,8 +1560,8 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
                 ((b->high[0] - b->low[0]) + (b->high[1] - b->low[1]) +
                  (b->high[2] - b->low[2]) >= hit.pz * ctx.wall_span_k);
 
-            /* CLX2 clips screen X/Y at tile bounds. Skip per-strip outcode scans
-             * on modest front blocks already clear of the near plane. */
+            // CLX2 clips screen X/Y at tile bounds. Skip per-strip outcode scans
+            // on modest front blocks already clear of the near plane.
             bool fast_whole = !can_offer &&
                 (hit.vis >= WORLD_VIS_INSIDE ||
                  (hit.vis == WORLD_VIS_FRONT && b->corner_count <= 96u &&
@@ -1570,6 +1578,9 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
                 bool gather = !(b->corner_mode & SHINE_BLOCK_NO_GROUND) &&
                               hit.vis == WORLD_VIS_FRONT && exact <= 16 && hit.min_z < 48.0f &&
                               is_ground_occluder_hdr(frame, hdr);
+                // Direct emission projects once per corner. As position reuse
+                // rises, projecting once per point repays the scratch traffic.
+                // Ground collection also needs the projected positions.
                 bool use_direct = !gather && (4u * exact <= 5u * b->pos_count + 4u);
                 ctx.packets_left -= exact + header;
                 ctx.st->positions_transformed += use_direct ? exact : b->pos_count;

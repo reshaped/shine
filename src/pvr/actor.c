@@ -1,4 +1,4 @@
-/* Project and emit one skinned actor through the shared PVR workspace. */
+// Project and emit one skinned actor through the shared PVR workspace.
 #include <shine/actor.h>
 #include <shine/pvr/header.h>
 #include "draw.h"
@@ -40,8 +40,8 @@ void shine_emit_actor(ShinePvr *r, const ShineActor *actor,
         return;
     }
 
-    /* Textured materials use the hardware offset-color word directly.
-     * Untextured CLX2 polygons ignore word 7, so fold highlights into base RGB. */
+    // Textured materials use the hardware offset-color word directly.
+    // Untextured CLX2 polygons ignore word 7, so fold highlights into base RGB.
     ShineMaterial adjusted;
     const ShineMaterial *active = mat;
     const ShineDynamicMesh *mesh = shine_actor_mesh(actor);

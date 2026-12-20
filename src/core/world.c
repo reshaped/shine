@@ -1,3 +1,5 @@
+// SHNW geometry stays in the input blob. The caller supplies writable
+// headers for texture binding and stamps for blocks shared between cells.
 #include <shine/world.h>
 #include <shine/pvr/header.h>
 #include <string.h>
@@ -26,8 +28,8 @@ static bool range_ok(uint32_t offset, uint32_t count, size_t elem, size_t total)
     return elem == 0 || count <= avail / elem;
 }
 
-/* -ffast-math can discard isfinite. Request a builtin explicitly so that
- * freestanding builds do not call libc for every component and corner. */
+// Check the exponent bits because -ffast-math can discard isfinite.
+// The memcpy builtin avoids a libc call per float in freestanding builds.
 static inline bool finite_word(const float *p)
 {
     uint32_t bits;
@@ -50,7 +52,7 @@ static bool valid_material(const ShineWorldMaterialDesc *m, uint32_t pcw, uint32
     uint32_t expect_isp = (tex ? SHINE_ISP_TEXTURE : 0u) |
                           (smooth ? SHINE_ISP_GOURAUD : 0u) |
                           (uv ? SHINE_ISP_UV16_BIT : 0u);
-    /* Only packed-color, single-volume polygon parameters fit these writers. */
+    // Only packed-color, single-volume polygon parameters fit these writers.
     return tex != !!(m->flags & SHINE_WFLAG_PLAIN) &&
            (pcw & SHNW_PCW_CHECK_MASK) == expect_pcw &&
            (isp & SHNW_ISP_CHECK_MASK) == expect_isp;
@@ -149,7 +151,7 @@ bool shine_world_scene_open_sized(ShineWorldScene *scene, const void *blob, size
             if (b->flags & SHINE_WFLAG_HAS_CONE)
                 return false;
             for (unsigned j = 0; j < 3; ++j) {
-                /* The SH-4 adds the two bounds before halving the sum. */
+                // The SH-4 adds the two bounds before halving the sum.
                 float sum = b->low[j] + b->high[j];
                 if (!finite_word(&sum))
                     return false;
@@ -202,6 +204,8 @@ bool shine_world_scene_open_sized(ShineWorldScene *scene, const void *blob, size
                     return false;
                 pos_off = word0;
             }
+            // The linear emitter advances one position per corner and
+            // ignores offsets. Verify that it would read the same points.
             if (pos_off >= pos_limit || (linear && pos_off != j << SHINE_CORNER_POS_SHIFT))
                 return false;
             if (color_count && word1 >= color_count)
@@ -267,7 +271,7 @@ unsigned shine_world_scene_bind(ShineWorldScene *scene,
             scene->headers[i] = h;
             ++bound;
         } else {
-            /* Zero pcw marks an unresolved material so draw skips cleanly. */
+            // Zero pcw marks an unresolved material so draw skips cleanly.
             scene->headers[i].pcw = 0;
         }
     }
@@ -279,6 +283,8 @@ void shine_world_scene_begin(ShineWorldScene *scene)
     if (!scene)
         return;
     uint16_t next = (uint16_t)(scene->frame_stamp + 1u);
+    // Zero marks an untouched block. Clear old frame IDs before reusing
+    // one, or a block last drawn a full cycle ago could disappear.
     if (next == 0) {
         memset(scene->stamps, 0, scene->block_count * sizeof(uint16_t));
         next = 1;

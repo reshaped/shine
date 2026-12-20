@@ -1,3 +1,5 @@
+// The caster keeps its edge pairs across poses. A change of light or pose
+// can move the silhouette, so each draw classifies faces before extrusion.
 #include <shine/volume.h>
 #include <sh4zam/shz_xmtrx.h>
 #include <string.h>
@@ -11,8 +13,8 @@ struct ShineCaster {
     Face faces[];
 };
 
-/* During preparation each lower endpoint owns a chain of edges. The first
- * occurrence stores the next link. Its mate stores the first edge's index. */
+// During preparation each lower endpoint owns a chain of edges. The first
+// occurrence stores the next link. Its mate stores the first edge's index.
 enum {
     PAIRED                  = 0x8000,
     END                     = PAIRED - 1,
@@ -95,7 +97,7 @@ const ShineCaster *shine_caster_prepare(void *storage, size_t bytes,
     if (pairs * 2 != 3 * triangles)
         return NULL;
 
-    /* Resolve a pair at its second occurrence, after passing its first. */
+    // Resolve a pair at its second occurrence, after passing its first.
     for (unsigned i = 0; i < triangles; ++i) {
         for (unsigned j = 0; j < 3; ++j) {
             unsigned edge = faces[i].adjacent[j];
@@ -112,17 +114,17 @@ size_t shine_volume_size(const ShineCaster *caster)
 {
     if (!caster)
         return 0;
-    /* L lit faces among F give two caps each and at most 3*min(L,F-L)
-     * silhouette quads. Each clipped polygon adds at most two points.
-     * Including its closing wedge, a cap emits at most three triangles
-     * and a quad four. Both bounds peak at L = F/2. */
+    // L lit faces among F give two caps each and at most 3*min(L,F-L)
+    // silhouette quads. Each clipped polygon adds at most two points.
+    // Including its closing wedge, a cap emits at most three triangles
+    // and a quad four. Both bounds peak at L = F/2.
     size_t f = caster->triangles;
     return (2 * caster->vertices + VOLUME_POINTS_PER_FACE * f) * sizeof(ShineShadowPoint) +
            VOLUME_CLIP_TRIS_FACE * f * VOLUME_VERTS_PER_TRI * sizeof(uint16_t) + f;
 }
 
-/* Points grow from the beginning and indices from the end. The depth slot
- * holds view Z until the final projection, including for new cut points. */
+// Points grow from the beginning and indices from the end. The depth slot
+// holds view Z until the final projection, including for new cut points.
 typedef struct {
     ShineShadowPoint *points;
     uint16_t *indices;
@@ -144,7 +146,8 @@ static inline void triangle(Volume *v, unsigned a, unsigned b, unsigned c)
     v->indices[2] = (uint16_t)c;
 }
 
-/* Both faces sharing a cut edge evaluate it in the same direction. */
+// Interpolate from back to front on both faces. Reversing the operands
+// can round a shared cut edge differently and leave a crack.
 static unsigned crossing(Volume *v, unsigned back, unsigned front)
 {
     ShineShadowPoint a = v->points[back], b = v->points[front];
@@ -159,8 +162,8 @@ static unsigned crossing(Volume *v, unsigned back, unsigned front)
 
 static bool cut(Volume *v, const unsigned *polygon, unsigned sides)
 {
-    /* Convex polygons cross the near plane at most twice.
-     * That adds at most two cut points and sides triangles. */
+    // Convex polygons cross the near plane at most twice.
+    // That adds at most two cut points and sides triangles.
     if (available(v) < VOLUME_CUT_POINTS_MAX * sizeof(ShineShadowPoint) +
                        sides * VOLUME_VERTS_PER_TRI * sizeof(uint16_t))
         return false;
@@ -188,9 +191,9 @@ static bool cut(Volume *v, const unsigned *polygon, unsigned sides)
     for (unsigned i = 2; i < count; ++i)
         triangle(v, visible[0], visible[i - 1], visible[i]);
 
-    /* Close each cut segment against one shared near-plane point. Internal
-     * spokes cancel in pairs under the modifier's even-odd rule, including
-     * around holes. No contour walk or convexity assumption is needed. */
+    // Close each cut segment against one shared near-plane point. Internal
+    // spokes cancel in pairs under the modifier's even-odd rule, including
+    // around holes. No contour walk or convexity assumption is needed.
     if (entry != exit) {
         if (v->anchor == UINT32_MAX)
             v->anchor = entry;
@@ -200,7 +203,7 @@ static bool cut(Volume *v, const unsigned *polygon, unsigned sides)
     return true;
 }
 
-/* A volume that straddles the plane usually has only a few cut faces. */
+// A volume that straddles the plane usually has only a few cut faces.
 SHZ_FORCE_INLINE bool clip(Volume *v, const unsigned *polygon, unsigned sides)
 {
     unsigned inside = 0;
@@ -232,8 +235,8 @@ static bool mirrored(const shz_mat4x4_t *m)
 static void classify(const ShineCaster *caster, const ShineShadowPoint *points,
                      shz_vec3_t light, uint8_t *lit)
 {
-    /* Load skew(light) into XMTRX. One FTRV and dot product then evaluate
-     * (B - A) . ((C - A) x light). */
+    // Load skew(light) into XMTRX. One FTRV and dot product then evaluate
+    // (B - A) . ((C - A) x light).
     shz_xmtrx_init_symmetric_skew(light.x, light.y, light.z);
     for (unsigned i = 0; i < caster->triangles; ++i) {
         const uint16_t *index = caster->faces[i].vertex;
@@ -325,7 +328,7 @@ bool shine_volume(ShineShadow *out, void *storage, size_t bytes,
         if (!extrude(caster, lit, &volume, true))
             return false;
     } else {
-        /* Two caps per lit face and two triangles per silhouette edge. */
+        // Two caps per lit face and two triangles per silhouette edge.
         if (available(&volume) < VOLUME_UNCLIP_TRIS_FACE * f * VOLUME_VERTS_PER_TRI * sizeof(uint16_t))
             return false;
         extrude(caster, lit, &volume, false);
