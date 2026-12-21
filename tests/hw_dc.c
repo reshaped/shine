@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#define TEXTURE_BASE (0x00800000u - SHINE_HW_TEXTURE_BYTES)
+
 static uint8_t align32_buf[131072] __attribute__((aligned(32)));
 
 // Empty scenes still send each deferred list as its own 64-byte Ch2 job.
@@ -34,6 +36,126 @@ static ShineHwConfig default_vga_cfg(void)
     };
 }
 
+static void test_yuv420(void)
+{
+    enum { WIDTH = 48, HEIGHT = 32, BLOCKS = WIDTH * HEIGHT / 256 };
+    _Alignas(32) uint8_t src[BLOCKS * 384];
+    uint8_t pixels[HEIGHT][WIDTH * 2];
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t offset = shine_hw_vram_alloc(sizeof(pixels));
+    assert(offset == TEXTURE_BASE);
+    for (unsigned b = 0; b < BLOCKS; ++b)
+        for (unsigned q = 0; q < 6; ++q)
+            memset(src + b * 384 + q * 64, b * 6 + q, 64);
+    assert(!shine_hw_upload_yuv420(offset, src + 1, WIDTH, HEIGHT));
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, 0));
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH - 1, HEIGHT));
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, 1040));
+    assert(!shine_hw_upload_yuv420(0, src, WIDTH, HEIGHT));
+    assert(!shine_hw_upload_yuv420(offset + 1, src, WIDTH, HEIGHT));
+    assert(!shine_hw_upload_yuv420(0x7ffff8u, src, WIDTH, HEIGHT));
+
+    // A video frame can arrive while the HUD lists are still open.
+    shine_hw_begin_scene();
+    uint32_t cursor = shine_hw_host_read_pvr(0x138u);
+    assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    assert(shine_hw_host_read_pvr(0x14cu) == 0x102u);
+    assert(shine_hw_host_read_pvr(0x148u) == offset);
+    assert(shine_hw_host_read_pvr(0x138u) == cursor);
+    assert(!shine_hw_stats()->dma_jobs);
+    shine_hw_vram_read(pixels, offset, sizeof(pixels));
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned x = 0; x < WIDTH; ++x) {
+            unsigned base = (y / 16 * (WIDTH / 16) + x / 16) * 6;
+            assert(pixels[y][2 * x] == base + (x & 1));
+            assert(pixels[y][2 * x + 1] == base + 2 + (y / 8 % 2) * 2 + x / 8 % 2);
+        }
+    }
+    shine_hw_end_scene();
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    shine_hw_flip(NULL, NULL, NULL);
+    assert(shine_hw_stats()->dma_jobs == 4u);
+
+    // A lost IRQ times out. The next upload must not inherit completion.
+    shine_hw_host_set_auto_progress(false);
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    assert(!shine_hw_dma_faulted());
+    shine_hw_host_set_auto_progress(true);
+    assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    assert(shine_hw_stats()->dma_jobs == 4u);
+    shine_hw_host_set_auto_progress(false);
+    shine_hw_host_set_dma_stuck(true);
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    assert(shine_hw_dma_faulted());
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    shine_hw_host_set_dma_stuck(false);
+    shine_hw_shutdown();
+}
+
+static void test_scanout_offsets(void)
+{
+    shine_hw_host_reset_mock();
+    assert(!shine_hw_scanout().pixels);
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    ShineHwScanout view = shine_hw_scanout();
+    assert(view.pixels && view.width == 640u && view.height == 480u);
+    assert(view.format == SHINE_HW_FB_RGB565);
+    uint32_t size = shine_hw_host_read_pvr(0x05cu);
+    uint32_t ctrl = shine_hw_host_read_pvr(0x044u);
+    assert(shine_hw_host_read_pvr(0x0ecu) == 168u);
+    assert(shine_hw_host_read_pvr(0x0f0u) == 0x00280028u);
+    shine_hw_adjust_display(-2, 3);
+    assert(shine_hw_host_read_pvr(0x0ecu) == 166u);
+    assert(shine_hw_host_read_pvr(0x0f0u) == 0x002b002bu);
+    assert(shine_hw_host_read_pvr(0x05cu) == size - (3u << 10));
+    assert(shine_hw_host_read_pvr(0x044u) == ctrl);
+    shine_hw_adjust_display(INT32_MIN, INT32_MAX);
+    assert(shine_hw_host_read_pvr(0x0ecu) == 166u);
+    assert(shine_hw_host_read_pvr(0x0f0u) == 0x002b002bu);
+    shine_hw_adjust_display(0, 0);
+    assert(shine_hw_host_read_pvr(0x0ecu) == 168u);
+    assert(shine_hw_host_read_pvr(0x0f0u) == 0x00280028u);
+    assert(shine_hw_host_read_pvr(0x05cu) == size);
+    shine_hw_shutdown();
+    assert(!shine_hw_scanout().pixels);
+}
+
+static void test_discard_scene(void)
+{
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t sizes[5] = {0, 0, 256, 0, 0};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), sizes));
+    shine_hw_begin_scene();
+    uint32_t *base = shine_hw_list_cursor(SHINE_HW_LIST_TRANS_POLY);
+    shine_hw_list_commit(SHINE_HW_LIST_TRANS_POLY, base + 8);
+    shine_hw_mark_opaque_written();
+    assert(shine_hw_discard_scene());
+    assert(!shine_hw_scene_open());
+    assert(shine_hw_list_cursor(SHINE_HW_LIST_TRANS_POLY) == base);
+    assert(!shine_hw_stats()->shown);
+    assert(!shine_hw_stats()->dma_jobs);
+    shine_hw_begin_scene();
+    shine_hw_close_opaque();
+    assert(!shine_hw_discard_scene());
+    shine_hw_end_scene();
+    assert(!shine_hw_discard_scene());
+    shine_hw_acquire_next_ta();
+    assert(shine_hw_stats()->core_busy);
+    shine_hw_begin_scene();
+    assert(shine_hw_discard_scene());
+    assert(!shine_hw_stats()->core_busy);
+    assert(!shine_hw_stats()->render_timeouts);
+    assert(!shine_hw_stats()->list_bytes[SHINE_HW_LIST_TRANS_POLY]);
+    shine_hw_flip(NULL, NULL, NULL);
+    assert(shine_hw_stats()->shown == 1);
+    shine_hw_shutdown();
+}
+
 static void test_init_and_2fb_ring(void)
 {
     shine_hw_host_reset_mock();
@@ -47,12 +169,13 @@ static void test_init_and_2fb_ring(void)
 
     uint32_t free_bytes = 0, largest = 0, arena = 0;
     shine_hw_vram_stats(&free_bytes, &largest, &arena);
-    assert(arena == 0x00400000u);
-    assert(free_bytes == 0x00400000u);
-    assert(largest == 0x00400000u);
+    assert(arena == SHINE_HW_TEXTURE_BYTES);
+    assert(free_bytes == arena);
+    assert(largest == arena);
 
     // Submit 4 consecutive 60 Hz frames across the 2 chip-isolated TA + FB pairs.
     uint8_t seen_fb_mask = 0;
+    const volatile uint32_t *first = shine_hw_scanout().pixels;
     for (unsigned frame = 0; frame < 4u; ++frame) {
         shine_hw_begin_scene();
         shine_hw_mark_opaque_written();
@@ -74,6 +197,10 @@ static void test_init_and_2fb_ring(void)
 
         uint32_t tin = 0, tout = 0, trel = 0;
         shine_hw_flip(&tin, &tout, &trel);
+        // Each 32-bit framebuffer ends where its half of texture RAM starts.
+        uint32_t scanout = shine_hw_host_read_pvr(0x050u);
+        assert((scanout & 0x003fffffu) + 640u * 480u * 2u == TEXTURE_BASE / 2u);
+        assert((shine_hw_scanout().pixels == first) == (shine_hw_stats()->display_fb == 0u));
         seen_fb_mask |= (uint8_t)(1u << shine_hw_stats()->display_fb);
     }
     // Both framebuffers (FB0 on Chip 0, FB1 on Chip 1) alternate cleanly.
@@ -88,9 +215,9 @@ static void test_init_and_2fb_ring(void)
     (void)shown_before;
     (void)fb_before;
 
-    // PAL 544 reconfigure keeps 4.00 MiB Texture VRAM intact.
+    // PAL 544 reconfigure keeps the texture arena intact.
     uint32_t tex_off = shine_hw_vram_alloc(65536u);
-    assert(tex_off == 0x00400000u);
+    assert(tex_off == TEXTURE_BASE);
     ShineHwConfig pal = cfg;
     pal.video = SHINE_HW_VIDEO_PAL;
     pal.cable = SHINE_HW_CABLE_RGB;
@@ -98,9 +225,10 @@ static void test_init_and_2fb_ring(void)
     pal.pal_ext = true;
     pal.pal_ext_ratio = 3; // 544 lines
     assert(shine_hw_reconfigure(&pal));
+    assert(shine_hw_scanout().height == 544u);
     shine_hw_vram_stats(&free_bytes, &largest, &arena);
-    assert(arena == 0x00400000u);
-    assert(free_bytes == 0x00400000u - 65536u);
+    assert(arena == SHINE_HW_TEXTURE_BYTES);
+    assert(free_bytes == arena - 65536u);
     assert(shine_hw_vram_free(tex_off));
 
     // NTSC 480i pseudo-noninterlace flips on every 60 Hz field VBlank.
@@ -148,6 +276,7 @@ static void test_init_and_2fb_ring(void)
     ntsc.pseudo_noninterlace = false;
     assert(shine_hw_reconfigure(&ntsc));
     assert(shine_hw_host_read_pvr(0x06cu) == ((240u - 1u) << 16));
+    assert(shine_hw_scanout().height == 240u);
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
     shine_hw_end_scene();
@@ -164,9 +293,9 @@ static void test_vram_and_small_vq(void)
     uint32_t a = shine_hw_vram_alloc(100u);
     uint32_t b = shine_hw_vram_alloc(256u);
     uint32_t c = shine_hw_vram_alloc(512u);
-    assert(a == 0x00400000u);
-    assert(b == 0x00400080u);
-    assert(c == 0x00400180u);
+    assert(a == TEXTURE_BASE);
+    assert(b == TEXTURE_BASE + 0x80u);
+    assert(c == TEXTURE_BASE + 0x180u);
 
     uint32_t pattern[16];
     uint32_t readback[16];
@@ -178,7 +307,7 @@ static void test_vram_and_small_vq(void)
     shine_hw_vram_read(readback, c, sizeof(readback));
     assert(memcmp(pattern, readback, sizeof(pattern)) == 0);
 
-    // Free middle, then neighbors -> full coalescing back to 4 MiB.
+    // Free middle, then neighbors to coalesce the full arena.
     assert(shine_hw_vram_free(b));
     assert(shine_hw_vram_free(a));
     assert(shine_hw_vram_free(c));
@@ -200,8 +329,8 @@ static void test_vram_and_small_vq(void)
 
     uint32_t free_bytes = 0, largest = 0;
     shine_hw_vram_stats(&free_bytes, &largest, NULL);
-    assert(free_bytes == 0x00400000u);
-    assert(largest == 0x00400000u);
+    assert(free_bytes == SHINE_HW_TEXTURE_BYTES);
+    assert(largest == free_bytes);
 
     // Small-VQ 16x16 packs 16 slots at 128-byte codebook stride in one page.
     uint32_t vq[17];
@@ -217,8 +346,8 @@ static void test_vram_and_small_vq(void)
         assert(shine_hw_vram_free_small_vq(vq[i], 16u, false));
 
     shine_hw_vram_stats(&free_bytes, &largest, NULL);
-    assert(free_bytes == 0x00400000u);
-    assert(largest == 0x00400000u);
+    assert(free_bytes == SHINE_HW_TEXTURE_BYTES);
+    assert(largest == free_bytes);
 }
 
 static void test_render_to_texture_and_regs(void)
@@ -241,6 +370,39 @@ static void test_render_to_texture_and_regs(void)
     shine_hw_set_color_clamp(0x00102030u, 0xffeeddccu);
     assert(shine_hw_host_read_pvr(0x0c0u) == 0x00102030u);
     assert(shine_hw_host_read_pvr(0x0bcu) == 0xffeeddccu);
+
+    shine_hw_set_cull_value(-0.25f);
+    assert(shine_hw_host_read_pvr(0x078u) == 0x3e800000u);
+    shine_hw_set_palette_format(SHINE_HW_PAL_ARGB4444);
+    shine_hw_set_palette_format((ShineHwPaletteFormat)4);
+    assert(shine_hw_host_read_pvr(0x108u) == 2u);
+    uint16_t short_colors[] = {0xa0ffu, 0xb0eeu};
+    uint16_t short_copy[2];
+    assert(shine_hw_palette_write(1022u, short_colors, 2u));
+    assert(shine_hw_host_read_pvr(0x1ff8u) == 0xa0ffu);
+    assert(shine_hw_host_read_pvr(0x1ffcu) == 0xb0eeu);
+    assert(shine_hw_palette_read(short_copy, 1022u, 2u));
+    assert(!memcmp(short_copy, short_colors, sizeof short_colors));
+    shine_hw_set_palette_format(SHINE_HW_PAL_ARGB8888);
+    uint32_t colors[] = {0x7f007fffu, 0xff80007fu};
+    uint32_t copy[2];
+    assert(shine_hw_palette_write(16u, colors, 2u));
+    assert(shine_hw_host_read_pvr(0x1040u) == colors[0]);
+    assert(shine_hw_palette_read(copy, 16u, 2u));
+    assert(!memcmp(copy, colors, sizeof colors));
+    assert(!shine_hw_palette_read(copy, UINT32_MAX, 1u));
+    assert(!shine_hw_palette_write(1023u, colors, 2u));
+    assert(shine_hw_host_read_pvr(0x1ffcu) == 0xb0eeu);
+    shine_hw_set_fog_table_color(0xff224466u);
+    assert(shine_hw_host_read_pvr(0x0b0u) == 0xff224466u);
+    shine_hw_set_fog_density(0x8107u);
+    assert(shine_hw_host_read_pvr(0x0b8u) == 0x8107u);
+    const uint8_t fog[128] = {17, 34, [126] = 68, [127] = 255};
+    shine_hw_set_fog_table(fog);
+    assert(shine_hw_host_read_pvr(0x200u) == 0x1122u);
+    assert(shine_hw_host_read_pvr(0x204u) == 0x2200u);
+    assert(shine_hw_host_read_pvr(0x3f8u) == 0x44ffu);
+    assert(shine_hw_host_read_pvr(0x3fcu) == 0xffffu);
 
     uint32_t rtt = shine_hw_vram_alloc(128u * 128u * 2u);
     assert(rtt != UINT32_MAX);
@@ -723,7 +885,7 @@ static void test_trans_mod_tile_culling(bool filtered)
     // Rendering to a texture must restore the second bank and the display scaler.
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
-    assert(shine_hw_render_to_texture(0x00400000u, 128u, 128u,
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 128u, 128u,
                                       SHINE_HW_TEX_RGB565, false));
     assert(shine_hw_host_read_pvr(0x02cu) != region_base);
     assert(shine_hw_host_read_pvr(0x0f4u) == (filtered ? 0x401u : 0x400u));
@@ -982,7 +1144,7 @@ static void test_driver_hardening(void)
     assert(shine_hw_vram_alloc(0xfffffff0u) == UINT32_MAX);
     uint32_t free_b = 0, largest = 0;
     shine_hw_vram_stats(&free_b, &largest, NULL);
-    assert(free_b == 0x00400000u && largest == 0x00400000u);
+    assert(free_b == SHINE_HW_TEXTURE_BYTES && largest == free_b);
 
     // VRAM-03: wrapping list_bytes fails without clobbering active buffers.
     const uint32_t ok_caps[SHINE_HW_LIST_COUNT] = {0u, 0u, 4096u, 0u, 0u};
@@ -996,7 +1158,7 @@ static void test_driver_hardening(void)
     uint8_t src_data[5000], dst_check[5000], ref[5000];
     for (size_t i = 0; i < sizeof(src_data); ++i)
         src_data[i] = (uint8_t)(i * 37u + 11u);
-    uint32_t base = 0x00400000u;
+    uint32_t base = TEXTURE_BASE;
     shine_hw_vram_write(base, src_data, (uint32_t)sizeof(src_data));
     shine_hw_vram_move(base, 0x00800000u - 16u, 64u);
     shine_hw_vram_read(dst_check, base, (uint32_t)sizeof(dst_check));
@@ -1024,7 +1186,7 @@ static void test_driver_hardening(void)
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
     shine_hw_reject_scene();
-    assert(!shine_hw_render_to_texture(0x00400000u, 64u, 64u,
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
                                        SHINE_HW_TEX_RGB565, false));
 
     // SCENE-04 & DMA-01: with auto progress off, submitted buffers stay owned.
@@ -1064,7 +1226,7 @@ static void test_driver_hardening(void)
     shine_hw_set_wait_callback(vblank_only_wait, NULL);
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(0x00400000u, 64u, 64u,
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
                                        SHINE_HW_TEX_RGB565, false));
     assert(shine_hw_stats()->core_busy == 0u);
     shine_hw_set_wait_callback(NULL, NULL);
@@ -1117,12 +1279,21 @@ static void test_round2_hardening(void)
     pal.height = 560u;
     assert(shine_hw_reconfigure(&pal));
     assert(shine_hw_host_read_pvr(0x6cu) == ((560u - 1u) << 16));
+    assert(shine_hw_set_back_header(0xc8800123u, 0x208004c0u));
+    assert(!shine_hw_set_back_header(0x83800000u, 0u));
     shine_hw_set_back_color(0x00112233u, 0x00445566u, 0x00778899u);
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
     shine_hw_end_scene();
     shine_hw_flip(NULL, NULL, NULL);
     assert(shine_hw_host_read_pvr(0x6cu) == ((560u - 1u) << 16));
+    uint32_t bg = shine_hw_host_read_pvr(0x20u) +
+                  ((shine_hw_host_read_pvr(0x8cu) & 0x00fffff8u) >> 1);
+    assert(shine_hw_host_read_vram32(bg) == 0xc8800000u);
+    assert(shine_hw_host_read_vram32(bg + 4u) == 0x208004c0u);
+    assert(shine_hw_host_read_vram32(bg + 24u) == 0x00112233u);
+    assert(shine_hw_host_read_vram32(bg + 40u) == 0x00445566u);
+    assert(shine_hw_host_read_vram32(bg + 56u) == 0x00778899u);
 
     // Switch back to VGA for remaining checks.
     assert(shine_hw_reconfigure(&cfg));
@@ -1160,10 +1331,10 @@ static void test_round2_hardening(void)
     shine_hw_flip(NULL, NULL, NULL);
     assert(shine_hw_stats()->shown == shown_before);
 
-    // HOT_HW_DC-08: RTT below texture region (0x00400000) is rejected.
+    // HOT_HW_DC-08: RTT below the texture region is rejected.
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(0u, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE - 8u, 64u, 64u, SHINE_HW_TEX_RGB565, false));
     shine_hw_reject_scene();
 
     // HOT_HW_DC-10 & 13: idle vsync_count=2 advances 2 vblanks with 0 renders.
@@ -1191,7 +1362,7 @@ static void test_round2_hardening(void)
     shine_hw_set_wait_callback(delayed_irq_wait, &dctx);
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
-    assert(shine_hw_render_to_texture(0x00400000u, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
     assert(shine_hw_stats()->core_busy == 0u);
     shine_hw_set_wait_callback(NULL, NULL);
     shine_hw_host_set_auto_progress(true);
@@ -1415,10 +1586,10 @@ static void test_astra_pro_regressions(void)
     shine_hw_host_set_auto_progress(true);
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(0x00400000u, 1024u, 1024u,
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 1024u, 1024u,
                                        SHINE_HW_TEX_RGB565, false));
     take_trace();
-    assert(shine_hw_render_to_texture(0x00400000u, 128u, 128u,
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 128u, 128u,
                                       SHINE_HW_TEX_RGB565, false));
     take_trace();
     bool saw_rtt_scaler = false;
@@ -1463,7 +1634,7 @@ static void test_astra_pro_regressions(void)
     shine_hw_set_wait_callback(vblank_only_wait, NULL);
     shine_hw_begin_scene();
     shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(0x00400000u, 64u, 64u,
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
                                        SHINE_HW_TEX_RGB565, false));
     shine_hw_set_wait_callback(NULL, NULL);
     assert(shine_hw_stats()->ta_timeouts >= 1u);
@@ -1506,6 +1677,9 @@ static void test_astra_pro_regressions(void)
 
 int main(void)
 {
+    test_scanout_offsets();
+    test_discard_scene();
+    test_yuv420();
     test_init_and_2fb_ring();
     test_second_render_waits_for_flip();
     test_kos_start_and_ta_switch();

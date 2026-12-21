@@ -389,7 +389,7 @@ project_positions_checked(const ShineWorldPos *src, unsigned count,
 typedef struct {
     float x, y, inv_z, u, v;
     float vx, vy, z;
-    uint32_t argb;
+    uint32_t argb, offset;
 } ClipVert;
 
 static inline uint32_t lerp_argb(uint32_t a, uint32_t b, float t)
@@ -411,6 +411,7 @@ static inline ClipVert make_clip_vert(const ShineScreenPos *sp,
     cv.v = v;
     cv.z = sp->z;
     cv.argb = argb;
+    cv.offset = 0;
     cv.x = sp->x;
     cv.y = sp->y;
     cv.inv_z = sp->inv_z;
@@ -444,6 +445,7 @@ static inline ClipVert clip_edge(const ShineWorldFrame *f, const ClipVert *a, co
     out.u = a->u + (b->u - a->u) * t;
     out.v = a->v + (b->v - a->v) * t;
     out.argb = lerp_argb(a->argb, b->argb, t);
+    out.offset = lerp_argb(a->offset, b->offset, t);
     return out;
 }
 
@@ -453,9 +455,10 @@ static uint32_t *emit_clip_vert(uint32_t *sq, uint32_t cmd, const ClipVert *v,
     if (plain)
         return shine_sq_emit_vtx_plain(sq, cmd, v->x, v->y, v->inv_z, v->argb);
     if (uv16)
-        return shine_sq_emit_vtx16(sq, cmd, v->x, v->y, v->inv_z,
-                                   shine_uv16_pack(v->u, v->v), v->argb);
-    return shine_sq_emit_vtx(sq, cmd, v->x, v->y, v->inv_z, v->u, v->v, v->argb);
+        return shine_sq_emit_vtx16_offset(sq, cmd, v->x, v->y, v->inv_z,
+                                          shine_uv16_pack(v->u, v->v), v->argb, v->offset);
+    return shine_sq_emit_vtx_offset(sq, cmd, v->x, v->y, v->inv_z, v->u, v->v,
+                                    v->argb, v->offset);
 }
 
 // Keep room for later, wider floors. A string of narrow triangles along
@@ -951,7 +954,46 @@ static inline const ShineScreenPos *point_at(const uint8_t *raw)
     return (const ShineScreenPos *)((const uint8_t *)world_pos + world_position_offset(raw));
 }
 
-static ClipVert corner(const uint32_t *palette, const uint8_t *raw,
+static inline ShineWorldShade shade_at(const ShineWorldFrame *frame, uint32_t code)
+{
+    unsigned index = code & 0xfffu;
+    ShineWorldShade shade = frame->shades[index < frame->shade_count ? index : 0u];
+    shade.rgb = (code & 0xff000000u) | (shade.rgb & 0xffffffu);
+    return shade;
+}
+
+static inline uint32_t *emit_shaded(uint32_t *sq, uint32_t cmd,
+                                    const ShineWorldFrame *frame,
+                                    const uint8_t *raw, ShineCornerMode mode, bool plain)
+{
+    const ShineScreenPos *p = point_at(raw);
+    const ShineWorldCorner16 *uv16 = (const void *)raw;
+    const ShineWorldCorner32 *uv32 = (const void *)raw;
+    bool packed = mode == SHINE_CORNER_UV16;
+    ShineWorldShade c = shade_at(frame, packed ? uv16->argb : uv32->argb);
+    if (plain)
+        return shine_sq_emit_vtx_plain_pos(sq, cmd, p, c.rgb);
+    if (packed)
+        return shine_sq_emit_vtx16_offset(sq, cmd, p->x, p->y, p->inv_z,
+                                          uv16->uv16, c.rgb, c.offset);
+    return shine_sq_emit_vtx_offset(sq, cmd, p->x, p->y, p->inv_z,
+                                    uv32->u, uv32->v, c.rgb, c.offset);
+}
+
+static uint32_t *projected_strip(uint32_t *sq, const ShineWorldFrame *frame,
+                                 ShineCornerMode mode, const uint8_t *data,
+                                 unsigned n, bool plain, const uint32_t *palette)
+{
+    if (!frame->shades || mode >= SHINE_CORNER_COMPACT)
+        return whole_strip(sq, mode, data, n, plain, palette);
+    for (unsigned i = 0; i < n; ++i, data += corner_stride_bytes(mode)) {
+        uint32_t cmd = corner_is_eol(data, mode) ? SHINE_PVR_EOL : SHINE_PVR_VERTEX;
+        sq = emit_shaded(sq, cmd, frame, data, mode, plain);
+    }
+    return sq;
+}
+
+static ClipVert corner(const ShineWorldFrame *frame, const uint32_t *palette, const uint8_t *raw,
                        ShineCornerMode mode)
 {
     float u, v;
@@ -970,7 +1012,13 @@ static ClipVert corner(const uint32_t *palette, const uint8_t *raw,
         v = vtx->v;
         color = vtx->argb;
     }
-    return make_clip_vert(point_at(raw), u, v, color);
+    ClipVert cv = make_clip_vert(point_at(raw), u, v, color);
+    if (frame->shades && mode < SHINE_CORNER_COMPACT) {
+        ShineWorldShade shade = shade_at(frame, color);
+        cv.argb = shade.rgb;
+        cv.offset = shade.offset;
+    }
+    return cv;
 }
 
 static inline bool same_pvr_header(const ShinePvrHeader *a, const ShinePvrHeader *b)
@@ -1186,7 +1234,8 @@ edge_strips(ShineSqStream *stream, const ShineWorldFrame *frame,
         }
         if (span > 0) {
             if (stream) {
-                stream->sq = whole_strip(shine_sq_prepare(stream), mode, start, n, plain, palette);
+                stream->sq = projected_strip(shine_sq_prepare(stream), frame, mode,
+                                             start, n, plain, palette);
                 if (collect_occ && *frame->occluder_count < frame->occluder_capacity)
                     collect_ground(frame, start, n, mode);
             }
@@ -1215,7 +1264,9 @@ edge_strips(ShineSqStream *stream, const ShineWorldFrame *frame,
                     for (unsigned j = first - (i & 1u); j < stop; ++j) {
                         const uint8_t *p = start + (j < first ? first : j) * stride;
                         uint32_t cmd = j + 1 == stop ? SHINE_PVR_EOL : SHINE_PVR_VERTEX;
-                        sq = emit_front_corner(sq, cmd, palette, p, mode, plain);
+                        sq = frame->shades && mode < SHINE_CORNER_COMPACT
+                                 ? emit_shaded(sq, cmd, frame, p, mode, plain)
+                                 : emit_front_corner(sq, cmd, palette, p, mode, plain);
                     }
                     stream->sq = sq;
                     if (collect_occ && *frame->occluder_count < frame->occluder_capacity)
@@ -1228,13 +1279,15 @@ edge_strips(ShineSqStream *stream, const ShineWorldFrame *frame,
                 emitted += inside == 2 ? 4 : 3;
                 continue;
             }
-            ClipVert v0 = corner(palette, i & 1 ? d : a, mode);
-            ClipVert v1 = corner(palette, i & 1 ? a : d, mode);
-            ClipVert v2 = corner(palette, c, mode);
+            ClipVert v0 = corner(frame, palette, i & 1 ? d : a, mode);
+            ClipVert v1 = corner(frame, palette, i & 1 ? a : d, mode);
+            ClipVert v2 = corner(frame, palette, c, mode);
             // A cut may replace the final corner. Give every new triangle
             // the flat color of the original strip's provoking vertex.
-            if (b->flags & SHINE_WFLAG_FLAT)
+            if (b->flags & SHINE_WFLAG_FLAT) {
                 v0.argb = v1.argb = v2.argb;
+                v0.offset = v1.offset = v2.offset;
+            }
             ++stats->triangles_clipped;
             uint32_t flags = world_corner_word(c);
             bool occ_now = collect_occ && !(flags & no_ground) &&
@@ -1269,9 +1322,20 @@ bool shine_world_frame_prepare(ShineWorldFrame *frame, const shz_mat4x4_t *view_
         !(view->width > 0 && view->height > 0))
         return false;
     frame->view = *view;
+    frame->shades = NULL;
+    frame->shade_count = 0;
     build_frame(frame, view_mtx, view, &frame->scaled_mtx);
     shz_xmtrx_load_4x4(&frame->scaled_mtx);
     return true;
+}
+
+void shine_world_frame_set_shades(ShineWorldFrame *frame,
+                                  const ShineWorldShade *shades, unsigned count)
+{
+    if (frame) {
+        frame->shades = count ? shades : NULL;
+        frame->shade_count = shades ? count : 0;
+    }
 }
 
 void shine_world_frame_collect_occluders(ShineWorldFrame *frame,
@@ -1348,7 +1412,7 @@ offer_block_walls(ShinePvrWall *wall, const ShineWorldView *view,
 typedef struct {
     ShineSqStream stream;
     const uint8_t *blob;
-    const ShinePvrHeader *headers;
+    const ShinePvrHeader *header;
     const ShineWorldFrame *frame;
     ShinePvrHeader *cur_hdr;
     ShineWorldStats *st;
@@ -1371,7 +1435,7 @@ draw_border_block(WorldDrawCtx *ctx, const ShineWorldBlock *b,
     bool plain = (b->flags & SHINE_WFLAG_PLAIN) != 0;
     ShineCornerMode mode = decode_corner_mode(b);
     const uint32_t *palette = corner_palette(data, b->corner_count, mode);
-    const ShinePvrHeader *hdr = &ctx->headers[b->material];
+    const ShinePvrHeader *hdr = ctx->header;
     ShinePvrHeader *cur_hdr = ctx->cur_hdr;
     ShineWorldStats *st = ctx->st;
 
@@ -1415,7 +1479,7 @@ draw_border_block(WorldDrawCtx *ctx, const ShineWorldBlock *b,
             ++st->headers_emitted;
         }
         emitted = b->corner_count;
-        ctx->stream.sq = whole_strip(sq, mode, data, emitted, plain, palette);
+        ctx->stream.sq = projected_strip(sq, frame, mode, data, emitted, plain, palette);
     } else {
         emitted = edge_strips(&ctx->stream, frame, b, vis, data, mode,
                               plain, palette, hdr, cur_hdr, st);
@@ -1473,7 +1537,6 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
     WorldDrawCtx ctx;
     shine_sq_bind(&ctx.stream, dest, direct_ta);
     ctx.blob = scene->blob;
-    ctx.headers = scene->headers;
     ctx.frame = frame;
     ctx.local_hdr = (ShinePvrHeader){0};
     ctx.cur_hdr = active_header ? active_header : &ctx.local_hdr;
@@ -1487,7 +1550,7 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
     // Keep the immutable pointers local. Reloading the descriptor after
     // each store can evict the draw context from the direct-mapped operand cache.
     const uint8_t *blob = ctx.blob;
-    const ShinePvrHeader *headers = ctx.headers;
+    const ShinePvrHeader *headers = scene->headers;
     const ShineWorldBlock *blocks = scene->blocks;
     const ShineWorldCell *cells = scene->cells;
     const uint16_t *refs = scene->refs;
@@ -1552,6 +1615,14 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
             const void *data = blob + b->corner_offset;
             SHZ_PREFETCH(data);
             ShineCornerMode mode = decode_corner_mode(b);
+            bool shaded = frame->shades && mode < SHINE_CORNER_COMPACT;
+            ShinePvrHeader lit;
+            if (shaded && (b->flags & SHINE_WFLAG_TEXTURED)) {
+                lit = *hdr;
+                lit.pcw |= SHINE_PCW_OFFSET;
+                lit.isp |= SHINE_ISP_OFFSET;
+                hdr = &lit;
+            }
             const uint32_t *palette = corner_palette(data, b->corner_count, mode);
             if (palette)
                 SHZ_PREFETCH(palette);
@@ -1581,7 +1652,7 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
                 // Direct emission projects once per corner. As position reuse
                 // rises, projecting once per point repays the scratch traffic.
                 // Ground collection also needs the projected positions.
-                bool use_direct = !gather && (4u * exact <= 5u * b->pos_count + 4u);
+                bool use_direct = !shaded && !gather && (4u * exact <= 5u * b->pos_count + 4u);
                 ctx.packets_left -= exact + header;
                 ctx.st->positions_transformed += use_direct ? exact : b->pos_count;
                 ctx.st->corners_emitted += exact;
@@ -1599,13 +1670,14 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
                                                         b->corner_mode & SHINE_BLOCK_LINEAR);
                 } else {
                     project_positions_fast(pos, b->pos_count, frame->cx, frame->cy);
-                    ctx.stream.sq = whole_strip(sq, mode, data, exact, plain, palette);
+                    ctx.stream.sq = projected_strip(sq, frame, mode, data, exact, plain, palette);
                     if (SHZ_UNLIKELY(gather))
                         collect_ground(frame, data, exact, mode);
                 }
                 continue;
             }
 
+            ctx.header = hdr;
             if (!draw_border_block(&ctx, b, hit.vis, can_offer)) {
                 stamps[bid] = 0;
                 ++ctx.st->lists_full;

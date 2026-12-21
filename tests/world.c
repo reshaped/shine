@@ -286,6 +286,29 @@ static void test_world_draw(void)
         assert(next == out_buf + 9 * 8 && trial.blocks_drawn == 2);
     }
 
+    // Lit UV16 strips and UV32 triangles crossing the near plane share
+    // the shade table. The alpha still comes from the original corner.
+    ShineWorldFrame frame;
+    const ShineWorldShade shades[] = {
+        {0x00402010u, 0x00606060u}, {0xff123456u, 0x00112233u}
+    };
+    blob.c0[0].argb = 0x7faaa001u;
+    blob.c1[2].argb = 0xff000001u;
+    assert(shine_world_frame_prepare(&frame, &identity, &view));
+    shine_world_frame_set_shades(&frame, shades, 2);
+    shine_world_scene_begin(&scene);
+    end = shine_world_scene_draw_prepared(&scene, &frame, cells, 2,
+        SHINE_WLIST_OPAQUE, out_buf, false, 9, NULL);
+    assert(end == out_buf + 9 * 8);
+    assert(out_buf[0] == (blob.mats[0].pcw | SHINE_PCW_OFFSET));
+    assert(out_buf[1] == (blob.mats[0].isp | SHINE_ISP_OFFSET));
+    assert(out_buf[14] == 0x7f123456u && out_buf[15] == 0x00112233u);
+    assert(out_buf[22] == 0xff402010u && out_buf[23] == 0x00606060u);
+    assert(out_buf[32] == (blob.mats[1].pcw | SHINE_PCW_OFFSET));
+    assert(out_buf[71] > 0x00112233u && out_buf[71] < 0x00606060u);
+    assert(shine_world_frame_prepare(&frame, &identity, &view));
+    assert(!frame.shades && !frame.shade_count);
+
     // Test SHINE_CORNER_COMPACT (8-byte RGB565 + UV16) directly on Block 0
     ShineWorldCorner8 c8[3] = {
         {0,  0xf800u, shine_uv16_pack(0.0f, 0.0f)}, // pure red -> 0xffff0000

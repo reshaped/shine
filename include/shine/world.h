@@ -224,6 +224,12 @@ typedef struct {
     uint8_t nx, ny, nz, pad1;
 } ShineWorldPlane;
 
+// Optional lighting table for worlds whose vertex colors change independently
+// of geometry. RGB modulates the texture, then the hardware adds offset.
+typedef struct {
+    uint32_t rgb, offset;
+} ShineWorldShade;
+
 typedef struct __attribute__((aligned(8))) {
     shz_mat4x4_t scaled_mtx;
     ShineWorldPlane planes[6];
@@ -244,12 +250,21 @@ typedef struct __attribute__((aligned(8))) {
     unsigned occluder_capacity;
     float occluder_exit_y;
     ShinePvrWall *wall;
+    const ShineWorldShade *shades;
+    unsigned shade_count;
 } ShineWorldFrame;
 
 // Prepare frustum planes, eye, and scaled XMTRX once per camera view.
 // Prepared draws reload XMTRX from frame->scaled_mtx on entry.
 bool shine_world_frame_prepare(ShineWorldFrame *frame, const shz_mat4x4_t *view_mtx,
                                const ShineWorldView *view);
+
+// After prepare, reinterpret 12- and 16-byte corners as alpha (bits 24..31)
+// and a shade index (0..11). Bits 12..23 are available to the caller. Indices
+// outside count use shade zero. Plain geometry ignores the offset color.
+// The table must stay live through emission. NULL or count zero disables it.
+void shine_world_frame_set_shades(ShineWorldFrame *frame,
+                                  const ShineWorldShade *shades, unsigned count);
 
 // Record selected two-sided opaque surfaces crossing exit_y to trim
 // shadow extrusions.

@@ -26,6 +26,13 @@ extern "C" {
 #define SHINE_SQ_MASK            0x03ffffe0u
 #define SHINE_SQ_TA_BASE         0x10000000u
 #define SHINE_SQ_TA_WINDOW_MASK  0x0000ffe0u
+#ifdef SHINE_SQ_TRACK_TA_OFFSET
+// Expose the logical cursor throughout the 8 MiB TA aperture, for callers
+// measuring bytes emitted across many bursts. SQ targets stay unchanged.
+#define SHINE_SQ_TA_CURSOR_MASK  0x007fffe0u
+#else
+#define SHINE_SQ_TA_CURSOR_MASK  SHINE_SQ_TA_WINDOW_MASK
+#endif
 #define SHINE_SQ_SEG_MASK        0xe0000000u
 #define SHINE_SQ_P2_SEG          0xa0000000u
 #define SHINE_SQ_AREA_MASK       0xfc000000u
@@ -71,6 +78,55 @@ SHINE_SQ_INLINE void shine_sq_wait(void)
 #endif
 }
 
+// A temporary writer may borrow both queues between complete packets.
+// Saving the mapping does not preserve any partially filled packet.
+typedef struct {
+    uint32_t area0, area1;
+} ShineSqBinding;
+
+SHINE_SQ_INLINE ShineSqBinding shine_sq_binding(void)
+{
+    ShineSqBinding binding = {0u, 0u};
+#ifdef __sh__
+    binding.area0 = *(volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
+    binding.area1 = *(volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
+#endif
+    return binding;
+}
+
+SHINE_SQ_INLINE void shine_sq_set_binding(ShineSqBinding binding)
+{
+#ifdef __sh__
+    volatile uint32_t *qacr0 = (volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
+    volatile uint32_t *qacr1 = (volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
+    if (*qacr0 != binding.area0 || *qacr1 != binding.area1) {
+        shine_sq_wait();
+        *qacr0 = binding.area0;
+        *qacr1 = binding.area1;
+    }
+#else
+    (void)binding;
+#endif
+}
+
+// Direct TA bursts start in the first 64 KiB of the FIFO. Keep any higher
+// cursor bits in base while the physical SQ address advances.
+SHINE_SQ_INLINE void shine_sq_wrap_ta(ShineSqStream *stream, uintptr_t addr)
+{
+    stream->base = SHINE_SQ_TA_BASE |
+                   (addr & (SHINE_SQ_TA_CURSOR_MASK & ~SHINE_SQ_TA_WINDOW_MASK));
+    stream->sq = (uint32_t *)(SHINE_SQ_APERTURE | (addr & SHINE_SQ_TA_WINDOW_MASK));
+}
+
+SHINE_SQ_INLINE uintptr_t shine_sq_ta_cursor(const ShineSqStream *stream)
+{
+    uintptr_t addr = (uintptr_t)stream->sq;
+#ifdef SHINE_SQ_TRACK_TA_OFFSET
+    addr += stream->base;
+#endif
+    return SHINE_SQ_TA_BASE | (addr & SHINE_SQ_TA_CURSOR_MASK);
+}
+
 // Bind dest (32-byte aligned). Caller owns SQ0/SQ1 and QACR0/1 until done.
 // Rebinding to a different QACR area invalidates earlier SQ bindings.
 // Non-direct SQ bursts must stay within one 64 MiB QACR area.
@@ -84,19 +140,14 @@ SHINE_SQ_INLINE void shine_sq_bind(ShineSqStream *stream, void *dest, bool direc
         uint32_t area = direct_ta
             ? ((SHINE_SQ_TA_BASE >> SHINE_SQ_QACR_SHIFT) & SHINE_SQ_QACR_MASK)
             : (uint32_t)((addr >> SHINE_SQ_QACR_SHIFT) & SHINE_SQ_QACR_MASK);
-        volatile uint32_t *qacr0 = (volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
-        volatile uint32_t *qacr1 = (volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
-        // Both queues share this stream. Drain outstanding writes before
-        // changing the high destination bits for either queue.
-        if (*qacr0 != area || *qacr1 != area) {
-            shine_sq_wait();
-            *qacr0 = area;
-            *qacr1 = area;
+        ShineSqBinding binding = {area, area};
+        shine_sq_set_binding(binding);
+        if (direct_ta) {
+            shine_sq_wrap_ta(stream, addr);
+        } else {
+            stream->base = addr & ~(uintptr_t)SHINE_SQ_MASK;
+            stream->sq = (uint32_t *)(SHINE_SQ_APERTURE | (addr & SHINE_SQ_MASK));
         }
-        stream->base = direct_ta ? SHINE_SQ_TA_BASE
-                                 : (addr & ~(uintptr_t)SHINE_SQ_MASK);
-        stream->sq = (uint32_t *)(SHINE_SQ_APERTURE |
-            (addr & (direct_ta ? SHINE_SQ_TA_WINDOW_MASK : SHINE_SQ_MASK)));
         return;
     }
 #endif
@@ -110,7 +161,7 @@ SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
 {
 #ifdef __sh__
     if (stream->direct_ta)
-        return (void *)(SHINE_SQ_TA_BASE | ((uintptr_t)stream->sq & SHINE_SQ_TA_WINDOW_MASK));
+        return (void *)shine_sq_ta_cursor(stream);
     if (stream->base)
         return (void *)(stream->base | ((uintptr_t)stream->sq & SHINE_SQ_MASK));
 #endif
@@ -119,13 +170,12 @@ SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
 
 // Wrap direct TA burst starts into the first 64 KiB of the 8 MiB FIFO window.
 // Contiguous packet bursts may advance past 64 KiB within that 8 MiB aperture.
-// shine_sq_cursor normalizes the returned address back into 64 KiB.
+// Only the actual SQ address needs to wrap when tracking the logical offset.
 SHINE_SQ_INLINE uint32_t *shine_sq_prepare(ShineSqStream *stream)
 {
 #ifdef __sh__
     if (stream->direct_ta)
-        stream->sq = (uint32_t *)(SHINE_SQ_APERTURE |
-                                  ((uintptr_t)stream->sq & SHINE_SQ_TA_WINDOW_MASK));
+        shine_sq_wrap_ta(stream, shine_sq_ta_cursor(stream));
 #endif
     return (uint32_t *)__builtin_assume_aligned(stream->sq, 32);
 }
@@ -359,6 +409,36 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16(uint32_t *sq, uint32_t cmd,
     return p + SHINE_SQ_SLOT_WORDS;
 #else
     ShinePvrVertex16 vtx = {cmd, x, y, inv_z, uv16, 0u, argb, 0u};
+    memcpy(out, &vtx, sizeof vtx);
+    shine_pvr_commit(out);
+    return out + SHINE_SQ_SLOT_WORDS;
+#endif
+}
+
+// Emit both packed colors for a textured UV16 vertex.
+SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_offset(uint32_t *sq, uint32_t cmd,
+                                                     float x, float y, float inv_z,
+                                                     uint32_t uv16, uint32_t argb,
+                                                     uint32_t oargb)
+{
+    uint32_t *out = (uint32_t *)__builtin_assume_aligned(sq, 32);
+#ifdef __sh__
+    uint32_t *p = out + 4;
+    __asm__ volatile(
+        "mov.l  %[argb], @(8, %[p])\n\t"
+        "mov.l  %[oargb], @(12, %[p])\n\t"
+        "mov.l  %[uv16], @%[p]\n\t"
+        "fmov.s %[inv], @-%[p]\n\t"
+        "fmov.s %[y], @-%[p]\n\t"
+        "fmov.s %[x], @-%[p]\n\t"
+        "mov.l  %[cmd], @-%[p]\n\t"
+        "pref   @%[p]"
+        : [p] "+&r"(p), "=m"(*(uint32_t (*)[8])out)
+        : [x] "f"(x), [y] "f"(y), [inv] "f"(inv_z),
+          [uv16] "r"(uv16), [argb] "r"(argb), [oargb] "r"(oargb), [cmd] "r"(cmd));
+    return p + SHINE_SQ_SLOT_WORDS;
+#else
+    ShinePvrVertex16 vtx = {cmd, x, y, inv_z, uv16, 0u, argb, oargb};
     memcpy(out, &vtx, sizeof vtx);
     shine_pvr_commit(out);
     return out + SHINE_SQ_SLOT_WORDS;

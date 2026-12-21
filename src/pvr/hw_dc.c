@@ -4,6 +4,7 @@
 // try_start_core_locked() derive from KallistiOS (pvr_buffers.c, pvr_irq.c,
 // pvr_misc.c; BSD 3-clause KOS License; see THIRD_PARTY_NOTICES).
 #include <shine/dc_hw.h>
+#include <shine/pvr/header.h>
 #include <shine/pvr/sq.h>
 
 // PowerVR2 CLX2 / Holly ASIC register offsets (from 0xA05F8000).
@@ -65,8 +66,12 @@
 #define PVR_TA_GLOB_TILE     0x13cu
 #define PVR_TA_ALLOC_CTRL    0x140u
 #define PVR_TA_LIST_INIT     0x144u
+#define PVR_YUV_BASE         0x148u
+#define PVR_YUV_CONTROL      0x14cu
 #define PVR_TA_NEXT_OPB_INIT 0x164u
 #define PVR_FOG_TABLE        0x200u
+#define PVR_PALETTE          0x1000u
+#define PALETTE_COLORS       1024u
 
 // Holly System Bus offsets (from 0xA05F6800).
 #define SB_C2DSTAT           0x000u
@@ -133,15 +138,19 @@
 #define REGION_LIST_EMPTY    0x80000000u
 
 #define TA_POLYGON_INPUT     0x10000000u
+#define TA_YUV_INPUT         0x10800000u
 #define TA_TEX64_INPUT       0x11000000u
 
-// Lower 4 MiB pairs Chip 0 (TA1 + FB0) and Chip 1 (TA0 + FB1).
-// CORE stays isolated from TA binning and scanout; upper 4 MiB holds textures.
+// The two chips hold TA1 + FB0 and TA0 + FB1 below the texture arena.
+// The 64-bit texture view interleaves equal spans of the two 32-bit banks.
 #define VRAM_CHIP1_32        0x00400000u
-#define VRAM_CHIP_BUDGET_32  0x00200000u
-#define VRAM_TEX64_BASE      0x00400000u
-#define VRAM_TEX64_BYTES     0x00400000u
 #define VRAM_TOTAL_BYTES     0x00800000u
+#define VRAM_TEX64_BYTES     SHINE_HW_TEXTURE_BYTES
+#define VRAM_TEX64_BASE      (VRAM_TOTAL_BYTES - VRAM_TEX64_BYTES)
+#define VRAM_CHIP_BUDGET_32  (VRAM_TEX64_BASE / 2u)
+_Static_assert(VRAM_TEX64_BYTES > 0u && VRAM_TEX64_BYTES < VRAM_TOTAL_BYTES &&
+                   (VRAM_TEX64_BYTES % 256u) == 0u,
+               "The texture arena must leave two 128-byte-aligned TA + FB banks");
 #define VRAM_ALIGN           32u
 #define ISP_SPARE_BYTES      256u
 #define BG_PACKET_WORDS      15u
@@ -610,12 +619,36 @@ static inline bool hw_set_aica_cable(ShineHwCable cable)
     return true;
 }
 static inline void hw_dma2_init(void) {}
+// The host has no TA. Expand the decoder's Cb, Cr, Y0..Y3 blocks to
+// packed UYVY in the 64-bit texture view, replicating chroma vertically.
+static void mock_yuv420(const uint8_t *src, uint32_t bytes)
+{
+    uint32_t width = ((pvr_read(PVR_YUV_CONTROL) & 63u) + 1u) * 16u;
+    uint8_t *dst = mock_vram64 + pvr_read(PVR_YUV_BASE);
+    for (uint32_t i = 0; i < bytes / 384u; ++i, src += 384u) {
+        uint32_t x0 = (16u * i) % width;
+        uint32_t y0 = (16u * i) / width * 16u;
+        for (uint32_t y = 0; y < 16u; ++y) {
+            uint8_t *row = dst + 2u * ((y0 + y) * width + x0);
+            for (uint32_t x = 0; x < 16u; x += 2u) {
+                uint32_t c = (y / 2u) * 8u + x / 2u;
+                uint32_t luma = 128u + (y / 8u * 2u + x / 8u) * 64u +
+                                (y % 8u) * 8u + x % 8u;
+                row[2u * x] = src[c];
+                row[2u * x + 1u] = src[luma];
+                row[2u * x + 2u] = src[64u + c];
+                row[2u * x + 3u] = src[luma + 1u];
+            }
+        }
+    }
+}
 static inline void hw_dma2_kick(const uint32_t *src, uint32_t target,
                                 uint32_t bytes)
 {
-    (void)src;
-    (void)target;
-    mock_pvr[PVR_TA_ISP_CURRENT >> 2] += bytes;
+    if (target == TA_YUV_INPUT)
+        mock_yuv420((const uint8_t *)src, bytes);
+    else
+        mock_pvr[PVR_TA_ISP_CURRENT >> 2] += bytes;
 }
 static inline void hw_dma2_ack(void) {}
 static inline bool hw_dma2_stop(void)
@@ -653,6 +686,8 @@ static struct {
     uint32_t fb_clip_x;
     uint32_t fb_clip_y;
     uint32_t fb_read_size;
+    uint32_t video_start_x;
+    uint32_t video_start_y;
     uint32_t fb_read_ctrl;
     uint32_t fb_write_ctrl;
     uint32_t fb_write_stride;
@@ -705,6 +740,7 @@ static struct {
     volatile uint8_t dma_head;
     volatile uint8_t dma_tail;
     volatile uint8_t dma_busy;
+    volatile uint32_t yuv_pending;
     SharedModSpan tm_spans[TM_MAX_SPANS];
     uint8_t tm_span_count;
     uint32_t tm_shared_bytes;
@@ -719,7 +755,6 @@ static struct {
     volatile uint32_t ta_start_tcnt;
     volatile uint32_t ta_done;
     volatile uint32_t dma_start_tcnt;
-    volatile uint32_t render_start_tcnt;
     volatile bool ta_dirty; // an overflow left the TA needing a reset
     volatile uint32_t render_start_blank; // vblank_count as CORE started
     volatile uint8_t scene_bank; // TA bank of the scene submitted last
@@ -1241,7 +1276,7 @@ static void try_start_core_locked(void)
     }
 
     sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
-    g_hw.render_start_tcnt = hw_timer_now();
+    g_hw.stats.render_start_tcnt = hw_timer_now();
     pvr_write(PVR_START_RENDER, 0xffffffffu);
 
     // Move TA behind PVR_START_RENDER when chip-isolated; skip after a dropped
@@ -1682,8 +1717,10 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     pvr_verify_write(PVR_HBLANK, hblank);
     pvr_verify_write(PVR_VBLANK, vblank);
     pvr_verify_write(PVR_SYNC_WIDTH, sync_width);
-    pvr_verify_write(PVR_VIDEO_START_X, origin_x);
-    pvr_verify_write(PVR_VIDEO_START_Y, origin_y1 | (origin_y2 << 16));
+    g_hw.video_start_x = origin_x;
+    g_hw.video_start_y = origin_y1 | (origin_y2 << 16);
+    pvr_verify_write(PVR_VIDEO_START_X, g_hw.video_start_x);
+    pvr_verify_write(PVR_VIDEO_START_Y, g_hw.video_start_y);
     pvr_verify_write(PVR_HBLANK_IRQ, hblank_irq);
 
     pvr_write(PVR_FB_CLIP_X, g_hw.fb_clip_x);
@@ -1805,6 +1842,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
         pvr_write(PVR_FEED_CONFIG, 0x00800408u);
     pvr_write(PVR_SHADOW_SCALE, 0u);
     pvr_write(PVR_CULL_VALUE, float_bits(0.01f));
+    pvr_write(PVR_PALETTE_FMT, SHINE_HW_PAL_ARGB1555);
     pvr_write(PVR_PERP_VALUE, 0u);
     pvr_write(PVR_SPAN_SORT, span_sort);
     pvr_write(PVR_FOG_DENSITY, 0xff07u);
@@ -2576,6 +2614,53 @@ static bool wait_for_ta_switch(uint8_t cur_bank)
     }
 }
 
+static void wait_for_ta_reset(void)
+{
+    // RESET_TA is safe only after CORE releases the previous picture.
+    uint32_t start_blank = g_hw.vblank_count;
+    uint32_t start_tmu = hw_tmu0_now();
+    uint32_t guard = 0u;
+    while (g_hw.ta_dirty && g_hw.stats.core_busy) {
+#ifndef __sh__
+        if (mock_auto_progress) {
+            shine_hw_host_fire_irq(IRQ_RENDER_END_TSP, 0u);
+            continue;
+        }
+#endif
+        hw_invoke_wait_cb();
+        if (hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
+            uint32_t sr_to = hw_irq_save();
+            if (g_hw.stats.core_busy) {
+                g_hw.stats.render_timeouts++;
+                abort_core_locked();
+                g_hw.ready_count = 0u;
+            }
+            hw_irq_restore(sr_to);
+            break;
+        }
+    }
+}
+
+bool shine_hw_discard_scene(void)
+{
+    if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
+        g_hw.opaque_closed || submission_owns_buffers())
+        return false;
+    if (!shine_hw_scene_open())
+        return true;
+
+    // Direct opaque packets may have reached the TA before list_commit.
+    hw_sq_retire();
+    g_hw.ta_dirty = true;
+    wait_for_ta_reset();
+    uint32_t sr = hw_irq_save();
+    rearm_active_ta_locked(g_hw.active_ta_bank);
+    hw_irq_restore(sr);
+    reset_list_cursors();
+    g_hw.scene_open = false;
+    return true;
+}
+
 void shine_hw_acquire_next_ta(void)
 {
     if (!g_hw.initialized || !g_hw.scene_submitted || g_hw.in_callback ||
@@ -2666,29 +2751,7 @@ void shine_hw_acquire_next_ta(void)
         }
     }
 
-    // Rejected-scene recovery: wait for CORE idle if RESET_TA is pending.
-    start_blank = g_hw.vblank_count;
-    start_tmu = hw_tmu0_now();
-    guard = 0u;
-    while (g_hw.ta_dirty && g_hw.stats.core_busy) {
-#ifndef __sh__
-        if (mock_auto_progress) {
-            shine_hw_host_fire_irq(IRQ_RENDER_END_TSP, 0u);
-            continue;
-        }
-#endif
-        hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
-            uint32_t sr_to = hw_irq_save();
-            if (g_hw.stats.core_busy) {
-                g_hw.stats.render_timeouts++;
-                abort_core_locked();
-                g_hw.ready_count = 0u;
-            }
-            hw_irq_restore(sr_to);
-            break;
-        }
-    }
+    wait_for_ta_reset();
 
     uint32_t sr = hw_irq_save();
     rearm_active_ta_locked(acquire_bank);
@@ -2943,7 +3006,7 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     pvr_write(PVR_BG_TAG, bank->bg_tag);
     pvr_write(PVR_BG_DEPTH, bank->bg_depth & ~15u);
     sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
-    g_hw.render_start_tcnt = hw_timer_now();
+    g_hw.stats.render_start_tcnt = hw_timer_now();
     pvr_write(PVR_START_RENDER, 0xffffffffu);
     hw_irq_restore(sr);
 
@@ -2988,6 +3051,18 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     return render_ok;
 }
 
+ShineHwScanout shine_hw_scanout(void)
+{
+    if (!g_hw.initialized || g_hw.shutting_down)
+        return (ShineHwScanout){0};
+    return (ShineHwScanout){
+        .pixels = vram32_ptr(g_hw.fb_start[g_hw.display_fb]),
+        .width = g_hw.eff_width,
+        .height = g_hw.flicker_free ? g_hw.eff_height / 2u : g_hw.eff_height,
+        .format = g_hw.cfg.fb_format,
+    };
+}
+
 void shine_hw_wait_vsync(void)
 {
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down)
@@ -3025,20 +3100,63 @@ void shine_hw_blank_display(bool blank)
     }
 }
 
+void shine_hw_adjust_display(int32_t x, int32_t y)
+{
+    if (!g_hw.initialized)
+        return;
+    int32_t x0 = (int32_t)g_hw.video_start_x;
+    int32_t y0 = (int32_t)(g_hw.video_start_y & 0xffffu);
+    int32_t y1 = (int32_t)(g_hw.video_start_y >> 16);
+    int32_t lines = (int32_t)((g_hw.fb_read_size >> 10) & 0x3ffu);
+    uint32_t sr = hw_irq_save();
+    if (x > 10 - x0 && x <= 1023 - x0)
+        pvr_write(PVR_VIDEO_START_X, (uint32_t)(x0 + x));
+    if (y >= -y0 && y > -y1 && y <= lines) {
+        pvr_write(PVR_VIDEO_START_Y,
+                  (uint32_t)(y0 + y) | ((uint32_t)(y1 + y) << 16));
+        // Never extend the read past the end of the active field.
+        uint32_t size = g_hw.fb_read_size;
+        if (y > 0)
+            size -= (uint32_t)y << 10;
+        uint32_t ctrl = pvr_read(PVR_FB_READ_CTRL);
+        pvr_write(PVR_FB_READ_CTRL, ctrl & ~FB_READ_ENABLE);
+        pvr_write(PVR_FB_READ_SIZE, size);
+        pvr_write(PVR_FB_READ_CTRL, ctrl);
+    }
+    hw_irq_restore(sr);
+}
+
 void shine_hw_set_border_color(uint32_t argb)
 {
     pvr_write(PVR_BORDER_COLOR, argb);
+}
+
+static void ensure_bg_plane(void)
+{
+    if (!g_hw.bg_depth_bits) {
+        float w = g_hw.eff_width ? (float)g_hw.eff_width : 640.0f;
+        float h = g_hw.eff_height ? (float)g_hw.eff_height : 480.0f;
+        init_default_bg_plane(w, h);
+    }
+}
+
+bool shine_hw_set_back_header(uint32_t isp, uint32_t tsp)
+{
+    if (isp & (SHINE_ISP_TEXTURE | SHINE_ISP_OFFSET))
+        return false;
+    uint32_t sr = hw_irq_save();
+    ensure_bg_plane();
+    g_hw.bg_packet[0] = isp & 0xfff00000u;
+    g_hw.bg_packet[1] = tsp;
+    hw_irq_restore(sr);
+    return true;
 }
 
 void shine_hw_set_back_color(uint32_t top_argb, uint32_t mid_argb,
                              uint32_t bot_argb)
 {
     uint32_t sr = hw_irq_save();
-    if (!g_hw.bg_packet[0]) {
-        float w = g_hw.eff_width ? (float)g_hw.eff_width : 640.0f;
-        float h = g_hw.eff_height ? (float)g_hw.eff_height : 480.0f;
-        init_default_bg_plane(w, h);
-    }
+    ensure_bg_plane();
     g_hw.bg_packet[6] = top_argb;
     g_hw.bg_packet[10] = mid_argb;
     g_hw.bg_packet[14] = bot_argb;
@@ -3055,6 +3173,75 @@ void shine_hw_set_color_clamp(uint32_t min_argb, uint32_t max_argb)
 {
     pvr_write(PVR_FOG_CLAMP_MIN, min_argb);
     pvr_write(PVR_FOG_CLAMP_MAX, max_argb);
+}
+
+void shine_hw_set_cull_value(float area)
+{
+    pvr_write(PVR_CULL_VALUE, float_bits(area) & 0x7fffffffu);
+}
+
+void shine_hw_set_palette_format(ShineHwPaletteFormat format)
+{
+    if ((unsigned)format <= SHINE_HW_PAL_ARGB8888)
+        pvr_write(PVR_PALETTE_FMT, (uint32_t)format);
+}
+
+bool shine_hw_palette_write(uint32_t first, const void *colors, uint32_t count)
+{
+    if (!colors || first >= PALETTE_COLORS || count > PALETTE_COLORS - first)
+        return false;
+    const uint8_t *src = (const uint8_t *)colors;
+    bool wide = (pvr_read(PVR_PALETTE_FMT) & 3u) == SHINE_HW_PAL_ARGB8888;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t color = 0;
+        if (wide)
+            __builtin_memcpy(&color, src + i * 4u, 4u);
+        else {
+            uint16_t packed;
+            __builtin_memcpy(&packed, src + i * 2u, 2u);
+            color = packed;
+        }
+        pvr_write(PVR_PALETTE + (first + i) * 4u, color);
+    }
+    return true;
+}
+
+bool shine_hw_palette_read(void *colors, uint32_t first, uint32_t count)
+{
+    if (!colors || first >= PALETTE_COLORS || count > PALETTE_COLORS - first)
+        return false;
+    uint8_t *dst = (uint8_t *)colors;
+    bool wide = (pvr_read(PVR_PALETTE_FMT) & 3u) == SHINE_HW_PAL_ARGB8888;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t color = pvr_read(PVR_PALETTE + (first + i) * 4u);
+        if (wide)
+            __builtin_memcpy(dst + i * 4u, &color, 4u);
+        else {
+            uint16_t packed = (uint16_t)color;
+            __builtin_memcpy(dst + i * 2u, &packed, 2u);
+        }
+    }
+    return true;
+}
+
+void shine_hw_set_fog_table_color(uint32_t argb)
+{
+    pvr_write(PVR_FOG_TABLE_COLOR, argb);
+}
+
+void shine_hw_set_fog_density(uint16_t density)
+{
+    pvr_write(PVR_FOG_DENSITY, density);
+}
+
+void shine_hw_set_fog_table(const uint8_t samples[128])
+{
+    uint32_t last = samples[127];
+    for (unsigned i = 128u; i-- > 0u;) {
+        uint32_t current = samples[i];
+        pvr_write(PVR_FOG_TABLE + i * 4u, (current << 8) | last);
+        last = current;
+    }
 }
 
 void shine_hw_set_stride_width(uint32_t width)
@@ -3212,7 +3399,7 @@ int32_t shine_hw_isr(void)
     // VBlank flips the completed framebuffer immediately.
     if (status & IRQ_RENDER_END_TSP) {
         sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
-        uint32_t ticks = g_hw.render_start_tcnt - hw_timer_now();
+        uint32_t ticks = g_hw.stats.render_start_tcnt - hw_timer_now();
         g_hw.stats.render_time = ticks;
         g_hw.stats.core_busy = 0u;
         run_eor = true;
@@ -3246,13 +3433,19 @@ int32_t shine_hw_isr(void)
     if (status & IRQ_DMA2_END) {
         hw_dma2_ack();
         sb_write(SB_ISTNRM, IRQ_DMA2_END);
-        dma_step_locked();
-        if (ta_lists_complete_locked())
-            finalize_ta_locked();
+        if (g_hw.yuv_pending) {
+            g_hw.yuv_pending &= ~IRQ_DMA2_END;
+        } else {
+            dma_step_locked();
+            if (ta_lists_complete_locked())
+                finalize_ta_locked();
+        }
     }
 
-    if (status & IRQ_YUV_END)
+    if (status & IRQ_YUV_END) {
         sb_write(SB_ISTNRM, IRQ_YUV_END);
+        g_hw.yuv_pending &= ~IRQ_YUV_END;
+    }
 
     static const struct {
         uint32_t irq;
@@ -3636,6 +3829,66 @@ static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
     }
 }
 #endif
+
+bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
+                            uint32_t width, uint32_t height)
+{
+    if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
+        submission_owns_buffers() || g_hw.stats.ta_busy || g_hw.compacting ||
+        !src || ((uintptr_t)src & 31u) || !width || !height ||
+        ((width | height) & 15u) || width > 1024u || height > 1024u ||
+        (offset_64 & 7u) || offset_64 < VRAM_TEX64_BASE ||
+        offset_64 > VRAM_TOTAL_BYTES - width * height * 2u)
+        return false;
+
+    uint32_t cols = width / 16u, rows = height / 16u;
+    uint32_t bytes = cols * rows * 384u;
+#ifdef __sh__
+    uintptr_t addr = (uintptr_t)src;
+    uint32_t seg = addr & 0xe0000000u;
+    if ((seg != 0u && seg != 0x80000000u && seg != 0xa0000000u) ||
+        (addr & 0x1f000000u) != 0x0c000000u ||
+        bytes > 0x01000000u - (addr & 0x00ffffffu))
+        return false;
+    if (seg != 0xa0000000u)
+        hw_cache_wb_range(src, bytes);
+#endif
+
+    // The YUV converter and list submission share channel 2. Keep this
+    // transfer out of the list queue and its picture statistics.
+    hw_sq_retire();
+    uint32_t sr = hw_irq_save();
+    sb_write(SB_ISTNRM, IRQ_YUV_END | IRQ_DMA2_END);
+    g_hw.yuv_pending = IRQ_YUV_END | IRQ_DMA2_END;
+    pvr_write(PVR_YUV_CONTROL, ((rows - 1u) << 8) | (cols - 1u));
+    pvr_write(PVR_YUV_BASE, offset_64);
+    hw_dma2_kick(src, TA_YUV_INPUT, bytes);
+    hw_irq_restore(sr);
+
+    uint32_t blank = g_hw.vblank_count, tmu = hw_tmu0_now(), guard = 0u;
+    while (g_hw.yuv_pending) {
+#ifndef __sh__
+        if (mock_auto_progress) {
+            shine_hw_host_fire_irq((g_hw.yuv_pending & IRQ_DMA2_END)
+                                       ? IRQ_DMA2_END : IRQ_YUV_END, 0u);
+            continue;
+        }
+#endif
+        if (hw_wait_expired(blank, 30u, tmu, &guard)) {
+            sr = hw_irq_save();
+            bool done = !g_hw.yuv_pending;
+            if (!done) {
+                if (!hw_dma2_stop())
+                    g_hw.dma_fault = true;
+                sb_write(SB_ISTNRM, IRQ_YUV_END);
+                g_hw.yuv_pending = 0u;
+            }
+            hw_irq_restore(sr);
+            return done;
+        }
+    }
+    return true;
+}
 
 void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes)
 {

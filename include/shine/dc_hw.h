@@ -5,6 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Reserve the top of VRAM for textures. Supply the same setting to the
+// driver and its callers. The rest splits equally between two TA + FB banks.
+#ifndef SHINE_HW_TEXTURE_BYTES
+#define SHINE_HW_TEXTURE_BYTES 0x00400000u
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +57,13 @@ typedef enum {
     SHINE_HW_TEX_PAL8 = 6
 } ShineHwTexFormat;
 
+typedef enum {
+    SHINE_HW_PAL_ARGB1555 = 0,
+    SHINE_HW_PAL_RGB565 = 1,
+    SHINE_HW_PAL_ARGB4444 = 2,
+    SHINE_HW_PAL_ARGB8888 = 3
+} ShineHwPaletteFormat;
+
 typedef struct {
     // Optional OS hooks for shine_hw_init and shine_hw_shutdown.
     // install_irq runs with IRQs masked; wire isr to SH-4 INTEVT 0x320.
@@ -92,10 +105,20 @@ typedef struct {
     uint32_t render;
 } ShineHwFlip;
 
+// The displayed framebuffer in the 32-bit VRAM view. Read whole words
+// before the next display switch. The inactive buffer can be overwritten.
+typedef struct {
+    const volatile uint32_t *pixels;
+    uint32_t width;
+    uint32_t height;
+    ShineHwFbFormat format;
+} ShineHwScanout;
+
 typedef struct {
     uint32_t blanks;
     uint32_t shown;
     uint32_t ta_time;  // OP close through final TA completion, including CPU overlap.
+    uint32_t render_start_tcnt; // Descending timer at the last CORE kick.
     uint32_t render_time;
     uint32_t shown_render_time;
     uint32_t render_timeouts;
@@ -134,7 +157,7 @@ typedef void (*ShineHwCallback)(void *arg);
 ShineHwCable shine_hw_detect_cable(void);
 ShineHwConfig shine_hw_default_config(void);
 
-// Configure CLX2 scanout, the 2-FB ring, both TA banks, and 4 MiB texture VRAM.
+// Configure CLX2 scanout, the 2-FB ring, both TA banks, and texture VRAM.
 // Requires exclusive Holly Level-6, SH-4 Ch2 DMA, and SQ/QACR ownership.
 // Blocking waits require IRQs enabled. Shutdown detaches hooks and callbacks.
 bool shine_hw_init(const ShineHwConfig *cfg);
@@ -144,7 +167,7 @@ bool shine_hw_init(const ShineHwConfig *cfg);
 bool shine_hw_reconfigure(const ShineHwConfig *cfg);
 void shine_hw_shutdown(void);
 
-// True if channel 2 failed to stop. Keep the list storage allocated and
+// True if channel 2 failed to stop. Keep its source storage allocated and
 // untouched until shutdown or initialization clears the fault.
 bool shine_hw_dma_faulted(void);
 
@@ -160,6 +183,9 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
 // reusing the list storage. A transfer timeout can leave it in use.
 void shine_hw_begin_scene(void);
 bool shine_hw_scene_open(void);
+// Drop an open picture without submitting it or advancing the flip interval.
+// Fails once the opaque list is closed or submission owns the buffers.
+bool shine_hw_discard_scene(void);
 
 // Commit the next unwritten address on a 32-byte boundary.
 // Room is in bytes, excluding the terminator. Direct opaque writes on SH-4
@@ -206,14 +232,32 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
                                 bool is_stride);
 
 // Display & rasterizer state registers.
+// Returns a zeroed view when no display is configured.
+ShineHwScanout shine_hw_scanout(void);
 void shine_hw_wait_vsync(void);
 void shine_hw_set_vsync_count(uint32_t count);
 void shine_hw_blank_display(bool blank);
+// Scanout offsets in pixels and field lines relative to the configured origin.
+void shine_hw_adjust_display(int32_t x, int32_t y);
 void shine_hw_set_border_color(uint32_t argb);
+// The background plane has XYZ and one packed color per vertex.
+// Headers requiring texture coordinates or a second color are rejected.
+bool shine_hw_set_back_header(uint32_t isp, uint32_t tsp);
 void shine_hw_set_back_color(uint32_t top_argb, uint32_t mid_argb,
                              uint32_t bot_argb);
 void shine_hw_set_shadow_scale(bool enable, uint8_t scale);
 void shine_hw_set_color_clamp(uint32_t min_argb, uint32_t max_argb);
+void shine_hw_set_cull_value(float area);
+void shine_hw_set_palette_format(ShineHwPaletteFormat format);
+// Palette indices and counts are in colors. The active palette format
+// selects 16- or 32-bit entries in the caller's packed array.
+bool shine_hw_palette_write(uint32_t first, const void *colors, uint32_t count);
+bool shine_hw_palette_read(void *colors, uint32_t first, uint32_t count);
+void shine_hw_set_fog_table_color(uint32_t argb);
+// Hardware encoding: 8-bit mantissa followed by an 8-bit signed exponent.
+void shine_hw_set_fog_density(uint16_t density);
+// One opacity byte per sample. The hardware interpolates adjacent samples.
+void shine_hw_set_fog_table(const uint8_t samples[128]);
 // Set the texture pitch in pixels. Use multiples of 32 from 32 through 992.
 void shine_hw_set_stride_width(uint32_t width);
 // Inclusive pixel bounds. Invalid rectangles leave the current clip unchanged.
@@ -232,7 +276,8 @@ ShineHwFlip shine_hw_last_flip(void);
 int32_t shine_hw_isr(void);
 
 // 64-bit Texture VRAM allocator and Small-VQ shared codebook page manager.
-// Returns offsets in 0x400000..0x7FFFFF, or UINT32_MAX on failure.
+// Returns offsets in the top SHINE_HW_TEXTURE_BYTES of the 8 MiB address
+// space, or UINT32_MAX on failure.
 // Match vram_alloc with vram_free, and alloc_small_vq with free_small_vq.
 uint32_t shine_hw_vram_alloc(uint32_t bytes);
 bool shine_hw_vram_free(uint32_t offset_64);
@@ -248,6 +293,16 @@ void shine_hw_vram_stats(uint32_t *total_free, uint32_t *largest_block,
 // Serialize SQ producers with vram_write; avoid SQ uploads inside callbacks.
 void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes);
 void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes);
+
+// Convert 16x16 YUV420 macroblocks (Cb, Cr, then four Y blocks in raster
+// order) to a linear YUV422 texture. The 32-byte-aligned RAM source holds
+// width * height * 3/2 bytes. Each dimension is a multiple of 16 up to
+// 1024. Supply width * height * 2 bytes at an 8-byte-aligned texture offset.
+// Call on the foreground thread with IRQs enabled and list DMA idle.
+// Waits for both channel 2 and the converter, without calling the wait hook.
+// On failure check shine_hw_dma_faulted() before recycling the source.
+bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
+                            uint32_t width, uint32_t height);
 
 // Move a 64-bit VRAM span, or compact movable blocks around pinned VQ pages.
 // Call compact while idle with a non-NULL on_move callback and exclusive
