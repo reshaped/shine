@@ -16,13 +16,14 @@ all: $(out)/libshine.a
 core: $(out)/libshine_core.a
 pvr: core $(out)/libshine_pvr.a
 
-host_tests := tiles hw_dc stream points stream_clip world runtime
+host_tests := tiles hw_dc stream points stream_clip tick world runtime
 check: $(addprefix build/tests/,$(host_tests))
 	./build/tests/tiles
 	./build/tests/hw_dc
 	./build/tests/stream
 	./build/tests/points
 	./build/tests/stream_clip
+	./build/tests/tick
 	$(PYTHON) tests/bake.py build/tests/world build/tests/runtime
 
 build/tests/tiles: include/shine/pvr/tiles.h
@@ -32,12 +33,14 @@ build/tests/points: src/pvr/points.c src/pvr/stream.c src/pvr/stream_send.h \
                     $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
 build/tests/stream_clip: src/pvr/stream_clip.c src/pvr/stream.c src/pvr/points.c \
                          src/pvr/stream_send.h $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
+build/tests/tick: src/pvr/tick.c src/pvr/stream.c src/pvr/stream_clip.c src/pvr/points.c \
+                  src/pvr/stream_send.h $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
 build/tests/world: src/core/world.c src/pvr/world.c src/pvr/world_cull.h src/pvr/world_stream.h \
                    $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
 build/tests/runtime: $(wildcard src/core/*.c src/pvr/*.c src/pvr/*.h) \
                      $(SH4ZAM)/source/sw/shz_matrix_sw.c $(SH4ZAM)/source/sw/shz_xmtrx_sw.c
-build/tests/stream build/tests/points build/tests/stream_clip build/tests/world build/tests/runtime: \
-    $(wildcard include/*.h include/shine/*.h include/shine/pvr/*.h)
+build/tests/stream build/tests/points build/tests/stream_clip build/tests/tick build/tests/world \
+build/tests/runtime: $(wildcard include/*.h include/shine/*.h include/shine/pvr/*.h)
 build/tests/%: tests/%.c Makefile
 	@mkdir -p $(@D)
 	$(HOSTCC) -std=gnu17 -O3 -ffast-math -fno-strict-aliasing -Wall -Wextra -Werror \

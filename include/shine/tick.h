@@ -1,0 +1,172 @@
+#ifndef SHINE_TICK_H
+#define SHINE_TICK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <shine/dc_hw.h>
+#include <shine/points.h>
+#include <shine/stream.h>
+#include <shine/world.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// A tick's drawing, kept as records and sent once for each picture.
+//
+// A program that moves its world 30 times a second can show 60 pictures. Once a
+// tick it culls, lights and records what it draws. Then it sends the records
+// twice: for the picture between the last tick and this one, and for the final
+// picture, which is this tick's own.
+//
+// The tick keeps the addresses of what a mesh is made of. Its headers, corners,
+// points and shades must stay as they are until the tick is sent for the last
+// time.
+//
+// In the picture between, a point is at the middle of the straight line from
+// its place in the last tick to its place in this one. A turn takes it along an
+// arc instead, so what turns is drawn a little too small. If the camera turns
+// by 10 degrees, that puts the points of a 640x480 picture up to 1.7 pixels off.
+// A mesh that turns shrinks to the cosine of half its angle: to 0.87 at 60
+// degrees a tick, and to nothing at 180.
+
+typedef enum {
+    SHINE_TICK_BETWEEN, // halfway from the last tick to this one
+    SHINE_TICK_FINAL,
+} ShineTickPicture;
+
+// What a mesh of stream.h and one of points.h have in common.
+typedef struct {
+    // An affine matrix from the mesh to this tick's view, with +Z ahead. If it
+    // is null, this is the mesh of the draw before, for another list.
+    const shz_mat4x4_t *camera;
+
+    // Says which mesh this is, so that the tick finds the matrix that it had in
+    // the last tick. Pass 0 for a mesh that stands still in the world. Any
+    // other mesh has a number of its own, the same in every tick. The order of
+    // drawing can't give that number, for a mesh that comes or goes changes the
+    // order.
+    //
+    // A mesh whose number wasn't in the last tick moves only as the camera
+    // does. So give a new number to a mesh that jumps, or that spins too fast
+    // to blend. If a number comes twice in a tick, both draws have the first
+    // one's camera.
+    uint64_t key;
+
+    // A list of runs, as stream.h or points.h has it. One that was written where
+    // shine_tick_runs said is the tick's own. Any other must stay as it is until
+    // the last send, like the corners.
+    const ShineStreamRun *runs;
+
+    // Alpha, red, green and blue, to multiply the face color of every header.
+    // Null leaves the headers as they are.
+    const float *color;
+
+    ShineHwList list; // the TA's list, which the headers name too
+} ShineTickDraw;
+
+// The rest of a mesh of points.h. A body is meshes that are linked, as there.
+typedef struct {
+    const float *points; // 3 floats each
+    const void *shades;  // one for each point, as in stream.h
+
+    // Where the projected points of a picture go. This is 32-byte aligned. If
+    // count is odd, the place after the last is lost. All bodies can share one
+    // array, for each is sent before the next is projected.
+    ShinePointsPlace *places;
+
+    uint16_t stride; // the bytes from one point to the next
+    uint16_t count;  // or 0 if this is the mesh of the draw before, for another list
+
+    bool is_linked; // to the draw before, as the next mesh of its body
+
+    // Whether a point of the body may be too near in either picture. If this is
+    // true, runs starts with a header, which tells a cut what the shades are. If
+    // it is false and a point is too near, the rest of the body isn't sent.
+    bool may_be_near;
+} ShineTickPoints;
+
+typedef struct {
+    // In the picture between, a point that stands still in the world is up to
+    // max_move + max_turn * distance from its place in this tick's view, where
+    // distance is from the eye. When you test a sphere around a body against
+    // the view, let it reach that much farther. If the body moves, add half of
+    // how far it went since the last tick.
+    float max_move, max_turn;
+
+    struct ShineTickState *state; // the library's own, in the tick's memory
+} ShineTick;
+
+// Give a tick its memory, which is cached and 32-byte aligned. Returns false if
+// it is too small for the keys.
+//
+// most_keys is how many meshes with a key a tick can have. It is below 65,535.
+// Each takes up to 160 bytes, and the tick itself up to 640. The rest of the
+// memory is for records. One takes 32 bytes, and 64 for its matrix if the mesh
+// has no key. A list takes 8 for each run and 8 for its end, rounded up to 32. A
+// header with a color takes 32.
+//
+// list_bytes is how much each of the TA's lists can take in a picture, as for
+// shine_hw_set_list_buffers. That function ignores the opaque list's size, and
+// this one doesn't.
+bool shine_tick_init(ShineTick *tick, void *memory, size_t bytes, unsigned most_keys,
+                     const uint32_t list_bytes[SHINE_HW_LIST_COUNT]);
+
+// Start a tick, and drop the records of the last. This takes the lens of view,
+// whose near_z is above 0, and ignores its eye and max_depth. world_to_view may
+// turn, mirror and move the world, but not stretch it.
+//
+// is_cut says that this tick doesn't go on from the last one. Both pictures are
+// then the same. A camera that turns by over 60 degrees always makes a cut.
+//
+// Clobbers XMTRX, as all functions below do except shine_tick_runs and
+// shine_tick_packets.
+void shine_tick_begin(ShineTick *tick, const ShineWorldView *view,
+                      const shz_mat4x4_t *world_to_view, bool is_cut);
+
+// Prepare to cull a mesh of stream.h for both pictures. Pass the camera and the
+// key that the mesh's draw will have. The camera may stretch or shear the grid,
+// or flatten it into a shadow. The result keeps the address of the camera, and
+// one in the tick's memory.
+ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key);
+
+// Where to write the list of the next draw, if it has up to so many runs, its
+// end included. The tick takes only what the list turns out to need, once the
+// draw is recorded. Returns null if there is no room, which refuses the draw.
+ShineStreamRun *shine_tick_runs(ShineTick *tick, size_t runs);
+
+// The next three record a draw. If it doesn't fit in the tick's memory, its keys
+// or the TA's list, they take nothing, and return false or null. That refuses
+// the draw, and also every draw that goes on from it: one without a camera, or
+// the next mesh of its body.
+
+// Record a mesh of stream.h. cut is the list of that name from
+// shine_stream_cull_near, or null. The tick copies it, so it can't be in the
+// tick's memory. shades is the address of shade 0.
+//
+// If both lists are empty, this keeps only the mesh's matrix. Do that for a
+// mesh or a body with a key while it is off the screen. When it comes into
+// view, the picture between then has it halfway.
+bool shine_tick_stream(ShineTick *tick, const ShineTickDraw *draw, const ShineStreamRun *cut,
+                       const void *shades);
+
+// Record a mesh of points.h. The meshes of a body must come one after another.
+bool shine_tick_points(ShineTick *tick, const ShineTickDraw *draw, const ShineTickPoints *points);
+
+// Record up to 65,535 packets that have their places on the screen already,
+// such as those of text. They are the same in both pictures. Returns where to
+// write them.
+uint32_t *shine_tick_packets(ShineTick *tick, ShineHwList list, size_t count);
+
+// Send every record for one picture, in the order of recording. cursors has the
+// place in each list where its next packet goes, from shine_hw_list_cursor.
+// This moves it past the packets that it writes, for shine_hw_list_commit. A
+// list without records needs no cursor. The caller owns both store queues.
+void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
+                     uint32_t *cursors[SHINE_HW_LIST_COUNT]);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
