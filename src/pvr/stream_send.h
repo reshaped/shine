@@ -1,6 +1,7 @@
 #ifndef SHINE_STREAM_SEND_H
 #define SHINE_STREAM_SEND_H
 
+#include <shine/points.h>
 #include <shine/stream.h>
 #include <shine/world.h>
 
@@ -41,5 +42,23 @@ void shine_stream_camera(const shz_mat4x4_t *camera, const ShineStreamLens *lens
 // Every corner must be ahead of the eye, as shine_stream_cull leaves them.
 // shades is the address of shade 0. Changes only the first row of XMTRX.
 void *shine_stream_send(const ShineStreamRun *runs, void *sq, const void *shades);
+
+// Project one or more points of 3 floats, and return how many are too near.
+// stride is the bytes from one point to the next. near_z, the near plane, is
+// above 0.
+//
+// shades has one shade for each point, in the points' order. A shade is an
+// intensity, or packed ARGB if the TA header asks for that.
+//
+// Takes XMTRX as shine_stream_camera leaves it, and changes only the first row.
+// places is 32-byte aligned. If count is odd, the place after the last is lost.
+size_t shine_points_project(const float *points, size_t stride, const void *shades, size_t count,
+                            ShinePointsPlace *places, float near_z);
+
+// Write the list of one mesh of points.h to an open store queue, and return
+// where the next packet goes. places points at the place of the mesh's first
+// point. Every point that a corner takes must be projected already, and not too
+// near.
+void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places);
 
 #endif
