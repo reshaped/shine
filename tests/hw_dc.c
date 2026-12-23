@@ -776,6 +776,32 @@ static void test_texture_bursts(void)
     shine_hw_shutdown();
 }
 
+// Writes of any alignment and size leave the bytes around them alone.
+static void test_unaligned_texture_writes(void)
+{
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t base = shine_hw_vram_alloc(64u);
+    uint8_t src[32] __attribute__((aligned(4)));
+    uint8_t want[64], got[64];
+    for (unsigned i = 0; i < sizeof(src); ++i)
+        src[i] = (uint8_t)(i + 1u);
+    for (unsigned bytes = 1; bytes <= 17u; ++bytes) {
+        for (unsigned from = 0; from < 4u; ++from) {
+            for (unsigned to = 4; to < 8u; ++to) {
+                memset(want, 0xee, sizeof(want));
+                shine_hw_vram_write(base, want, sizeof(want));
+                memcpy(want + to, src + from, bytes);
+                shine_hw_vram_write(base + to, src + from, bytes);
+                shine_hw_vram_read(got, base, sizeof(got));
+                assert(!memcmp(got, want, sizeof(got)));
+            }
+        }
+    }
+    shine_hw_shutdown();
+}
+
 // A clock in microseconds that raises a console's interrupts. The TA ends the
 // last list TA_TIME after shine_hw_end_scene. NEVER stands for no event.
 #define NEVER UINT32_MAX
@@ -1929,6 +1955,7 @@ int main(void)
     test_kos_start_and_ta_switch();
     test_render_end_callback();
     test_texture_bursts();
+    test_unaligned_texture_writes();
     test_loop_without_flip();
     test_hung_render_recovery();
     test_region_order();

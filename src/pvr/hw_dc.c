@@ -3796,7 +3796,6 @@ void shine_hw_vram_stats(uint32_t *total_free, uint32_t *largest_block,
         *arena_capacity = VRAM_TEX64_BYTES;
 }
 
-#ifdef __sh__
 static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
                               uint32_t bytes)
 {
@@ -3821,10 +3820,18 @@ static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
     if (bytes >= 4u) {
         volatile uint32_t *d32 = (volatile uint32_t *)vram64_ptr(off);
         uint32_t words = bytes >> 2;
-        for (uint32_t i = 0; i < words; ++i) {
-            uint32_t w;
-            __builtin_memcpy(&w, src + i * 4u, 4u);
-            d32[i] = w;
+        // GCC calls memcpy for each word that may be unaligned. An aligned source
+        // gets a loop of plain loads.
+        if (!((uintptr_t)src & 3u)) {
+            const uint32_t *s32 = (const uint32_t *)src;
+            for (uint32_t i = 0; i < words; ++i)
+                d32[i] = s32[i];
+        } else {
+            for (uint32_t i = 0; i < words; ++i) {
+                uint32_t w;
+                __builtin_memcpy(&w, src + i * 4u, 4u);
+                d32[i] = w;
+            }
         }
         uint32_t done = words << 2;
         off += done;
@@ -3841,7 +3848,6 @@ static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
         *p = w;
     }
 }
-#endif
 
 bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
                             uint32_t width, uint32_t height)
@@ -4001,14 +4007,7 @@ void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes)
             bytes -= slice;
         }
     }
-#ifdef __sh__
     vram64_write_mmio(offset_64, (const uint8_t *)src, bytes);
-#else
-    volatile uint8_t *dst8 = vram64_ptr(offset_64);
-    const uint8_t *src8 = (const uint8_t *)src;
-    for (uint32_t i = 0; i < bytes; ++i)
-        dst8[i] = src8[i];
-#endif
 }
 
 void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes)
