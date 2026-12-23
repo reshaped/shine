@@ -776,6 +776,122 @@ static void test_texture_bursts(void)
     shine_hw_shutdown();
 }
 
+// A clock in microseconds that raises a console's interrupts. The TA ends the
+// last list TA_TIME after shine_hw_end_scene. NEVER stands for no event.
+#define NEVER UINT32_MAX
+enum { CLOCK_STEP = 10, BLANK_TIME = 16683, TA_TIME = 800 };
+typedef struct {
+    uint32_t now;
+    uint32_t next_blank;
+    uint32_t lists_end;
+    uint32_t render_end;
+    uint32_t render_time;
+} Clock;
+
+static void advance_clock(void *arg)
+{
+    Clock *c = arg;
+    const volatile ShineHwStats *st = shine_hw_stats();
+    c->now += CLOCK_STEP;
+    if (c->now >= c->lists_end) {
+        c->lists_end = NEVER;
+        shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+        fire_blank_lists_done();
+    }
+    if (c->now >= c->render_end) {
+        c->render_end = NEVER;
+        shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    }
+    if (c->now >= c->next_blank) {
+        c->next_blank += BLANK_TIME;
+        shine_hw_host_fire_irq(IRQ_BLANK, 0u);
+    }
+    if (st->ta_busy && c->lists_end == NEVER)
+        c->lists_end = c->now + TA_TIME;
+    if (st->core_busy && c->render_end == NEVER)
+        c->render_end = c->now + c->render_time;
+}
+
+static void run_clock(Clock *c, uint32_t time)
+{
+    uint32_t end = c->now + time;
+    while (c->now < end)
+        advance_clock(c);
+}
+
+typedef struct {
+    uint32_t blanks;
+    uint32_t pictures;
+} Pace;
+
+// Draw two pictures after each update and never flip. Return how many blanks
+// passed and how many pictures they showed, once the loop is in step.
+static Pace run_loop(ShineHwConfig cfg, uint32_t update, uint32_t draw,
+                     uint32_t render)
+{
+    enum { PICTURES = 300, IN_STEP = 60 };
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    assert(shine_hw_init(&cfg));
+    const volatile ShineHwStats *st = shine_hw_stats();
+    Clock clock = {.next_blank = BLANK_TIME, .lists_end = NEVER,
+                   .render_end = NEVER, .render_time = render};
+    shine_hw_set_wait_callback(advance_clock, &clock);
+    Pace start = {0u, 0u};
+    for (unsigned ended = 0; ended < PICTURES; ++ended) {
+        if (ended == IN_STEP)
+            start = (Pace){st->blanks, st->shown};
+        if (ended % 2u == 0u)
+            run_clock(&clock, update);
+        shine_hw_acquire_next_ta();
+        assert(st->shown + 1u >= ended); // Only the last may be yet to show.
+        shine_hw_begin_scene();
+        shine_hw_mark_opaque_written();
+        run_clock(&clock, draw);
+        shine_hw_end_scene();
+    }
+    assert(!st->render_timeouts && !st->ta_timeouts);
+    Pace pace = {st->blanks - start.blanks, st->shown - start.pictures};
+    shine_hw_host_set_auto_progress(true);
+    shine_hw_shutdown();
+    return pace;
+}
+
+static bool shows_at_every_blank(uint32_t update, uint32_t draw, uint32_t render)
+{
+    Pace pace = run_loop(default_vga_cfg(), update, draw, render);
+    return pace.pictures == pace.blanks;
+}
+
+static void test_loop_without_flip(void)
+{
+    // An update, two draws and TA_TIME must fit in two blanks. A render's length
+    // doesn't matter within a blank, because the CPU goes on during it.
+    static const struct { uint32_t draw, render, longest_update; } rows[] = {
+        {6000u, 9000u, 20500u}, {6000u, 15000u, 20500u},
+        {8000u, 9000u, 16500u}, {8000u, 15000u, 16500u},
+        {10000u, 12000u, 12500u}};
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        uint32_t draw = rows[i].draw, render = rows[i].render;
+        uint32_t update = rows[i].longest_update;
+        assert(shows_at_every_blank(2000u, draw, render));
+        assert(shows_at_every_blank(update, draw, render));
+        assert(!shows_at_every_blank(update + 500u, draw, render));
+    }
+
+    // Pure interlace can flip only at every second blank. vsync_count can't
+    // slow a loop that never flips.
+    ShineHwConfig cfg = default_vga_cfg();
+    cfg.vsync_count = 2u;
+    Pace pace = run_loop(cfg, 2000u, 6000u, 9000u);
+    assert(pace.pictures == pace.blanks);
+    cfg.video = SHINE_HW_VIDEO_NTSC;
+    cfg.cable = SHINE_HW_CABLE_COMPOSITE;
+    cfg.interlace = true;
+    pace = run_loop(cfg, 2000u, 6000u, 9000u);
+    assert(2u * pace.pictures == pace.blanks);
+}
+
 // Aborted hung renders recover cleanly and restore chip-pair isolation.
 static void test_hung_render_recovery(void)
 {
@@ -1813,6 +1929,7 @@ int main(void)
     test_kos_start_and_ta_switch();
     test_render_end_callback();
     test_texture_bursts();
+    test_loop_without_flip();
     test_hung_render_recovery();
     test_region_order();
     test_trans_mod_tile_culling(false);

@@ -211,6 +211,10 @@ uint32_t shine_hw_shared_trans_mod_bytes(void);
 // NULL enables every tile. An empty mask skips the payload but still closes the list.
 void shine_hw_set_trans_mod_tiles(const uint32_t tile_rows[15]);
 void shine_hw_reject_scene(void);
+// A loop may call these two and never shine_hw_flip. Each picture then shows at
+// the first flip boundary after its render, and vsync_count has no effect.
+// shine_hw_acquire_next_ta paces the loop. It returns once the picture before
+// the one that just ended has shown, or sooner if a scene was dropped.
 void shine_hw_end_scene(void);
 void shine_hw_acquire_next_ta(void);
 // The optional outputs are ascending tick timestamps at entry, exit and release.
