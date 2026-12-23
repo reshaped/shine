@@ -3367,13 +3367,23 @@ static void handle_vblank_locked(void)
     try_start_core_locked();
 }
 
+static void run_callback(ShineHwCallback fn, void *arg)
+{
+    if (!fn)
+        return;
+    uint32_t sr = hw_irq_save();
+    g_hw.in_callback++;
+    fn(arg);
+    g_hw.in_callback--;
+    hw_irq_restore(sr);
+}
+
 int32_t shine_hw_isr(void)
 {
     uint32_t status = sb_read(SB_ISTNRM);
     uint32_t faults = sb_read(SB_ISTERR);
     bool run_vsync = false;
     bool run_hsync = false;
-    bool run_eor = false;
 
     // Handle TA overflow errors before list completion can start CORE.
     if (faults & (IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW)) {
@@ -3402,7 +3412,6 @@ int32_t shine_hw_isr(void)
         uint32_t ticks = g_hw.stats.render_start_tcnt - hw_timer_now();
         g_hw.stats.render_time = ticks;
         g_hw.stats.core_busy = 0u;
-        run_eor = true;
 
         if (!g_hw.texture_render) {
             int bank_idx = g_hw.render_ta_bank;
@@ -3417,6 +3426,9 @@ int32_t shine_hw_isr(void)
                 g_hw.stats.ready_count = g_hw.ready_count;
             }
         }
+        // Call back first: the blank and list interrupts below can each start
+        // the next render.
+        run_callback(g_hw.eor_cb, g_hw.eor_arg);
     }
 
     if (status & IRQ_VBLANK_IN) {
@@ -3466,27 +3478,10 @@ int32_t shine_hw_isr(void)
         }
     }
 
-    if (run_eor && g_hw.eor_cb) {
-        uint32_t cb_sr = hw_irq_save();
-        g_hw.in_callback++;
-        g_hw.eor_cb(g_hw.eor_arg);
-        g_hw.in_callback--;
-        hw_irq_restore(cb_sr);
-    }
-    if (run_vsync && g_hw.vsync_cb) {
-        uint32_t cb_sr = hw_irq_save();
-        g_hw.in_callback++;
-        g_hw.vsync_cb(g_hw.vsync_arg);
-        g_hw.in_callback--;
-        hw_irq_restore(cb_sr);
-    }
-    if (run_hsync && g_hw.hsync_cb) {
-        uint32_t cb_sr = hw_irq_save();
-        g_hw.in_callback++;
-        g_hw.hsync_cb(g_hw.hsync_arg);
-        g_hw.in_callback--;
-        hw_irq_restore(cb_sr);
-    }
+    if (run_vsync)
+        run_callback(g_hw.vsync_cb, g_hw.vsync_arg);
+    if (run_hsync)
+        run_callback(g_hw.hsync_cb, g_hw.hsync_arg);
 
     return 0;
 }

@@ -648,6 +648,72 @@ static void test_kos_start_and_ta_switch(void)
     shine_hw_host_set_auto_progress(true);
 }
 
+// Interrupt bits, normal and error, for the tests below.
+enum {
+    IRQ_RENDER_END = 1 << 2,
+    IRQ_BLANK = 1 << 3,
+    IRQ_OPAQUE_END = 1 << 7,
+    IRQ_OPAQUE_MOD_END = 1 << 8,
+    IRQ_TRANS_END = 1 << 9,
+    IRQ_TRANS_MOD_END = 1 << 10,
+    IRQ_DMA_END = 1 << 19,
+    IRQ_PUNCH_END = 1 << 21,
+    ERR_PARAM_OVERFLOW = 1 << 2
+};
+
+static void count_call_between_renders(void *arg)
+{
+    unsigned *calls = arg;
+    take_trace();
+    assert(!shine_hw_stats()->core_busy && !trace_has(REG_START_RENDER));
+    ++*calls;
+}
+
+// One interrupt can report the end of a render and also start the next one.
+// The callback must run between the two.
+static void test_render_end_callback(void)
+{
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 4096u, 8192u, 4096u, 4096u};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
+    const volatile ShineHwStats *st = shine_hw_stats();
+    unsigned calls = 0u;
+    shine_hw_set_eor_callback(count_call_between_renders, &calls);
+
+    // The second scene waits for a framebuffer, and the blank frees one.
+    submit_empty_scene();
+    shine_hw_acquire_next_ta();
+    submit_empty_scene();
+    take_trace();
+    shine_hw_host_fire_irq(IRQ_RENDER_END | IRQ_BLANK, 0u);
+    assert(calls == 1u && st->core_busy == 1u);
+    take_trace();
+    assert(trace_has(REG_START_RENDER));
+
+    // One interrupt reports a render's end, a blank and the next scene's last list.
+    shine_hw_acquire_next_ta();
+    shine_hw_begin_scene();
+    shine_hw_mark_opaque_written();
+    shine_hw_end_scene();
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
+    take_trace();
+    shine_hw_host_fire_irq(IRQ_PUNCH_END | IRQ_DMA_END |
+                               IRQ_RENDER_END | IRQ_BLANK, 0u);
+    assert(calls == 2u && st->core_busy == 1u);
+    take_trace();
+    assert(trace_has(REG_START_RENDER));
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    assert(calls == 3u);
+    shine_hw_host_set_auto_progress(true);
+    shine_hw_shutdown();
+}
+
 // Aborted hung renders recover cleanly and restore chip-pair isolation.
 static void test_hung_render_recovery(void)
 {
@@ -1683,6 +1749,7 @@ int main(void)
     test_init_and_2fb_ring();
     test_second_render_waits_for_flip();
     test_kos_start_and_ta_switch();
+    test_render_end_callback();
     test_hung_render_recovery();
     test_region_order();
     test_trans_mod_tile_culling(false);

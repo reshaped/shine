@@ -266,6 +266,9 @@ void shine_hw_set_pixel_clip(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 // Callbacks run in ISR or spin-wait context; avoid blocking or lifecycle calls.
 void shine_hw_set_vsync_callback(ShineHwCallback fn, void *arg);
 void shine_hw_set_hsync_callback(ShineHwCallback fn, void *arg);
+// The end-of-render callback runs before the next render can start. Registers
+// that a render reads, such as the fog table, can change there without tearing.
+// A render that hangs is stopped without a call.
 void shine_hw_set_eor_callback(ShineHwCallback fn, void *arg);
 void shine_hw_set_wait_callback(ShineHwCallback fn, void *arg);
 
