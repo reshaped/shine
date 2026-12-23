@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(shine VERSION 0.1.0 LANGUAGES C)
+project(shine VERSION 0.1.0 LANGUAGES C ASM)
 
 # Embedders can provide their existing SH4ZAM target. Standalone builds
 # use a local checkout so configuring Shine never downloads dependencies.
@@ -33,7 +33,8 @@ endif()
 
 shine_layer(shine_pvr src/pvr/actor.c src/pvr/draw.c src/pvr/frame.c
     src/pvr/hw_dc.c src/pvr/material.c src/pvr/pvr.c src/pvr/shadow.c
-    src/pvr/sprites.c src/pvr/stage.c src/pvr/world.c)
+    src/pvr/sprites.c src/pvr/stage.c src/pvr/stream.c src/pvr/stream.S
+    src/pvr/world.c)
 add_library(shine::pvr ALIAS shine_pvr)
 add_library(shine::shine ALIAS shine_pvr)
 target_link_libraries(shine_pvr PUBLIC shine_core)
@@ -47,13 +48,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     include(CTest)
     if(BUILD_TESTING)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-        foreach(test IN ITEMS tiles hw_dc world runtime)
+        foreach(test IN ITEMS tiles hw_dc stream world runtime)
             add_executable(test_${test} tests/${test}.c)
             target_link_libraries(test_${test} PRIVATE shine::shine)
             # The test programs use assertions even in Release builds.
             target_compile_options(test_${test} PRIVATE -UNDEBUG -fno-strict-aliasing)
         endforeach()
-        foreach(test IN ITEMS tiles hw_dc)
+        foreach(test IN ITEMS tiles hw_dc stream)
             add_test(NAME ${test} COMMAND test_${test})
         endforeach()
         add_test(NAME assets_and_runtime COMMAND "${Python3_EXECUTABLE}"
