@@ -61,4 +61,28 @@ size_t shine_points_project(const float *points, size_t stride, const void *shad
 // near.
 void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places);
 
+// Write a list as shine_stream_send does, but cut its triangles at the near
+// plane. The list starts with a header. A triangle sends up to 4 packets, so a
+// strip of n corners sends up to 4 * (n - 2).
+//
+// near_z is the lens's, and above 0. XMTRX can also be the sum of the two that
+// shine_stream_camera sets for two cameras, to draw the picture halfway between
+// them. Every z is then doubled, so pass twice the lens's near_z.
+void *shine_stream_send_near(const ShineStreamRun *runs, void *sq, const void *shades,
+                             float near_z);
+
+// Cut a mesh of points.h at the near plane. Here too the list starts with a
+// header, and a strip sends as many packets.
+//
+// shine_points_project returns how many points are too near. If there are any,
+// pass the same points, places and near_z to shine_points_project_near before
+// XMTRX changes. It writes what a cut needs of each such point to the point's
+// place. Then send that mesh with shine_points_send_near, and also every later
+// mesh that may take one of those points. For any other, shine_points_send is
+// quicker.
+void shine_points_project_near(const float *points, size_t stride, size_t count,
+                               ShinePointsPlace *places, float near_z);
+void *shine_points_send_near(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places,
+                             float near_z);
+
 #endif

@@ -101,12 +101,30 @@ size_t shine_stream_room(const ShineStreamChunk *chunks, size_t count);
 // Chunks in a row with equal headers share one. Every corner in the list is
 // past near_z, for any camera that view allows.
 //
-// A chunk that the near plane may cut goes in crossing instead, whole, for a
-// path that clips. crossing has room for count + 1 addresses, and a null ends
-// it. Clobbers XMTRX.
+// A chunk that the near plane may cut goes in crossing instead, whole, for
+// shine_stream_cull_near. crossing has room for count + 1 addresses, and a null
+// ends it. Clobbers XMTRX.
 ShineStreamRun *shine_stream_cull(const ShineStreamChunk *chunks, size_t count,
                                   const ShineStreamView *view, ShineStreamRun *runs,
                                   const ShineStreamChunk **crossing);
+
+// The most runs that shine_stream_cull_near can put in one of its lists, the
+// list's end included.
+size_t shine_stream_near_room(const ShineStreamChunk *const *crossing);
+
+// Sort the strips of the chunks that shine_stream_cull put in crossing, for the
+// same view. A strip that the near plane can't reach goes in runs, a list like
+// that of shine_stream_cull. One that the plane may cut goes in cut. One that is
+// off the screen goes in neither. A strip that is all too near may be in cut,
+// and sends nothing.
+//
+// Returns the address past the end of runs. Runs can go on with the list that
+// shine_stream_cull made. For that, pass the address that it returned less 1:
+// the first new run goes over the old list's end. cut is always a list of its
+// own. Clobbers XMTRX.
+ShineStreamRun *shine_stream_cull_near(const ShineStreamChunk *const *crossing,
+                                       const ShineStreamView *view, ShineStreamRun *runs,
+                                       ShineStreamRun *cut);
 
 // Light one or more normals: ambient + max(0, normal . light). Each is packed.
 // From the top, x, y and z take 10 bits each, as whole steps of 1/512 from -512
