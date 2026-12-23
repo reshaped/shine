@@ -250,6 +250,8 @@ typedef struct {
 #define VRAM32_BASE   0xa5000000u
 #define VRAM64_BASE   0xa4000000u
 #define SQ_BASE_ADDR  0xe0000000u
+// The uncached segment. OR it into a P0 or P1 address to reach the same memory.
+#define P2_SEGMENT    0xa0000000u
 
 #define SH4_CCR       (*(volatile uint32_t *)0xff00001cu)
 #define SH4_QACR0     (*(volatile uint32_t *)0xff000038u)
@@ -433,7 +435,7 @@ static void hw_enable_ocram(void)
 {
     uint32_t sr = hw_irq_save();
     void (*fn_p2)(void) =
-        (void (*)(void))((uintptr_t)&hw_enable_ocram_p2 | 0x20000000u);
+        (void (*)(void))((uintptr_t)&hw_enable_ocram_p2 | P2_SEGMENT);
     fn_p2();
     hw_irq_restore(sr);
 }
@@ -481,7 +483,7 @@ static bool hw_set_aica_cable(ShineHwCable cable)
 {
     uint32_t sr = hw_irq_save();
     bool (*fn_p2)(uint32_t) =
-        (bool (*)(uint32_t))((uintptr_t)&hw_set_aica_cable_p2 | 0x20000000u);
+        (bool (*)(uint32_t))((uintptr_t)&hw_set_aica_cable_p2 | P2_SEGMENT);
     bool ok = fn_p2((uint32_t)cable);
     hw_irq_restore(sr);
     return ok;
