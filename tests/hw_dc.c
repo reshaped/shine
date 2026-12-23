@@ -714,6 +714,68 @@ static void test_render_end_callback(void)
     shine_hw_shutdown();
 }
 
+// Bytes that vram_write has burst since shine_hw_host_reset_mock, and the most
+// of them that went without a chance for interrupts. No header has these two.
+uint32_t shine_hw_host_burst_bytes(void);
+uint32_t shine_hw_host_longest_burst(void);
+
+// The last 10 bytes are short of 32, so they can't burst.
+enum { UPLOAD_BYTES = 20010, UPLOAD_BURST_BYTES = 20000 };
+
+// Upload new bytes, check that they arrived, and return how many burst.
+static uint32_t upload_and_verify(uint32_t offset)
+{
+    static uint8_t src[UPLOAD_BYTES] __attribute__((aligned(32)));
+    static uint8_t back[UPLOAD_BYTES];
+    static uint8_t seed;
+    ++seed;
+    for (unsigned i = 0; i < sizeof(src); ++i)
+        src[i] = (uint8_t)(i * 7u + (i >> 8) + seed);
+    uint32_t before = shine_hw_host_burst_bytes();
+    shine_hw_vram_write(offset, src, sizeof(src));
+    shine_hw_vram_read(back, offset, sizeof(back));
+    assert(!memcmp(src, back, sizeof(src)));
+    return shine_hw_host_burst_bytes() - before;
+}
+
+static void test_texture_bursts(void)
+{
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t offset = shine_hw_vram_alloc(UPLOAD_BYTES + 4u);
+    assert(upload_and_verify(offset) == UPLOAD_BURST_BYTES);
+    assert(shine_hw_host_longest_burst() == 8192u);
+    assert(upload_and_verify(offset + 4u) == 0u);
+
+    // No upload bursts from a scene's first packet to the end of its last list.
+    shine_hw_begin_scene();
+    shine_hw_mark_opaque_written();
+    assert(upload_and_verify(offset) == 0u);
+    shine_hw_end_scene();
+    assert(upload_and_verify(offset) == 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    fire_blank_lists_done();
+    assert(upload_and_verify(offset) == UPLOAD_BURST_BYTES);
+    shine_hw_acquire_next_ta();
+    assert(upload_and_verify(offset) == UPLOAD_BURST_BYTES);
+
+    // No upload bursts from an overflow until acquire_next_ta resets the TA.
+    shine_hw_begin_scene();
+    shine_hw_mark_opaque_written();
+    shine_hw_host_fire_irq(0u, ERR_PARAM_OVERFLOW);
+    shine_hw_end_scene();
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    fire_blank_lists_done();
+    assert(!shine_hw_stats()->ta_busy && upload_and_verify(offset) == 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    shine_hw_acquire_next_ta();
+    assert(upload_and_verify(offset) == UPLOAD_BURST_BYTES);
+    shine_hw_host_set_auto_progress(true);
+    shine_hw_shutdown();
+}
+
 // Aborted hung renders recover cleanly and restore chip-pair isolation.
 static void test_hung_render_recovery(void)
 {
@@ -1750,6 +1812,7 @@ int main(void)
     test_second_render_waits_for_flip();
     test_kos_start_and_ta_switch();
     test_render_end_callback();
+    test_texture_bursts();
     test_hung_render_recovery();
     test_region_order();
     test_trans_mod_tile_culling(false);

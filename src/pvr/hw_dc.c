@@ -550,6 +550,10 @@ static uint32_t mock_op_sink[MOCK_OP_SINK_WORDS] __attribute__((aligned(32)));
 static uint32_t mock_tcnt0 = 0xffffffffu;
 static uint32_t mock_auto_progress = 1u;
 static bool mock_dma_stuck;
+static bool mock_irqs_masked;
+static uint32_t mock_burst_bytes;
+static uint32_t mock_masked_burst; // Since interrupts were last let in.
+static uint32_t mock_longest_burst;
 static ShineHwCable mock_cable = SHINE_HW_CABLE_VGA;
 
 static inline uint32_t pvr_read(uint32_t off)
@@ -600,8 +604,20 @@ static inline volatile uint8_t *vram64_ptr(uint32_t offset_64)
     return &mock_vram64[offset_64 & (VRAM_TOTAL_BYTES - 1u)];
 }
 
-static inline uint32_t hw_irq_save(void) { return 0u; }
-static inline void hw_irq_restore(uint32_t sr) { (void)sr; }
+static inline uint32_t hw_irq_save(void)
+{
+    uint32_t sr = mock_irqs_masked;
+    mock_irqs_masked = true;
+    return sr;
+}
+
+static inline void hw_irq_restore(uint32_t sr)
+{
+    mock_irqs_masked = sr != 0u;
+    if (!mock_irqs_masked)
+        mock_masked_burst = 0u;
+}
+
 static inline void hw_cache_wb_range(const void *ptr, size_t bytes)
 {
     (void)ptr;
@@ -3887,79 +3903,105 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     return true;
 }
 
+// The most that bursts with interrupts masked. A longer write lets them in
+// after each slice of this size.
+#define BURST_SLICE_BYTES 8192u
+
+// Polygon lists and texture bursts share the TA's input. A scene is done with
+// it once its last list is binned, even before acquire_next_ta. After an
+// overflow the TA may have stopped taking data, so wait for its reset.
+static bool ta_input_is_free_locked(void)
+{
+    return !shine_hw_scene_open() && !g_hw.stats.ta_busy && !g_hw.dma_busy &&
+           !g_hw.texture_render && !g_hw.ta_dirty;
+}
+
+// The offset and size are multiples of 32.
+static void burst_locked(uint32_t offset_64, const uint32_t *wsrc,
+                         uint32_t bytes)
+{
+#ifdef __sh__
+    uint32_t old_qacr0 = SH4_QACR0;
+    uint32_t old_qacr1 = SH4_QACR1;
+    ShineSqStream stream;
+    shine_sq_bind(&stream, (void *)(uintptr_t)(TA_TEX64_INPUT + offset_64), false);
+    uint32_t *sq = shine_sq_prepare(&stream);
+    if (!((uintptr_t)wsrc & 7u)) {
+        uint32_t blks = bytes >> 5;
+        // One block ahead of the loads, so the last prefetch is past the source.
+        const uint32_t *pref_src = wsrc + 8;
+        uint32_t *dst = sq - 8;
+        __asm__ volatile(
+            "pref   @%[s]\n\t"
+            "fschg\n"
+            "1:\n\t"
+            "fmov.d @%[s]+, dr0\n\t"
+            "add    #64, %[d]\n\t"
+            "fmov.d @%[s]+, dr2\n\t"
+            "dt     %[n]\n\t"
+            "fmov.d @%[s]+, dr4\n\t"
+            "fmov.d @%[s]+, dr6\n\t"
+            "pref   @%[p]\n\t"
+            "add    #32, %[p]\n\t"
+            "fmov.d dr6, @-%[d]\n\t"
+            "fmov.d dr4, @-%[d]\n\t"
+            "fmov.d dr2, @-%[d]\n\t"
+            "fmov.d dr0, @-%[d]\n\t"
+            "bf.s   1b\n\t"
+            "pref   @%[d]\n\t"
+            "fschg"
+            : [d] "+&r"(dst), [s] "+&r"(wsrc),
+              [p] "+&r"(pref_src), [n] "+&r"(blks),
+              "=m"(*(uint8_t (*)[])sq)
+            : "m"(*(const uint8_t (*)[])wsrc)
+            : "t", "fr0", "fr1", "fr2", "fr3",
+              "fr4", "fr5", "fr6", "fr7");
+    } else {
+        for (uint32_t off = 0; off < bytes; off += 32u, wsrc += 8) {
+            if (off + 64u < bytes)
+                SHZ_PREFETCH(wsrc + 16);
+            sq = shine_sq_emit_words(sq, wsrc);
+        }
+    }
+    shine_sq_wait();
+    SH4_QACR0 = old_qacr0;
+    SH4_QACR1 = old_qacr1;
+#else
+    volatile uint32_t *dst = (volatile uint32_t *)vram64_ptr(offset_64);
+    for (uint32_t i = 0; i < bytes >> 2; ++i)
+        dst[i] = wsrc[i];
+    mock_burst_bytes += bytes;
+    mock_masked_burst += bytes;
+    if (mock_masked_burst > mock_longest_burst)
+        mock_longest_burst = mock_masked_burst;
+#endif
+}
+
 void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes)
 {
     if (!src || !bytes || offset_64 >= VRAM_TOTAL_BYTES ||
         bytes > VRAM_TOTAL_BYTES - offset_64)
         return;
 
-#ifdef __sh__
-    // Burst 32-byte-aligned writes through 0x11000000 when TA and Ch2 DMA are idle.
     if (g_hw.initialized && !g_hw.in_callback &&
-        !((offset_64 | (uintptr_t)src) & 3u) && !(offset_64 & 31u) &&
-        bytes >= 32u) {
-        uint32_t sr = hw_irq_save();
-        if (!g_hw.scene_open && !g_hw.opaque_written && !g_hw.opaque_closed &&
-            !g_hw.scene_submitted && !g_hw.stats.ta_busy && !g_hw.dma_busy &&
-            !g_hw.texture_render) {
-            uint32_t bulk = bytes & ~31u;
-            const uint32_t *wsrc = (const uint32_t *)src;
-            uint32_t old_qacr0 = SH4_QACR0;
-            uint32_t old_qacr1 = SH4_QACR1;
-            ShineSqStream stream;
-            shine_sq_bind(&stream, (void *)(uintptr_t)(TA_TEX64_INPUT + offset_64),
-                          false);
-            uint32_t *sq = shine_sq_prepare(&stream);
-            if (!((uintptr_t)wsrc & 7u)) {
-                uint32_t blks = bulk >> 5;
-                const uint32_t *pref_src = wsrc + 8;
-                uint32_t *dst = sq - 8;
-                __asm__ volatile(
-                    "pref   @%[s]\n\t"
-                    "fschg\n"
-                    "1:\n\t"
-                    "fmov.d @%[s]+, dr0\n\t"
-                    "add    #64, %[d]\n\t"
-                    "fmov.d @%[s]+, dr2\n\t"
-                    "dt     %[n]\n\t"
-                    "fmov.d @%[s]+, dr4\n\t"
-                    "fmov.d @%[s]+, dr6\n\t"
-                    "pref   @%[p]\n\t"
-                    "add    #32, %[p]\n\t"
-                    "fmov.d dr6, @-%[d]\n\t"
-                    "fmov.d dr4, @-%[d]\n\t"
-                    "fmov.d dr2, @-%[d]\n\t"
-                    "fmov.d dr0, @-%[d]\n\t"
-                    "bf.s   1b\n\t"
-                    "pref   @%[d]\n\t"
-                    "fschg"
-                    : [d] "+&r"(dst), [s] "+&r"(wsrc),
-                      [p] "+&r"(pref_src), [n] "+&r"(blks),
-                      "=m"(*(uint8_t (*)[])sq)
-                    : "m"(*(const uint8_t (*)[])wsrc)
-                    : "t", "fr0", "fr1", "fr2", "fr3",
-                      "fr4", "fr5", "fr6", "fr7");
-            } else {
-                for (uint32_t off = 0; off < bulk; off += 32u, wsrc += 8) {
-                    if (off + 64u < bulk)
-                        SHZ_PREFETCH(wsrc + 16);
-                    sq = shine_sq_emit_words(sq, wsrc);
-                }
+        !((offset_64 | (uintptr_t)src) & 3u) && !(offset_64 & 31u)) {
+        while (bytes >= 32u) {
+            uint32_t slice =
+                bytes < BURST_SLICE_BYTES ? bytes & ~31u : BURST_SLICE_BYTES;
+            uint32_t sr = hw_irq_save();
+            // An interrupt between two slices can report an overflow.
+            if (!ta_input_is_free_locked()) {
+                hw_irq_restore(sr);
+                break;
             }
-            shine_sq_wait();
-            SH4_QACR0 = old_qacr0;
-            SH4_QACR1 = old_qacr1;
+            burst_locked(offset_64, (const uint32_t *)src, slice);
             hw_irq_restore(sr);
-
-            offset_64 += bulk;
-            src = wsrc;
-            bytes -= bulk;
-            if (!bytes)
-                return;
-        } else {
-            hw_irq_restore(sr);
+            offset_64 += slice;
+            src = (const uint8_t *)src + slice;
+            bytes -= slice;
         }
     }
+#ifdef __sh__
     vram64_write_mmio(offset_64, (const uint8_t *)src, bytes);
 #else
     volatile uint8_t *dst8 = vram64_ptr(offset_64);
@@ -4110,6 +4152,10 @@ void shine_hw_host_reset_mock(void)
     mock_tcnt0 = 0xffffffffu;
     mock_auto_progress = 1u;
     mock_dma_stuck = false;
+    mock_irqs_masked = false;
+    mock_burst_bytes = 0u;
+    mock_masked_burst = 0u;
+    mock_longest_burst = 0u;
     mock_cable = SHINE_HW_CABLE_VGA;
 }
 
@@ -4136,6 +4182,16 @@ uint32_t shine_hw_host_read_pvr(uint32_t reg_offset)
 uint32_t shine_hw_host_read_vram32(uint32_t offset_32)
 {
     return *vram32_ptr(offset_32);
+}
+
+uint32_t shine_hw_host_burst_bytes(void)
+{
+    return mock_burst_bytes;
+}
+
+uint32_t shine_hw_host_longest_burst(void)
+{
+    return mock_longest_burst;
 }
 
 uint32_t shine_hw_host_take_writes(uint32_t *regs, uint32_t *vals,
