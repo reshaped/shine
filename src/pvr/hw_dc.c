@@ -3245,17 +3245,19 @@ void shine_hw_adjust_display(int32_t x, int32_t y)
     int32_t x0 = (int32_t)g_hw.video_start_x;
     int32_t y0 = (int32_t)(g_hw.video_start_y & 0xffffu);
     int32_t y1 = (int32_t)(g_hw.video_start_y >> 16);
-    int32_t lines = (int32_t)((g_hw.fb_read_size >> 10) & 0x3ffu);
+    int32_t last_row = (int32_t)((g_hw.fb_read_size >> 10) & 0x3ffu);
+    int32_t doubled = (g_hw.fb_read_ctrl & FB_READ_LINE_DOUBLE) ? 1 : 0;
     uint32_t sr = hw_irq_save();
     if (x > 10 - x0 && x <= 1023 - x0)
         pvr_write(PVR_VIDEO_START_X, (uint32_t)(x0 + x));
-    if (y >= -y0 && y > -y1 && y <= lines) {
+    if (y >= -y0 && y > -y1 && y <= last_row << doubled) {
         pvr_write(PVR_VIDEO_START_Y,
                   (uint32_t)(y0 + y) | ((uint32_t)(y1 + y) << 16));
-        // Never extend the read past the end of the active field.
+        // The picture's bottom edge never moves down. A row shown on two lines
+        // goes once either of them would pass it.
         uint32_t size = g_hw.fb_read_size;
         if (y > 0)
-            size -= (uint32_t)y << 10;
+            size -= (uint32_t)((y + doubled) >> doubled) << 10;
         uint32_t ctrl = pvr_read(PVR_FB_READ_CTRL);
         pvr_write(PVR_FB_READ_CTRL, ctrl & ~FB_READ_ENABLE);
         pvr_write(PVR_FB_READ_SIZE, size);

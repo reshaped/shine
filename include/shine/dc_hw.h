@@ -243,7 +243,11 @@ ShineHwScanout shine_hw_scanout(void);
 void shine_hw_wait_vsync(void);
 void shine_hw_set_vsync_count(uint32_t count);
 void shine_hw_blank_display(bool blank);
-// Scanout offsets in pixels and field lines relative to the configured origin.
+// Offsets of the picture from the configured origin. x counts pixels of a line
+// 640 wide, and y counts lines of the field. A picture 320 wide shows each pixel
+// twice, and one 240 high on VGA shows each row on two lines. The picture's
+// bottom edge never moves down: a shift drops the rows that would pass it. An
+// offset out of range is ignored.
 void shine_hw_adjust_display(int32_t x, int32_t y);
 void shine_hw_set_border_color(uint32_t argb);
 // The background plane has XYZ and one packed color per vertex.

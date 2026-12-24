@@ -133,6 +133,39 @@ static void test_scanout_offsets(void)
     assert(!shine_hw_scanout().pixels);
 }
 
+// A height of 240 on VGA shows each row on two lines. A shift down must keep each
+// row that still fits above the bottom edge, and no more.
+static void test_scanout_offsets_doubled(uint16_t width)
+{
+    enum { ORIGIN = 40, LINES = 480, ROWS = 240 };
+    static const int32_t shifts[] = {1, 2, 3, 10, 239, 240, 477, 478, -1, -10};
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    cfg.width = width;
+    cfg.height = ROWS;
+    assert(shine_hw_init(&cfg));
+    uint32_t size = shine_hw_host_read_pvr(0x05cu);
+    assert((size >> 10 & 0x3ffu) == ROWS - 1);
+    for (unsigned i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i) {
+        shine_hw_adjust_display(0, shifts[i]);
+        uint32_t start = shine_hw_host_read_pvr(0x0f0u) & 0xffffu;
+        uint32_t rows = (shine_hw_host_read_pvr(0x05cu) >> 10 & 0x3ffu) + 1u;
+        assert(start == (uint32_t)(ORIGIN + shifts[i]));
+        if (shifts[i] < 0)
+            assert(rows == ROWS);
+        else
+            assert(rows == (uint32_t)(LINES - shifts[i]) / 2u);
+    }
+    // Half of the last row would pass the end, so the last shift stays.
+    shine_hw_adjust_display(0, 2);
+    shine_hw_adjust_display(0, 479);
+    assert(shine_hw_host_read_pvr(0x0f0u) == 0x002a002au);
+    assert(shine_hw_host_read_pvr(0x05cu) == size - (1u << 10));
+    shine_hw_adjust_display(0, 0);
+    assert(shine_hw_host_read_pvr(0x05cu) == size);
+    shine_hw_shutdown();
+}
+
 static void test_discard_scene(void)
 {
     shine_hw_host_reset_mock();
@@ -2175,6 +2208,8 @@ static void test_astra_pro_regressions(void)
 int main(void)
 {
     test_scanout_offsets();
+    test_scanout_offsets_doubled(320u);
+    test_scanout_offsets_doubled(640u);
     test_discard_scene();
     test_yuv420();
     test_init_and_2fb_ring();
