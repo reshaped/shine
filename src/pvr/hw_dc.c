@@ -3332,6 +3332,20 @@ bool shine_hw_palette_write(uint32_t first, const void *colors, uint32_t count)
         return false;
     const uint8_t *src = (const uint8_t *)colors;
     bool wide = (pvr_read(PVR_PALETTE_FMT) & 3u) == SHINE_HW_PAL_ARGB8888;
+    // GCC calls memcpy to load a color unless it knows the address is aligned. So
+    // test that here, and load aligned colors through a pointer to their type.
+    if (wide && !((uintptr_t)src & 3u)) {
+        const uint32_t *src32 = (const uint32_t *)src;
+        for (uint32_t i = 0; i < count; ++i)
+            pvr_write(PVR_PALETTE + (first + i) * 4u, src32[i]);
+        return true;
+    }
+    if (!wide && !((uintptr_t)src & 1u)) {
+        const uint16_t *src16 = (const uint16_t *)src;
+        for (uint32_t i = 0; i < count; ++i)
+            pvr_write(PVR_PALETTE + (first + i) * 4u, src16[i]);
+        return true;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t color = 0;
         if (wide)
@@ -3352,6 +3366,19 @@ bool shine_hw_palette_read(void *colors, uint32_t first, uint32_t count)
         return false;
     uint8_t *dst = (uint8_t *)colors;
     bool wide = (pvr_read(PVR_PALETTE_FMT) & 3u) == SHINE_HW_PAL_ARGB8888;
+    // As in shine_hw_palette_write, store aligned colors without calling memcpy.
+    if (wide && !((uintptr_t)dst & 3u)) {
+        uint32_t *dst32 = (uint32_t *)dst;
+        for (uint32_t i = 0; i < count; ++i)
+            dst32[i] = pvr_read(PVR_PALETTE + (first + i) * 4u);
+        return true;
+    }
+    if (!wide && !((uintptr_t)dst & 1u)) {
+        uint16_t *dst16 = (uint16_t *)dst;
+        for (uint32_t i = 0; i < count; ++i)
+            dst16[i] = (uint16_t)pvr_read(PVR_PALETTE + (first + i) * 4u);
+        return true;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t color = pvr_read(PVR_PALETTE + (first + i) * 4u);
         if (wide)
@@ -4119,6 +4146,13 @@ void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes)
     if (!(((uintptr_t)src8 | bytes) & 3u)) {
         const volatile uint32_t *s32 = (const volatile uint32_t *)src8;
         uint32_t n = bytes >> 2;
+        // GCC calls memcpy to store a word unless it knows the address is aligned.
+        if (!((uintptr_t)dst8 & 3u)) {
+            uint32_t *d32 = (uint32_t *)dst8;
+            for (uint32_t i = 0; i < n; ++i)
+                d32[i] = s32[i];
+            return;
+        }
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t w = s32[i];
             __builtin_memcpy(dst8 + i * 4u, &w, 4u);

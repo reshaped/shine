@@ -1082,6 +1082,34 @@ static void test_unaligned_texture_writes(void)
     shine_hw_shutdown();
 }
 
+// The palette takes colors of 2 or 4 bytes from any address, and gives them back
+// to any.
+static void test_unaligned_palette(void)
+{
+    enum { FIRST = 7, COUNT = 5 };
+    uint8_t src[COUNT * 4 + 3];
+    for (unsigned i = 0; i < sizeof(src); ++i)
+        src[i] = (uint8_t)(i * 7u + 0x91u);
+    for (unsigned size = 2; size <= 4u; size += 2u) {
+        shine_hw_set_palette_format(size == 4u ? SHINE_HW_PAL_ARGB8888 : SHINE_HW_PAL_RGB565);
+        for (unsigned to = 0; to < 4u; ++to) {
+            const uint8_t *colors = src + 3 - to;
+            uint8_t want[COUNT * 4 + 4], got[COUNT * 4 + 4];
+            memset(want, 0xee, sizeof(want));
+            memset(got, 0xee, sizeof(got));
+            memcpy(want + to, colors, COUNT * size);
+            assert(shine_hw_palette_write(FIRST, colors, COUNT));
+            for (unsigned i = 0; i < COUNT; ++i) {
+                uint32_t color = 0;
+                memcpy(&color, colors + i * size, size);
+                assert(shine_hw_host_read_pvr(0x1000u + (FIRST + i) * 4u) == color);
+            }
+            assert(shine_hw_palette_read(got + to, FIRST, COUNT));
+            assert(!memcmp(got, want, sizeof(got)));
+        }
+    }
+}
+
 // A clock in microseconds that raises a console's interrupts. The TA ends the
 // last list TA_TIME after shine_hw_end_scene. NEVER stands for no event.
 #define NEVER UINT32_MAX
@@ -2246,6 +2274,7 @@ int main(void)
     test_late_end();
     test_copied_slots();
     test_unaligned_texture_writes();
+    test_unaligned_palette();
     test_loop_without_flip();
     test_hung_render_recovery();
     test_region_order();
