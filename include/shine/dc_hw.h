@@ -307,8 +307,7 @@ void shine_hw_vram_stats(uint32_t *total_free, uint32_t *largest_block,
 // A write bursts only while no scene is open and the TA and channel 2 are idle,
 // from a source aligned to 4 bytes to an offset aligned to 32. Otherwise it goes
 // a word at a time, as do the last bytes short of 32.
-// A burst masks interrupts for up to 8 KiB at a time. It may prefetch the cache
-// line after the source.
+// A burst masks interrupts for up to 8 KiB at a time.
 void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes);
 void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes);
 
