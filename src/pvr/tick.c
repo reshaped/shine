@@ -112,8 +112,12 @@ bool shine_tick_init(ShineTick *tick, void *memory, size_t bytes, unsigned most_
     }
     state->start = state->free;
     state->records = state->end = (Record *)((char *)memory + (bytes & ~(size_t)(LINE - 1)));
-    for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i)
-        state->list_bytes[i] = list_bytes[i];
+    // Records in a row for the TA itself are one burst, and that may be a whole
+    // list.
+    for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i) {
+        uint32_t most = SHINE_SQ_TA_BURST_BYTES;
+        state->list_bytes[i] = list_bytes[i] < most ? list_bytes[i] : most;
+    }
     return true;
 }
 

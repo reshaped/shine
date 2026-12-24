@@ -908,6 +908,29 @@ static void test_limits(void)
     assert(shine_tick_packets(&tick, SHINE_HW_LIST_OPAQUE_POLY, MOST_PACKETS));
 }
 
+// A list takes no more than one burst of the store queues can send, whatever
+// size it is given. That burst starts in the first 64 KiB of the TA's 8 MiB.
+static void test_longest_list(void)
+{
+    enum { LONGEST_RUN = 1 << 14 };
+    static const ShineStreamCorner corners[LONGEST_RUN]; // only their addresses are read
+    static const uint32_t endless[SHINE_HW_LIST_COUNT] = {UINT32_MAX, UINT32_MAX};
+    const Affine view = view_from(0, 0, 0, 0, 0);
+    const shz_mat4x4_t camera = rounded(&view);
+    ShineStreamRun runs[2] = {{corners, NULL}, {NULL, NULL}};
+    ShineTickDraw draw = {.camera = &camera, .runs = runs};
+    for (draw.list = 0; draw.list < 2; ++draw.list) {
+        assert(shine_tick_init(&tick, memory, MEMORY, 0, endless));
+        begin(&view, false);
+        size_t bytes = 0;
+        for (size_t length = LONGEST_RUN; length; length /= 2)
+            for (runs[0].end = corners + length; shine_tick_stream(&tick, &draw, NULL, shades);)
+                bytes += PACKET * length;
+        assert(bytes == SHINE_SQ_TA_BURST_BYTES);
+        assert(0x10000 + bytes == 8 << 20);
+    }
+}
+
 // Packets go out as they came in, in their order among the meshes.
 static void test_packets(void)
 {
@@ -1052,6 +1075,7 @@ int main(void)
     test_full();
     test_full_keys();
     test_limits();
+    test_longest_list();
     test_packets();
     return 0;
 }

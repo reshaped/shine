@@ -110,7 +110,8 @@ typedef struct {
 //
 // list_bytes is how much each of the TA's lists can take in a picture, as for
 // shine_hw_set_list_buffers. That function ignores the opaque list's size, and
-// this one doesn't.
+// this one doesn't. No list takes more than SHINE_SQ_TA_BURST_BYTES, so a size
+// above that counts as that.
 bool shine_tick_init(ShineTick *tick, void *memory, size_t bytes, unsigned most_keys,
                      const uint32_t list_bytes[SHINE_HW_LIST_COUNT]);
 

@@ -26,6 +26,8 @@ extern "C" {
 #define SHINE_SQ_MASK            0x03ffffe0u
 #define SHINE_SQ_TA_BASE         0x10000000u
 #define SHINE_SQ_TA_WINDOW_MASK  0x0000ffe0u
+// A direct burst this long stays in the 8 MiB aperture from any start.
+#define SHINE_SQ_TA_BURST_BYTES  0x007f0000u
 #ifdef SHINE_SQ_TRACK_TA_OFFSET
 // Expose the logical cursor throughout the 8 MiB TA aperture, for callers
 // measuring bytes emitted across many bursts. SQ targets stay unchanged.
@@ -170,6 +172,7 @@ SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
 
 // Wrap direct TA burst starts into the first 64 KiB of the 8 MiB FIFO window.
 // Contiguous packet bursts may advance past 64 KiB within that 8 MiB aperture.
+// SHINE_SQ_TA_BURST_BYTES is their limit, for the YUV converter comes next.
 // Only the actual SQ address needs to wrap when tracking the logical offset.
 SHINE_SQ_INLINE uint32_t *shine_sq_prepare(ShineSqStream *stream)
 {
