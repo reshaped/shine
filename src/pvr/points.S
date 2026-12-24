@@ -1,5 +1,9 @@
 #ifdef __sh__
-! The loops of points.c.
+! The loops of points.c. They take floats in the registers that this calling
+! convention has for them.
+#if !defined(__SH4_SINGLE_ONLY__) || !defined(__LITTLE_ENDIAN__)
+#error "Build Shine and all that calls it with -ml -m4-single-only"
+#endif
 
 ! size_t shine_points_project(points, stride, shades, count, places, near_z)
 !

@@ -7,6 +7,12 @@
 #include <sh4zam/shz_matrix.h>
 #include <sh4zam/shz_vector.h>
 
+// The SH-4's loops are in assembly. Under any other calling convention, a caller
+// has some floats in the wrong registers, and the linker says nothing.
+#if defined(__sh__) && (!defined(__SH4_SINGLE_ONLY__) || !defined(__LITTLE_ENDIAN__))
+#error "Build Shine and all that calls it with -ml -m4-single-only"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

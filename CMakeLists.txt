@@ -11,6 +11,30 @@ if(NOT TARGET sh4zam)
     add_subdirectory("${SH4ZAM}" sh4zam EXCLUDE_FROM_ALL)
 endif()
 
+# The SH-4's loops take floats in the registers that one calling convention has
+# for them, and stop the build under any other. Say so before that, if the
+# toolchain asks for another. This can't see options that the program or sh4zam
+# adds, so it only warns. A library is enough to try it, for a toolchain may lack
+# startup code.
+function(shine_check_calls)
+    include(CheckCSourceCompiles)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    unset(SHINE_CALLS_MATCH CACHE) # the flags can be others than last time
+    check_c_source_compiles("
+        #if !defined(__sh__) || (defined(__SH4_SINGLE_ONLY__) && defined(__LITTLE_ENDIAN__))
+        int matches;
+        #else
+        #error
+        #endif" SHINE_CALLS_MATCH)
+    if(NOT SHINE_CALLS_MATCH)
+        message(WARNING "Shine and all that calls it need -ml -m4-single-only, and this toolchain "
+                        "gives others. The build stops unless the program adds them")
+    endif()
+endfunction()
+if(CMAKE_CROSSCOMPILING)
+    shine_check_calls()
+endif()
+
 option(SHINE_OCRAM "Place the block workspace in SH-4 operand RAM" OFF)
 
 function(shine_layer target)

@@ -1,5 +1,9 @@
 #ifdef __sh__
-! The loops of stream.c.
+! The loops of stream.c. They take floats in the registers that this calling
+! convention has for them.
+#if !defined(__SH4_SINGLE_ONLY__) || !defined(__LITTLE_ENDIAN__)
+#error "Build Shine and all that calls it with -ml -m4-single-only"
+#endif
 
     .set      CORNER, 12          ! sizeof(ShineStreamCorner)
 
