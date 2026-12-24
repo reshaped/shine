@@ -579,6 +579,7 @@ static inline uint32_t dmac_read(uint32_t off)
 
 static inline void dmac_write(uint32_t off, uint32_t val)
 {
+    assert(!mock_dma_running());
     mock_dmac[off >> 2] = val;
 }
 
@@ -611,6 +612,7 @@ static inline void sb_write(uint32_t off, uint32_t val)
     if (off == SB_ISTNRM || off == SB_ISTERR) {
         mock_sb[off >> 2] &= ~val;
     } else if (off != SB_C2DST) {
+        assert((off != SB_C2DSTAT && off != SB_C2DLEN) || !mock_dma_running());
         mock_sb[(off & 0x1ffu) >> 2] = val;
     } else if (val & 1u) {
         mock_dma_start();
@@ -732,21 +734,18 @@ static void hw_dma2_ack(void)
     dmac_write(DMAC_CHCR2, ctrl & ~(CHCR2_ENABLE | CHCR2_ENDED));
 }
 
+// SB_C2DST reads 1 from a transfer's start until it has ended or stopped. Until
+// then no other register of channel 2 may be written.
 static bool hw_dma2_stop(void)
 {
-    uint32_t ctrl = dmac_read(DMAC_CHCR2);
-    dmac_write(DMAC_CHCR2, ctrl & ~(CHCR2_ENABLE | CHCR2_ENDED));
     sb_write(SB_C2DST, 0u);
-    bool quiet = false;
-    for (uint32_t guard = 0u; guard < 65536u; ++guard) {
-        if ((sb_read(SB_C2DST) & 1u) == 0u &&
-            (dmac_read(DMAC_CHCR2) & CHCR2_ENABLE) == 0u) {
-            quiet = true;
-            break;
-        }
+    for (uint32_t guard = 0u; sb_read(SB_C2DST) & 1u; ++guard) {
+        if (guard == 65536u)
+            return false;
     }
+    hw_dma2_ack();
     sb_write(SB_ISTNRM, IRQ_DMA2_END);
-    return quiet;
+    return true;
 }
 
 static struct {
