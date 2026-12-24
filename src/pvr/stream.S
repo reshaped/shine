@@ -12,19 +12,21 @@
 ! STEP loads corner n and transforms it. While n's results come, it works on the
 ! two corners before n:
 !
-!     p, just before n     gets its 1/z, and has its UVs and shade written.
-!                          Its y and 1/z are written right after STEP.
-!     the one before p     has its x and control word written, and is sent.
+!     p, just before n     Its 1/z is worked out, and R11 is ORed into its
+!                          control word. Its UVs and shade are written. Its y
+!                          and 1/z are written right after STEP.
+!     the one before p     Its x and control word are written, and it is sent.
 !                          It had the registers that n now loads.
 !
 ! started is how many corners came before n, up to 2. It is below 2 only for a
 ! list's first two.
 !
-! R4 is the corner to load, and R12 is ahead of it by a line, to prefetch. A run
-! ends when R4 is R8, which is 10 bytes into its last corner: STEP compares them
-! before it loads the shade. R6 is in the packet being written. The pairs go in
-! from the top down, and then R6 moves up to the next packet's UVs. R10 is shade
-! 0. R11 is the control word of a corner that doesn't end its strip.
+! R4 is the corner to load, R8 is the last corner of the same run, and R12 is the
+! next run. STEP sets T if n is the last, and leaves the address 32 bytes past n
+! in R2. What follows STEP prefetches there, unless the run is over. R6 is in the
+! packet being written. The pairs go in from the top down, and then R6 moves up
+! to the next packet's UVs. R10 is shade 0. R11 is the control word of a corner
+! that doesn't end its strip.
 !
 ! A corner is transformed as (1, x, y, z). Row 0 of XMTRX is set to (1, 0, 0, 0),
 ! so the 1 is still there when the next corner loads into the same registers.
@@ -32,52 +34,52 @@
 ! FMOV moves pairs here (FPSCR.SZ is 1). FTRV keeps the multiplier busy for four
 ! cycles, so other work comes between it and the next FMUL.
     .macro    STEP started, n, n1, n2, n3, n_uv, n_shade, n_control, p, p1, p2, p3, p_uv, p_shade, p_control
+    cmp/eq    r4, r8
     mov.l     @r4+, \n_uv
+    mov.w     @r4+, r1
+    .if       \started > 0
+    or        r11, \p_control
+    .endif
+    mov.w     @r4+, r2
     .if       \started == 2
     fmul      fr\n3, fr\n1
     .else
     fldi1     fr\n
     .endif
-    mov.w     @r4+, r1
-    add       #CORNER, r12
-    mov.w     @r4+, r2
     mov.w     @r4+, r0
-    lds       r1, fpul
     .if       \started > 0
     fmul      fr\p3, fr\p3
     .endif
+    lds       r2, fpul
+    mov       r4, r2              ! R4 is 10 bytes into n
     .if       \started == 2
     fmov      dr\n, @-r6
-    .endif
-    float     fpul, fr\n1
-    lds       r2, fpul
-    cmp/eq    r4, r8
-    .if       \started == 2
     mov.l     \n_control, @r6
     .endif
     float     fpul, fr\n2
-    lds       r0, fpul
-    .if       \started > 0
-    fsrra     fr\p3
-    .endif
-    mov.w     @r4+, r0
-    float     fpul, fr\n3
     .if       \started == 2
     pref      @r6
     .endif
     .if       \started > 0
+    fsrra     fr\p3
     add       #48, r6
     .endif
-    mov.l     @(r0, r10), \n_shade
-    mov       r0, \n_control
+    lds       r0, fpul
+    add       #32 - 10, r2
+    mov.w     @r4+, r0
+    float     fpul, fr\n3
+    lds       r1, fpul
+    float     fpul, fr\n1
     .if       \started > 0
-    mov.l     \p_uv, @r6
-    fmul      fr\p3, fr\p2
     mov.l     \p_shade, @(8, r6)
     .endif
+    mov       r0, \n_control
+    mov.l     @(r0, r10), \n_shade
+    .if       \started > 0
+    fmul      fr\p3, fr\p2
+    mov.l     \p_uv, @r6
+    .endif
     ftrv      xmtrx, fv\n
-    pref      @r12
-    or        r11, \n_control
     .endm
 
     .macro    STEP_A started
@@ -90,16 +92,13 @@
 ! Corner n was the last of its run. If the next run has corners, go on in the
 ! loop at back. If it is a header or the list's end, finish p and n first.
     .macro    NEXT_RUN back, n, n1, n2, n3, n_uv, n_shade, n_control, p, p1, p3, p_control
-    mov.l     @r15, r1
-    mov.l     @r1+, r4
-    mov.l     @r1+, r8
-    mov       r4, r12
+    mov.l     @r12+, r4
+    mov.l     @r12+, r8
     tst       r8, r8
-    mov.l     r1, @r15
-    add       #32 - CORNER, r12
     bf/s      \back
-    add       #10 - CORNER, r8
+    add       #-CORNER, r8
     fmul      fr\p3, fr\p1
+    or        r11, \n_control
     fmul      fr\n3, fr\n3
     fmov      dr\p, @-r6
     mov.l     \p_control, @r6
@@ -130,7 +129,7 @@ _shine_stream_send:
     mov.l     r12, @-r15
     mov.l     r13, @-r15
     mov.l     r14, @-r15
-    add       #-4, r15            ! the next run
+    mov       r4, r12
     mov       r6, r10
     mov       r5, r6
     mov       #-32, r11
@@ -143,24 +142,20 @@ _shine_stream_send:
     fldi0     fr12
     frchg
     fschg
+    mov.l     @r12+, r4
 
-    ! R4 is the next run, and R6 the next packet.
+    ! R4 is a run's first word, already loaded, and R12 points to its second. R6
+    ! points to the next packet.
 .Lnext:
-    mov       r4, r1
-    mov.l     @r1+, r4
-    mov.l     @r1+, r8
-    mov       r4, r12
+    mov.l     @r12+, r8
     tst       r8, r8
-    mov.l     r1, @r15
-    add       #32 - CORNER, r12
     bf/s      .Lstart
-    add       #10 - CORNER, r8
+    add       #-CORNER, r8
 .Lno_corners:
     tst       r4, r4
     bf/s      .Lheader
     add       #32, r6
 
-    add       #4, r15
     fschg
     mov       r6, r0
     mov.l     @r15+, r14
@@ -178,29 +173,34 @@ _shine_stream_send:
     fmov      @r4+, dr2
     fmov      @r4+, dr4
     fmov      @r4+, dr6
+    mov.l     @r12+, r4
     fmov      dr6, @-r6
     fmov      dr4, @-r6
     fmov      dr2, @-r6
     fmov      dr0, @-r6
-    mov.l     @r15, r4
     pref      @r6
     bra       .Lnext
     add       #32, r6
 
 .Lstart:
     STEP_A    0
+    pref      @r2
     add       #-32, r6
     STEP_B    1
     bt/s      .Lrun_ends_b
     fmov      dr2, @-r6
+    pref      @r2
 .Lloop:
     STEP_A    2
     bt/s      .Lrun_ends_a
     fmov      dr6, @-r6
+    pref      @r2
 .Lloop_b:
     STEP_B    2
-    bf/s      .Lloop
+    bt/s      .Lrun_ends_b
     fmov      dr2, @-r6
+    bra       .Lloop
+    pref      @r2
 .Lrun_ends_b:
     NEXT_RUN  .Lloop, 4, 5, 6, 7, r9, r13, r14, 0, 1, 3, r7
 .Lrun_ends_a:
