@@ -305,10 +305,10 @@ static void check_headers(const ShineStreamRun *list)
 }
 
 // Have the TA draw what is clockwise on the screen, or what is counterclockwise.
-static void set_cull_mode(bool counterclockwise)
+static void set_cull_mode(ShineStreamChunk *chunk, unsigned count, bool counterclockwise)
 {
-    for (unsigned n = 0; n < CHUNKS; ++n) {
-        uint32_t *isp = &chunks[n].header[SHINE_HEADER_ISP_WORD];
+    for (; count; --count, ++chunk) {
+        uint32_t *isp = &chunk->header[SHINE_HEADER_ISP_WORD];
         *isp = (*isp & ~SHINE_ISP_CULL_MASK) | (counterclockwise ? 3u : 2u) << SHINE_ISP_CULL_SHIFT;
     }
 }
@@ -341,7 +341,7 @@ static void test_nothing_seen_is_missing(void)
 
         const Picture first = {look(eye, ahead, steps), view, mirrored};
         const Picture second = {turn_and_move(&first.camera, 0.99 * turn, 0.99 * move), view, mirrored};
-        set_cull_mode(mirrored);
+        set_cull_mode(chunks, CHUNKS, mirrored);
 
         ShineStreamLens lens = shine_stream_lens(view);
         ShineStreamView cull = shine_stream_view(&first.camera, &lens, (float)move, (float)turn);
@@ -375,7 +375,7 @@ static void test_nothing_seen_is_missing(void)
     }
     assert(needed > 50000 && crossed > 1000);
     assert(4 * sent < 7 * needed); // without the planes it would be over 2 to 1
-    set_cull_mode(false);
+    set_cull_mode(chunks, CHUNKS, false);
 }
 
 // A list is longest if every chunk needs a header of its own and every second
@@ -400,6 +400,31 @@ static void test_room(void)
     const ShineStreamChunk *crossing[CHUNKS + 1];
     ShineStreamRun *end = shine_stream_cull(apart, CHUNKS, &view, runs, crossing);
     assert(end == runs + shine_stream_room(apart, CHUNKS));
+}
+
+// The product of every plane with the eye is far above 0 here. So a chunk shows
+// under cull mode 2 and not under mode 3, whatever chunk came before it.
+static void test_sides(void)
+{
+    static _Alignas(32) ShineStreamChunk pair[2];
+    static _Alignas(8) ShineStreamPlane far[CLUSTERS];
+    const uint32_t d = shine_f32_bits(1e9f) & ~UINT32_C(0xff);
+    for (unsigned i = 0; i < CLUSTERS; ++i)
+        far[i].d = shine_bits_f32(d | count_of(&planes[0][i]));
+    shz_mat4x4_t camera = look((Point){0, 0, -100}, (Point){0, 0, 1}, even_steps);
+    ShineStreamLens lens = shine_stream_lens(&upright);
+    ShineStreamView view = shine_stream_view(&camera, &lens, 0, 0);
+    for (unsigned shown = 0; shown < 2; ++shown) {
+        for (unsigned n = 0; n < 2; ++n) {
+            pair[n] = chunks[0];
+            pair[n].planes = far;
+            set_cull_mode(&pair[n], 1, n != shown);
+        }
+        const ShineStreamChunk *crossing[3];
+        ShineStreamRun *end = shine_stream_cull(pair, 2, &view, runs, crossing);
+        assert(!crossing[0] && end == runs + 3);
+        assert(runs[0].first == pair[shown].header && runs[1].first == chunks[0].corners);
+    }
 }
 
 static void test_packets(void)
@@ -483,6 +508,7 @@ int main(void)
     bake();
     test_nothing_seen_is_missing();
     test_room();
+    test_sides();
     test_packets();
     test_behind();
     test_light();

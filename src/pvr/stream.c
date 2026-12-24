@@ -221,14 +221,15 @@ ShineStreamRun *shine_stream_cull(const ShineStreamChunk *chunks, size_t count,
 
     shz_xmtrx_load_4x4(view->camera);
     for (const ShineStreamChunk *c = chunks, *end = chunks + count; c < end; ++c) {
-        SHZ_PREFETCH(&c[1].corners); // and the bounds, in the same line
-        shz_vec3_t center = shz_xmtrx_transform_vec4(shz_vec4_init(c->center[0], c->center[1],
-                                                                   c->center[2], 1.0f)).xyz;
-        float distance = root(shz_vec3_dot(center, center));
+        shz_vec3_t center = shz_xmtrx_transform_point3(shz_vec3_init(c->center[0], c->center[1],
+                                                                     c->center[2]));
+        SHZ_PREFETCH(&c[1].corners); // this line has the next chunk's bounds too
+        float distance = root(shz_vec3_magnitude_sqr(center));
         float reach = view->stretch * c->radius + view->max_move + view->max_turn * distance;
         if (outside(&lens->x, center.x, center.z) > reach ||
             outside(&lens->y, center.y, center.z) > reach)
             continue;
+        float side = shine_stream_side(c->header, mirrors);
         SHZ_PREFETCH(c->planes);
         float past_near = center.z - lens->near_z;
         if (SHZ_UNLIKELY(past_near < reach)) {
@@ -243,7 +244,6 @@ ShineStreamRun *shine_stream_cull(const ShineStreamChunk *chunks, size_t count,
         // plane's length times as much. Shrink takes the view's units to the
         // product's.
         float slack = distance + (1.0f + SHINE_STREAM_STEEPEST) * view->max_move;
-        float side = shine_stream_side(c->header, mirrors);
         bool same = header && same_header(header, c->header);
         ShineStreamRun *first = same ? runs : runs + 1;
         ShineStreamRun *stop = shine_stream_clusters(c->planes, c->clusters, c->corners, first,
