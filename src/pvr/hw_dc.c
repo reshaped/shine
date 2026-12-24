@@ -347,13 +347,13 @@ static inline uint32_t hw_irq_save(void)
     uint32_t sr, masked;
     __asm__ volatile("stc sr, %0" : "=r"(sr));
     masked = (sr & ~0x000000f0u) | 0x000000f0u;
-    __asm__ volatile("ldc %0, sr" : : "r"(masked) : "memory");
+    __asm__ volatile("ldc %0, sr" : : "r"(masked) : "t", "memory");
     return sr;
 }
 
 static inline void hw_irq_restore(uint32_t sr)
 {
-    __asm__ volatile("ldc %0, sr" : : "r"(sr) : "memory");
+    __asm__ volatile("ldc %0, sr" : : "r"(sr) : "t", "memory");
 }
 
 static inline void hw_cache_wb_range(const void *ptr, size_t bytes)
