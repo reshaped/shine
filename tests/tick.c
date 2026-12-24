@@ -703,25 +703,42 @@ static void test_broken_body(void)
     assert(record_points(&meshes[0], &part, false, false));
 }
 
-// If a point is too near and its draw didn't say that it may be, the body ends
-// there. The next body is sent.
+// A draw without room for a cut ends its body if a point of the body so far is
+// too near. The point can be the draw's own, or one of the mesh before, and the
+// draw can be another list of that mesh. What is linked after it isn't sent
+// either, though it has room for a cut. The next body is.
 static void test_unexpected_near(void)
 {
     make_meshes();
     const Affine view = view_from(0, 0, 0, 0, 0);
     const Affine near = random_place(0, 0, 0);
     const shz_mat4x4_t far_camera = rounded(&meshes[0].world[1]), near_camera = rounded(&near);
-    const ShineTickDraw far_draw = {.camera = &far_camera, .runs = meshes[0].runs};
-    const ShineTickDraw near_draw = {.camera = &near_camera, .runs = meshes[0].runs};
-    init();
-    begin(&view, false);
-    assert(record_points(&meshes[0], &far_draw, false, false));
-    assert(record_points(&meshes[0], &near_draw, true, false));
-    assert(record_points(&meshes[0], &far_draw, true, false));
-    assert(record_points(&meshes[0], &far_draw, false, false));
-    for (unsigned picture = 0; picture < 2; ++picture) {
-        assert(send((ShineTickPicture)picture, 0).of[0] == 2 * (CORNERS + 1));
-        assert(!memcmp(sent[0][0], sent[0][0] + 8 * (CORNERS + 1), PACKET * (CORNERS + 1)));
+    for (unsigned n = 0; n < 6; ++n) {
+        const bool is_own_point = n % 3 == 0, is_other_list = n % 3 == 1;
+        // One list is for what is sent of the body, one for what isn't, and one
+        // for the next body.
+        const ShineTickDraw first = {.camera = is_own_point ? &far_camera : &near_camera,
+                                     .runs = meshes[0].runs, .list = SHINE_HW_LIST_PUNCH_POLY};
+        ShineTickDraw dropped = {.camera = is_own_point ? &near_camera : &far_camera,
+                                 .runs = meshes[0].runs, .list = SHINE_HW_LIST_TRANS_POLY};
+        const ShineTickDraw next = {.camera = &far_camera, .runs = meshes[0].runs};
+        const ShineTickDraw rest = {.runs = meshes[0].runs, .list = SHINE_HW_LIST_TRANS_POLY};
+        ShineTickPoints projected = {.places = places};
+        init();
+        begin(&view, false);
+        assert(record_points(&meshes[0], &first, false, !is_own_point));
+        if (is_other_list)
+            assert(shine_tick_points(&tick, &rest, &projected));
+        else
+            assert(record_points(&meshes[0], &dropped, true, false));
+        dropped.camera = &far_camera;
+        assert(record_points(&meshes[0], &dropped, true, true));
+        projected.may_be_near = true;
+        assert(shine_tick_points(&tick, &rest, &projected));
+        assert(record_points(&meshes[0], &next, false, false));
+        const Counts counts = send(n < 3 ? SHINE_TICK_BETWEEN : SHINE_TICK_FINAL, 0);
+        assert(counts.of[SHINE_HW_LIST_PUNCH_POLY] && !counts.of[SHINE_HW_LIST_TRANS_POLY]);
+        assert(counts.of[SHINE_HW_LIST_OPAQUE_POLY] == CORNERS + 1);
     }
 }
 

@@ -584,19 +584,29 @@ static uint32_t *send_stream(const Record *r, uint32_t *sq, float near_z)
     return r->cut ? shine_stream_send_near(r->cut, sq, r->shades, near_z) : sq;
 }
 
-// is_near says whether any point of the body so far is too near. A strip of a
-// later mesh can take that point, so it holds until the body ends.
-static uint32_t *send_points(const Record *r, uint32_t *sq, float near_z, bool *is_near)
+// What the points of a body so far mean for how it is sent. A strip of a later
+// mesh can take any of them, so this holds until the body ends.
+typedef enum {
+    CLEAR,   // none is too near
+    CUT,     // some are
+    STOPPED, // some are, and a mesh had no room in its list of the TA for a cut
+} Body;
+
+static uint32_t *send_points(const Record *r, uint32_t *sq, float near_z, Body *body)
 {
-    *is_near = *is_near && r->is_linked;
+    if (!r->is_linked)
+        *body = CLEAR;
     if (r->count && shine_points_project(r->points, r->stride, r->shades, r->count, r->places,
                                          near_z)) {
         shine_points_project_near(r->points, r->stride, r->count, r->places, near_z);
-        *is_near = true;
+        if (*body == CLEAR)
+            *body = CUT;
     }
-    if (!*is_near)
+    if (*body == CLEAR)
         return shine_points_send(r->runs, sq, r->places);
-    if (!r->may_be_near) // the TA's list has no room for a cut
+    if (!r->may_be_near)
+        *body = STOPPED;
+    if (*body == STOPPED)
         return sq;
     return shine_points_send_near(r->runs, sq, r->places, near_z);
 }
@@ -607,7 +617,7 @@ void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
     const State *state = tick->state;
     const float near_z = state->half_lens.near_z;
     const shz_mat4x4_t *loaded = NULL;
-    bool is_near = false;
+    Body body = CLEAR;
     for (const Record *r = state->end - 1; r >= state->records;) {
         // Records in a row for one list share the store queues' address.
         unsigned list = r->list;
@@ -628,7 +638,7 @@ void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
                 load_matrix(state, r, picture);
             }
             sq = r->kind == STREAM ? send_stream(r, sq, near_z)
-                                   : send_points(r, sq, near_z, &is_near);
+                                   : send_points(r, sq, near_z, &body);
         }
         stream.sq = sq;
         cursors[list] = shine_sq_cursor(&stream);

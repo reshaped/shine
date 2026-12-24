@@ -83,7 +83,8 @@ typedef struct {
 
     // Whether a point of the body may be too near in either picture. If this is
     // true, runs starts with a header, which tells a cut what the shades are. If
-    // it is false and a point is too near, the rest of the body isn't sent.
+    // it is false and a point of the body so far is too near, the body ends
+    // there: that picture gets neither this mesh nor any that is linked to it.
     bool may_be_near;
 } ShineTickPoints;
 
