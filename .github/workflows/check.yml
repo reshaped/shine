@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: gyrovorbis/sh4zam
-          ref: a17a33e8c823e76c2dd0b485cafeb45a7d0d2902
+          ref: 2910be4516a813fdfee031415c23302f900c1acd
           path: sh4zam
           persist-credentials: false
       - name: Install texture tools

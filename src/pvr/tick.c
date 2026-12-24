@@ -545,9 +545,9 @@ uint32_t *shine_tick_packets(ShineTick *tick, ShineHwList list, size_t count)
 static void load_matrix(const State *state, const Record *r, ShineTickPicture picture)
 {
     if (picture == SHINE_TICK_FINAL)
-        shz_xmtrx_load_sum_4x4(r->matrix, r->matrix);
+        shz_xmtrx_load_add_4x4(r->matrix, r->matrix);
     else if (r->past)
-        shz_xmtrx_load_sum_4x4(r->matrix, r->past);
+        shz_xmtrx_load_add_4x4(r->matrix, r->past);
     else
         shz_xmtrx_load_apply_4x4(&state->to_between, r->matrix);
 }
