@@ -30,6 +30,10 @@ extern "C" {
 // by 10 degrees, that puts the points of a 640x480 picture up to 1.7 pixels off.
 // A mesh that turns shrinks to the cosine of half its angle: to 0.87 at 60
 // degrees a tick, and to nothing at 180.
+//
+// Only the matrices of a mesh are blended. Its points and shades are the same in
+// both pictures. So a mesh that the program changes point by point, such as
+// skin, is already in this tick's shape in the picture between.
 
 typedef enum {
     SHINE_TICK_BETWEEN, // halfway from the last tick to this one
@@ -60,7 +64,8 @@ typedef struct {
     const ShineStreamRun *runs;
 
     // Alpha, red, green and blue, to multiply the face color of every header.
-    // Null leaves the headers as they are.
+    // Null leaves the headers as they are. A header that asks for packed colors
+    // has no face color, so tint the shades of such a mesh instead.
     const float *color;
 
     ShineHwList list; // the TA's list, which the headers name too
@@ -120,7 +125,10 @@ bool shine_tick_init(ShineTick *tick, void *memory, size_t bytes, unsigned most_
 // turn, mirror and move the world, but not stretch it.
 //
 // is_cut says that this tick doesn't go on from the last one. Both pictures are
-// then the same. A camera that turns by over 60 degrees always makes a cut.
+// then the same. Under one lens, a camera that turns by over 60 degrees always
+// makes a cut, and one that turns about a slanted axis can make it from 50
+// degrees on. A change of lens counts as a stretch of the view, and can move
+// both limits.
 //
 // Clobbers XMTRX, as all functions below do except shine_tick_runs and
 // shine_tick_packets.

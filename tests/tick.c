@@ -356,6 +356,24 @@ static void test_far_turn(void)
     }
 }
 
+// About a slanted axis, a cut can come before 60 degrees, but not before 50.
+static void test_slanted_turn(void)
+{
+    const Affine ahead = view_from(0, 0, 0, 0, 0);
+    unsigned early = 0;
+    for (unsigned n = 0; n < 2000; ++n) {
+        const Affine view = view_from(0, 0, 0, random_in(-60, 60), random_in(-60, 60));
+        double degrees = acos((view.c[0][0] + view.c[1][1] + view.c[2][2] - 1) / 2) * 180 / M_PI;
+        init();
+        begin(&ahead, false);
+        begin(&view, false);
+        bool is_cut = tick.max_turn == 0;
+        assert(degrees < 50 ? !is_cut : degrees < 60.01 || is_cut);
+        early += is_cut && degrees < 59.99;
+    }
+    assert(early);
+}
+
 // If a tick is equal to the last or cuts from it, both pictures have the bytes
 // that the meshes have when they are sent without a tick.
 static void test_equal_pictures(void)
@@ -1061,6 +1079,7 @@ int main(void)
     test_near_plane();
     test_turn();
     test_far_turn();
+    test_slanted_turn();
     test_equal_pictures();
     test_margin();
     test_cull();
