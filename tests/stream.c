@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/pvr/stream_send.h"
-#include <shine/pvr/packet.h>
+#include <shine/pvr/header.h>
 #include <shine/pvr/uv16.h>
 
 enum { CHUNKS = 40, CLUSTERS = 6, STRIPS = 6, LONGEST = 10 };
@@ -304,6 +304,15 @@ static void check_headers(const ShineStreamRun *list)
     }
 }
 
+// Have the TA draw what is clockwise on the screen, or what is counterclockwise.
+static void set_cull_mode(bool counterclockwise)
+{
+    for (unsigned n = 0; n < CHUNKS; ++n) {
+        uint32_t *isp = &chunks[n].header[SHINE_HEADER_ISP_WORD];
+        *isp = (*isp & ~SHINE_ISP_CULL_MASK) | (counterclockwise ? 3u : 2u) << SHINE_ISP_CULL_SHIFT;
+    }
+}
+
 // One list serves both pictures of a tick, though the camera changes between.
 static void test_nothing_seen_is_missing(void)
 {
@@ -311,23 +320,28 @@ static void test_nothing_seen_is_missing(void)
     for (unsigned n = 0; n < 3000; ++n) {
         const bool still = n % 3 == 0;
         const double move = still ? 0 : random_in(0, 4), turn = n % 3 == 1 ? random_in(0, 0.4) : 0;
-        const bool camera_mirrors = n % 4 == 2;
+        const bool camera_mirrors = n % 4 == 2, camera_flattens = n % 4 == 3;
         const ShineWorldView *view = rand() & 1 ? &upright : &upside_down;
+        // A flat mesh can be seen from either side.
+        const bool mirrored = camera_flattens ? rand() & 1 : camera_mirrors != (view == &upside_down);
 
         Point steps[3];
         memcpy(steps, even_steps, sizeof(steps));
         if (n & 1) // stretch and shear
             for (unsigned i = 0; i < 3; ++i)
                 steps[i] = add_scaled(steps[i], 0.55e-3, random_unit());
+        if (n % 5 == 0) // down to so thin that rounding alone says which way it faces
+            steps[1] = scaled(pow(10, random_in(-9, -1)), steps[1]);
         if (camera_mirrors)
             steps[1] = scaled(-1, steps[1]);
-        if (n % 4 == 3)
+        if (camera_flattens)
             flatten(steps);
         Point eye = scaled(random_in(5, 70), random_unit());
         Point ahead = add_scaled(scaled(-1, eye), random_in(0, 30), random_unit());
 
-        const Picture first = {look(eye, ahead, steps), view, camera_mirrors != (view == &upside_down)};
-        const Picture second = {turn_and_move(&first.camera, 0.99 * turn, 0.99 * move), view, first.mirrored};
+        const Picture first = {look(eye, ahead, steps), view, mirrored};
+        const Picture second = {turn_and_move(&first.camera, 0.99 * turn, 0.99 * move), view, mirrored};
+        set_cull_mode(mirrored);
 
         ShineStreamLens lens = shine_stream_lens(view);
         ShineStreamView cull = shine_stream_view(&first.camera, &lens, (float)move, (float)turn);
@@ -361,6 +375,7 @@ static void test_nothing_seen_is_missing(void)
     }
     assert(needed > 50000 && crossed > 1000);
     assert(4 * sent < 7 * needed); // without the planes it would be over 2 to 1
+    set_cull_mode(false);
 }
 
 // A list is longest if every chunk needs a header of its own and every second

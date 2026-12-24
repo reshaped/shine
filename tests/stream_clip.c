@@ -190,8 +190,10 @@ static bool same_point(Point a, Point b)
 // List where the ray through a pixel meets triangles past the near plane, and
 // return how many it meets. Return -1 if rounding could change that number. The
 // ray then passes within half a pixel of an edge, or meets a triangle at the
-// plane.
-static int cast(double x, double y, const Triangle *triangles, unsigned count, Hit *hits)
+// plane. A triangle shows if it is clockwise on the screen, or if it isn't and
+// mirrored is true.
+static int cast(double x, double y, const Triangle *triangles, unsigned count, bool mirrored,
+                Hit *hits)
 {
     const Point ray = {(x - screen.cx) / screen.scale_x, (y - screen.cy) / screen.scale_y, 1};
     int found = 0;
@@ -218,7 +220,7 @@ static int cast(double x, double y, const Triangle *triangles, unsigned count, H
         if (inside < 0.5 || z < 1.001 * NEAR_Z)
             return -1;
         assert(found < MOST_HITS);
-        Hit hit = {.z = z, .colors = t->shading.colors, .shows = volume > 0};
+        Hit hit = {.z = z, .colors = t->shading.colors, .shows = (volume > 0) != mirrored};
         for (unsigned k = 0; k < 6; ++k)
             for (unsigned i = 0; i < 3; ++i)
                 hit.values[k] += weights[i] / sum * c[t->shading.flat && k >= 2 ? 2 : i].values[k];
@@ -239,14 +241,14 @@ static bool same(const Hit *a, const Hit *b)
 // Cast rays at both lists of triangles. Each surface that a ray meets in drawn
 // must be in uncut as well. One in uncut that faces the eye must be in drawn.
 // Return how many rays were compared.
-static unsigned compare(unsigned uncut_count, unsigned drawn_count)
+static unsigned compare(unsigned uncut_count, unsigned drawn_count, bool mirrored)
 {
     unsigned compared = 0;
     for (unsigned n = 0; n < 60; ++n) {
         double x = random_in(0, screen.width), y = random_in(0, screen.height);
         Hit expected[MOST_HITS], got[MOST_HITS];
-        int expected_count = cast(x, y, uncut, uncut_count, expected);
-        int got_count = cast(x, y, drawn, drawn_count, got);
+        int expected_count = cast(x, y, uncut, uncut_count, mirrored, expected);
+        int got_count = cast(x, y, drawn, drawn_count, mirrored, got);
         if (expected_count < 0 || got_count < 0)
             continue;
         for (int i = 0; i < got_count; ++i) {
@@ -331,7 +333,7 @@ static void bake(void)
         const bool color = n & 1;
         const Point center = scaled(random_in(0, 3000), random_unit());
         *chunk = (ShineStreamChunk){
-            .header = {control_of(n), n}, .corners = c, .planes = planes[n],
+            .header = {control_of(n), 2u << SHINE_ISP_CULL_SHIFT | n}, .corners = c, .planes = planes[n],
             .clusters = CLUSTERS, .center = {(float)center.x, (float)center.y, (float)center.z},
         };
         Point axes[CLUSTERS];
@@ -530,6 +532,15 @@ static void set_sum(const shz_mat4x4_t *first, const shz_mat4x4_t *second,
     shz_xmtrx_load_4x4(&a);
 }
 
+// Turn a camera into one that mirrors the grid, and flattens it if by is small.
+// The TA then has to draw what is counterclockwise.
+static void mirror(shz_mat4x4_t *camera, double by)
+{
+    camera->col[1] = shz_vec4_scale(camera->col[1], (float)-by);
+    for (unsigned n = 0; n < CHUNKS; ++n)
+        chunks[n].header[SHINE_HEADER_ISP_WORD] |= SHINE_ISP_CULL_MASK;
+}
+
 // Make a pair of lists for one camera. They must also serve a second one, which
 // has turned and moved, and the picture halfway between the two.
 static void test_streams(void)
@@ -540,12 +551,15 @@ static void test_streams(void)
         if (n % 10 == 0)
             bake();
         const unsigned kind = n % KINDS;
+        const bool mirrored = n % 10 >= 5;
         const double move = kind == STAYS || kind == TURNS ? 0 : random_in(0, 0.3);
         const double turn = kind == STAYS || kind == MOVES ? 0
                             : kind == TURNS_FAR            ? random_in(0.4, 1.4)
                                                            : random_in(0, 0.2);
         Point eye = scaled(random_in(0, 3), random_unit());
-        const shz_mat4x4_t first = random_camera(eye, n % 3 * 0.2);
+        shz_mat4x4_t first = random_camera(eye, n % 3 * 0.2);
+        if (mirrored)
+            mirror(&first, n % 4 ? 1 : pow(10, random_in(-9, -1)));
         const shz_mat4x4_t second = turn_and_move(&first, 0.99 * turn, 0.99 * move);
 
         const ShineStreamLens lens = shine_stream_lens(&screen);
@@ -575,7 +589,7 @@ static void test_streams(void)
             uint32_t *from = shine_stream_send(runs, packets, shade_0);
             uint32_t *stop = shine_stream_send_near(cut, from, shade_0, z_scale * NEAR_Z);
             assert(stop <= packets + sizeof(packets) / sizeof(*packets));
-            compared += compare(list_uncut(&camera), read_packets(stop, z_scale));
+            compared += compare(list_uncut(&camera), read_packets(stop, z_scale), mirrored);
             if (picture < 2)
                 cuts += check_cuts(from, stop, &camera);
         }
@@ -638,7 +652,7 @@ static void test_points(void)
             cut_meshes += any_near;
         }
         assert(packet <= packets + sizeof(packets) / sizeof(*packets));
-        compared += compare(count, read_packets(packet, 1));
+        compared += compare(count, read_packets(packet, 1), false);
     }
     assert(compared > 2000 && cut_meshes > 300);
 }
@@ -667,6 +681,31 @@ static void test_squeezed(void)
         const ShineStreamView view = shine_stream_view(&camera, &lens, 0, 0);
         shine_stream_cull_near(crossing, &view, runs, cut);
         assert(runs[0].first && !cut[0].first);
+    }
+}
+
+// A triangle is listed if the header's cull mode shows it, and hidden if not. It
+// lies in the middle of the grid's depth. So it looks the same however thin the
+// camera makes that depth, and also if the camera mirrors it.
+static void test_mirrors(void)
+{
+    static const ShineStreamCorner c[3] = {{0, 0, 0, 0, 0}, {0, 900, 0, 0, 0}, {0, 0, 900, 0, -4}};
+    static _Alignas(8) ShineStreamPlane plane = {.z = -SHINE_STREAM_STEEPEST};
+    static _Alignas(32) ShineStreamChunk chunk = {.corners = c, .planes = &plane, .clusters = 1, .radius = 900};
+    static const float depths[] = {1e-3f, 1e-5f, 1e-7f, 1e-9f, 0, -1e-9f, -1e-7f, -1e-5f, -1e-3f};
+    const ShineStreamChunk *const crossing[2] = {&chunk, NULL};
+    plane.d = open_plane(3).d;
+    for (unsigned n = 0; n < 4 * sizeof(depths) / sizeof(*depths); ++n) {
+        const bool lens_mirrors = n & 1, is_mode_3 = n & 2;
+        const shz_mat4x4_t camera = {.elem2D = {{1e-3f, 0, 0, 0}, {0, 1e-3f, 0, 0}, {0, 0, depths[n / 4], 0}, {0, 0, 3, 1}}};
+        ShineWorldView view_of_lens = screen;
+        if (lens_mirrors)
+            view_of_lens.scale_x *= -1;
+        chunk.header[SHINE_HEADER_ISP_WORD] = (is_mode_3 ? 3u : 2u) << SHINE_ISP_CULL_SHIFT;
+        const ShineStreamLens lens = shine_stream_lens(&view_of_lens);
+        const ShineStreamView view = shine_stream_view(&camera, &lens, 0, 0);
+        shine_stream_cull_near(crossing, &view, runs, cut);
+        assert(!cut[0].first && !runs[0].first == (lens_mirrors != is_mode_3));
     }
 }
 
@@ -800,6 +839,7 @@ int main(void)
     test_streams();
     test_points();
     test_squeezed();
+    test_mirrors();
     test_room();
     test_on_plane();
     test_rounding_when_sorted();

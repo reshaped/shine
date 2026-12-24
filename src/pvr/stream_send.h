@@ -4,6 +4,7 @@
 #include <shine/points.h>
 #include <shine/stream.h>
 #include <shine/world.h>
+#include <shine/pvr/header.h>
 
 // Two opposite sides of the screen. A point of the view is between them while
 // |scale * at + offset * z| < half * z, where at is its x or its y.
@@ -22,6 +23,27 @@ struct ShineStreamLens {
 // hide flat clusters from more places, but every cluster from fewer once
 // max_move is above 0.
 #define SHINE_STREAM_STEEPEST 64.0f
+
+// Whether a lens mirrors the picture. Two negative scales only turn it around.
+static inline bool shine_stream_mirrors(const ShineStreamLens *lens)
+{
+    return lens->x.scale * lens->y.scale < 0.0f;
+}
+
+// Return what to multiply a view's eye by, before it is tested against the planes
+// of a chunk with this header.
+//
+// The product of a triangle's plane with the eye is above 0 if the triangle is
+// clockwise in the view, and below 0 if it is counterclockwise. That holds for
+// any camera, for one that mirrors the grid has an eye.w below 0. The header's
+// cull mode says which of them the TA draws, so return 1 for the first and -1 for
+// the second. The sign of eye.w can't say it: if the camera nearly flattens the
+// grid, that comes from rounding.
+static inline float shine_stream_side(const uint32_t *header, bool mirrors)
+{
+    bool is_mode_3 = (header[SHINE_HEADER_ISP_WORD] & SHINE_ISP_CULL_MASK) == SHINE_ISP_CULL_MASK;
+    return is_mode_3 != mirrors ? -1.0f : 1.0f;
+}
 
 // Take the lens of a picture. It ignores the view's eye and its max_depth:
 // streams have no far limit.

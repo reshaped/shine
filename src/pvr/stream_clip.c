@@ -198,6 +198,7 @@ ShineStreamRun *shine_stream_cull_near(const ShineStreamChunk *const *crossing,
                                        ShineStreamRun *cut)
 {
     const ShineStreamSides *x = &view->lens->x, *y = &view->lens->y;
+    const bool mirrors = shine_stream_mirrors(view->lens);
     // These take a chunk's center to the view, for XMTRX is the loop's.
     const shz_vec4_t *m = view->camera->col;
     const shz_vec4_t rows[3] = {shz_vec4_init(m[0].x, m[1].x, m[2].x, m[3].x),
@@ -257,13 +258,14 @@ ShineStreamRun *shine_stream_cull_near(const ShineStreamChunk *const *crossing,
         // one.
         float slack = distance + (1.0f + SHINE_STREAM_STEEPEST) * view->max_move;
         float hidden_below = -view->shrink * slack;
+        const shz_vec4_t eye = shz_vec4_scale(view->eye, shine_stream_side(chunk->header, mirrors));
 
         *runs = *cut = (ShineStreamRun){chunk->header, NULL};
         Sorting sorting = {.clear = runs, .cut = cut, .end = chunk->corners};
         const ShineStreamCorner *shown = chunk->corners; // clusters from here to sorting.end show
         for (const ShineStreamPlane *p = chunk->planes, *end = p + chunk->clusters; p < end; ++p) {
             const ShineStreamCorner *next = sorting.end + corners_of(p);
-            if (shz_vec4_dot(shz_vec4_init(p->x, p->y, p->z, p->d), view->eye) < hidden_below) {
+            if (shz_vec4_dot(shz_vec4_init(p->x, p->y, p->z, p->d), eye) < hidden_below) {
                 if (shown < sorting.end)
                     sort_strips(shown, nearest, &sorting);
                 shown = next;

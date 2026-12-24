@@ -58,7 +58,9 @@ typedef struct {
 // ask for cull mode 2. Mode 1 culls only the tiniest triangles.
 //
 // A mirrored picture needs mode 3 instead. A camera that mirrors the grid makes
-// one, and so does a negative scale_x or scale_y. Two mirrors cancel.
+// one, and so does a negative scale_x or scale_y. Two mirrors cancel. Clusters
+// are hidden by the header's mode as well, so the wrong one hides what shows. A
+// camera that flattens the grid can have either.
 //
 // The header also asks for 16-bit UVs and no offset color.
 typedef struct {
@@ -89,9 +91,9 @@ typedef struct ShineStreamLens ShineStreamLens; // the library's own
 typedef struct {
     const shz_mat4x4_t *camera;
     const ShineStreamLens *lens;
-    shz_vec4_t eye; // its place in the grid, with x, y and z times w
+    shz_vec4_t eye; // its place in the grid, with x, y and z times w. A mirror's w is below 0
     float stretch;  // the longest that a step of the grid can be in the view
-    float shrink;   // the most steps in one unit of the view, times eye.w
+    float shrink;   // the most steps in one unit of the view, times |eye.w|
     float max_move, max_turn;
 } ShineStreamView;
 

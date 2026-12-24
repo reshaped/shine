@@ -155,22 +155,17 @@ ShineStreamView shine_stream_view(const shz_mat4x4_t *camera, const ShineStreamL
     // The eye is the point of the grid that the camera takes to 0. Cramer's rule
     // gives it times the determinant, which is its w. A camera that flattens the
     // grid has a determinant of 0. Its eye is infinitely far, along the line that
-    // the camera flattens, and x, y and z are the way there.
+    // the camera flattens, and x, y and z are the way there. One that mirrors the
+    // grid has a determinant below 0.
     shz_vec3_t yz = shz_vec3_cross(camera->col[1].xyz, camera->col[2].xyz);
     shz_vec3_t xw = shz_vec3_cross(camera->col[0].xyz, camera->col[3].xyz);
     shz_vec4_t by_yz = shz_xmtrx_transform_vec4(shz_vec4_init(yz.x, yz.y, yz.z, 0.0f));
     shz_vec4_t by_xw = shz_xmtrx_transform_vec4(shz_vec4_init(xw.x, xw.y, xw.z, 0.0f));
-    float determinant = by_yz.x;
 
-    // A mirror has a determinant below 0. Turn the signs around there, for w has
-    // to be positive. Rounding can also leave a flat camera's just below 0, and
-    // its signs are right as they are.
-    bool mirrors = determinant < -1e-4f * stretch * stretch * stretch;
-    float sign = mirrors ? -1.0f : 1.0f;
     return (ShineStreamView){
         .camera = camera,
         .lens = lens,
-        .eye = shz_vec4_init(-sign * by_yz.w, -sign * by_xw.z, sign * by_xw.y, sign * determinant),
+        .eye = shz_vec4_init(-by_yz.w, -by_xw.z, by_xw.y, by_yz.x),
         .stretch = stretch,
         .shrink = shrink,
         .max_move = max_move,
@@ -207,6 +202,7 @@ ShineStreamRun *shine_stream_cull(const ShineStreamChunk *chunks, size_t count,
                                   const ShineStreamChunk **crossing)
 {
     const ShineStreamLens *lens = view->lens;
+    const bool mirrors = shine_stream_mirrors(lens);
     const uint32_t *header = NULL; // the last one listed
 
     shz_xmtrx_load_4x4(view->camera);
@@ -233,11 +229,13 @@ ShineStreamRun *shine_stream_cull(const ShineStreamChunk *chunks, size_t count,
         // plane's length times as much. Shrink takes the view's units to the
         // product's.
         float slack = distance + (1.0f + SHINE_STREAM_STEEPEST) * view->max_move;
+        float side = shine_stream_side(c->header, mirrors);
         bool same = header && same_header(header, c->header);
         ShineStreamRun *first = same ? runs : runs + 1;
         ShineStreamRun *stop = shine_stream_clusters(c->planes, c->clusters, c->corners, first,
-                                                     view->eye.x, view->eye.y, view->eye.z,
-                                                     view->eye.w, -view->shrink * slack);
+                                                     side * view->eye.x, side * view->eye.y,
+                                                     side * view->eye.z, side * view->eye.w,
+                                                     -view->shrink * slack);
         if (stop == first)
             continue;
         if (!same)
