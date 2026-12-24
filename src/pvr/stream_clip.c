@@ -2,7 +2,7 @@
 // plane can't reach are sorted out for the fast loops. The others are cut here,
 // a triangle at a time.
 #include "stream_send.h"
-#include <shine/pvr/packet.h>
+#include <shine/pvr/header.h>
 #include <sh4zam/shz_mem.h>
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
@@ -301,11 +301,13 @@ typedef struct {
     uint32_t *packet; // where the next packet goes
     float near_z, inverse_near;
     bool colors; // the header asks for shades of packed ARGB
+    bool flat;   // and for no Gouraud shading
 } Output;
 
 static inline Output start_output(void *sq, float near_z)
 {
-    return (Output){sq, near_z, shz_inv_sqrtf_fsrra(near_z * near_z), false};
+    return (Output){.packet = sq, .near_z = near_z,
+                    .inverse_near = shz_inv_sqrtf_fsrra(near_z * near_z)};
 }
 
 static inline void put_header(Output *out, const uint32_t *header)
@@ -315,6 +317,7 @@ static inline void put_header(Output *out, const uint32_t *header)
     shine_pvr_commit(out->packet);
     out->packet += 8;
     out->colors = !(header[0] & COLOR_TYPE);
+    out->flat = !(header[0] & SHINE_PCW_GOURAUD);
 }
 
 static inline void put(Output *out, uint32_t control, const Vertex *v)
@@ -393,12 +396,19 @@ static void put_cut(Output *out, uint32_t control, const Vertex *past, const Ver
 }
 
 // Send what the plane leaves of a triangle that it cuts, as a strip of its own.
-static __attribute__((noinline)) void cut_triangle(Output *out, const Vertex *a, const Vertex *b,
-                                                   const Vertex *c)
+// c is the triangle's last corner.
+static __attribute__((noinline)) void cut_triangle(Output *out, Vertex *a, Vertex *b, Vertex *c)
 {
+    // Without Gouraud shading, the shade of a triangle's last corner fills it.
+    // What is left of it can end at any corner, so give them all that shade. The
+    // strip's next triangle ends at a corner after these, and needs none of
+    // theirs.
+    if (out->flat)
+        a->shade = b->shade = c->shade;
+
     // Turn the triangle until a is alone on its side of the plane.
     while (is_past(b) != is_past(c)) {
-        const Vertex *first = a;
+        Vertex *first = a;
         a = b, b = c, c = first;
     }
     if (is_past(a)) {

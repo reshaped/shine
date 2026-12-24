@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/pvr/stream_send.h"
-#include <shine/pvr/packet.h>
+#include <shine/pvr/header.h>
 #include <shine/pvr/uv16.h>
 #include <sh4zam/shz_xmtrx.h>
 
@@ -27,15 +27,23 @@ typedef struct {
     double values[6]; // u, v, and then an intensity or the four channels of a color
 } Corner;
 
+// What a header says of its strips' shades.
 typedef struct {
-    Corner corners[3];
-    bool colors;
+    bool colors; // they are packed ARGB
+    bool flat;   // the last corner's fills the triangle
+} Shading;
+
+typedef struct {
+    Corner corners[3]; // the third comes last in the strip
+    Shading shading;
 } Triangle;
 
 typedef struct {
     double z, values[6];
     bool colors, shows, matched;
 } Hit;
+
+enum { INTENSITY = 2 << 4 }; // in a header, with a face color of its own
 
 static ShineStreamCorner corners[CORNERS];
 static _Alignas(8) ShineStreamPlane planes[CHUNKS][CLUSTERS];
@@ -86,6 +94,19 @@ static Point random_unit(void)
     return dot(p, p) > 0.01 ? unit(p) : random_unit();
 }
 
+// The first word of a header. Every four numbers in a row give the four kinds of
+// shading.
+static uint32_t control_of(unsigned number)
+{
+    return SHINE_PCW_POLY | SHINE_PCW_UV16_BIT | (number & 1 ? 0 : INTENSITY) |
+           (number & 2 ? 0 : SHINE_PCW_GOURAUD);
+}
+
+static Shading shading_of(uint32_t control)
+{
+    return (Shading){.colors = !(control & 3 << 4), .flat = !(control & SHINE_PCW_GOURAUD)};
+}
+
 static uint32_t random_shade(bool color)
 {
     return color ? (uint32_t)rand() << 1 ^ (uint32_t)rand() : shine_f32_bits((float)random_in(0, 1));
@@ -120,12 +141,12 @@ static Corner corner_at(Point at, uint32_t uv, uint32_t shade, bool color)
 
 // Add a strip's next corner, the one at index i, and the triangle that it ends.
 static unsigned add_corner(Triangle *triangles, unsigned count, Corner last[2], unsigned i, Corner c,
-                           bool colors)
+                           Shading shading)
 {
     if (i >= 2) {
         // Every second triangle winds the other way.
         const Corner *a = &last[i & 1], *b = &last[~i & 1];
-        triangles[count++] = (Triangle){{*a, *b, c}, colors};
+        triangles[count++] = (Triangle){{*a, *b, c}, shading};
     }
     last[0] = last[1];
     last[1] = c;
@@ -138,12 +159,12 @@ static unsigned add_corner(Triangle *triangles, unsigned count, Corner last[2], 
 static unsigned read_packets(const uint32_t *end, double z_scale)
 {
     unsigned count = 0, i = 0;
-    bool colors = false;
+    Shading shading = {false, false};
     Corner last[2];
     for (const uint32_t *p = packets; p < end; p += 8) {
         if (p[0] >> 29 == 4) {
             assert(i == 0);
-            colors = !(p[0] & 0x30);
+            shading = shading_of(p[0]);
             continue;
         }
         assert(p[0] >> 29 == 7);
@@ -151,7 +172,7 @@ static unsigned read_packets(const uint32_t *end, double z_scale)
         assert(z > 0.9999 * NEAR_Z);
         Point at = {(shine_bits_f32(p[1]) - screen.cx) / screen.scale_x * z,
                     (shine_bits_f32(p[2]) - screen.cy) / screen.scale_y * z, z};
-        count = add_corner(drawn, count, last, i++, corner_at(at, p[4], p[6], colors), colors);
+        count = add_corner(drawn, count, last, i++, corner_at(at, p[4], p[6], shading.colors), shading);
         if (p[0] & 0x10000000) {
             assert(i >= 3);
             i = 0;
@@ -197,10 +218,10 @@ static int cast(double x, double y, const Triangle *triangles, unsigned count, H
         if (inside < 0.5 || z < 1.001 * NEAR_Z)
             return -1;
         assert(found < MOST_HITS);
-        Hit hit = {.z = z, .colors = t->colors, .shows = volume > 0};
+        Hit hit = {.z = z, .colors = t->shading.colors, .shows = volume > 0};
         for (unsigned k = 0; k < 6; ++k)
             for (unsigned i = 0; i < 3; ++i)
-                hit.values[k] += weights[i] / sum * c[i].values[k];
+                hit.values[k] += weights[i] / sum * c[t->shading.flat && k >= 2 ? 2 : i].values[k];
         hits[found++] = hit;
     }
     return found;
@@ -310,7 +331,7 @@ static void bake(void)
         const bool color = n & 1;
         const Point center = scaled(random_in(0, 3000), random_unit());
         *chunk = (ShineStreamChunk){
-            .header = {0x80000000u | (color ? 0 : 0x20), n}, .corners = c, .planes = planes[n],
+            .header = {control_of(n), n}, .corners = c, .planes = planes[n],
             .clusters = CLUSTERS, .center = {(float)center.x, (float)center.y, (float)center.z},
         };
         Point axes[CLUSTERS];
@@ -370,14 +391,14 @@ static unsigned list_uncut(const shz_mat4x4_t *camera)
     unsigned count = 0;
     for (const ShineStreamChunk *chunk = chunks; chunk < chunks + CHUNKS; ++chunk) {
         const ShineStreamCorner *c = chunk->corners;
-        const bool colors = !(chunk->header[0] & 0x30);
+        const Shading shading = shading_of(chunk->header[0]);
         for (unsigned k = 0; k < CLUSTERS; ++k) {
             Corner last[2];
             const ShineStreamCorner *end = c + (shine_f32_bits(chunk->planes[k].d) & 0xff);
             for (unsigned i = 0; c < end; ++c) {
                 uint32_t shade = shades[SHADES / 2 + c->shade / 4];
-                Corner at = corner_at(transform(camera, c->x, c->y, c->z), c->uv, shade, colors);
-                count = add_corner(uncut, count, last, i, at, colors);
+                Corner at = corner_at(transform(camera, c->x, c->y, c->z), c->uv, shade, shading.colors);
+                count = add_corner(uncut, count, last, i, at, shading);
                 i = c->shade < 0 ? 0 : i + 1;
             }
         }
@@ -391,10 +412,11 @@ static bool same_place(const ShineStreamCorner *a, const ShineStreamCorner *b)
 }
 
 // Return whether both packets are of one corner. The two loops that sent them
-// round alike on the SH-4, but may not on another machine.
-static bool same_packet(const uint32_t *a, const uint32_t *b)
+// round alike on the SH-4, but may not on another machine. A flat strip's first
+// two shades can differ, for the TA doesn't read them.
+static bool same_packet(const uint32_t *a, const uint32_t *b, bool flat)
 {
-    bool same = a[4] == b[4] && a[6] == b[6];
+    bool same = a[4] == b[4] && (flat || a[6] == b[6]);
     for (unsigned i = 1; i < 4; ++i) {
         float p = shine_bits_f32(a[i]), q = shine_bits_f32(b[i]);
         same &= fabsf(p - q) <= (i < 3 ? 0.001f : 0.0f) + 1e-5f * fabsf(q);
@@ -432,9 +454,12 @@ static unsigned check_cuts(const uint32_t *from, const uint32_t *end, const shz_
             }
         }
     }
+    bool flat = false;
     for (const uint32_t *p = from; p < end; p += 8) {
-        if (p[0] >> 29 == 4)
+        if (p[0] >> 29 == 4) {
+            flat = shading_of(p[0]).flat;
             continue;
+        }
         if (fabsf(NEAR_Z * shine_bits_f32(p[3]) - 1) < 1e-6f) {
             unsigned i = 0;
             while (i < cut_count && memcmp(cut_at[i], &p[1], 8))
@@ -443,7 +468,7 @@ static unsigned check_cuts(const uint32_t *from, const uint32_t *end, const shz_
             cut_count += i == cut_count;
         } else {
             const uint32_t *q = sent;
-            while (q < sent_end && !same_packet(p, q))
+            while (q < sent_end && !same_packet(p, q, flat))
                 q += 8;
             assert(q < sent_end);
         }
@@ -571,8 +596,8 @@ static void test_points(void)
     const ShineStreamLens lens = shine_stream_lens(&screen);
     unsigned compared = 0, cut_meshes = 0;
     for (unsigned n = 0; n < 150; ++n) {
-        const bool colors = n & 1;
-        const _Alignas(32) uint32_t header[8] = {0x80000000u | (colors ? 0 : 0x20)};
+        const _Alignas(32) uint32_t header[8] = {control_of(n)};
+        const Shading shading = shading_of(header[0]);
         Point views[MESHES][POINTS];
         uint32_t *packet = packets;
         unsigned count = 0;
@@ -586,7 +611,7 @@ static void test_points(void)
                 for (unsigned k = 0; k < 3; ++k)
                     points[m][i][k] = (float)random_in(-0.6, 0.6);
                 views[m][i] = transform(&camera, points[m][i][0], points[m][i][1], points[m][i][2]);
-                table[m][i] = random_shade(colors);
+                table[m][i] = random_shade(shading.colors);
             }
 
             ShinePointsCorner *c = list[m];
@@ -597,8 +622,8 @@ static void test_points(void)
                     const int number = (int)(owner * ROOM + point) - (int)(m * ROOM);
                     *c = (ShinePointsCorner){random_uv(), (i == end ? SHINE_PVR_EOL : SHINE_PVR_VERTEX) |
                                                               ((uint32_t)(16 * number) & 0xffff)};
-                    Corner at = corner_at(views[owner][point], c->uv, table[owner][point], colors);
-                    count = add_corner(uncut, count, last, i, at, colors);
+                    Corner at = corner_at(views[owner][point], c->uv, table[owner][point], shading.colors);
+                    count = add_corner(uncut, count, last, i, at, shading);
                 }
             }
             const ShineStreamRun mesh[3] = {{header, NULL}, {list[m], c}, {NULL, NULL}};
