@@ -152,11 +152,12 @@ static void make_meshes(void)
         for (unsigned i = 0; i < CORNERS; ++i) {
             uint32_t whose = n << 16 | i;
             bool ends = i == CORNERS - 1;
+            int shade = ends ? -4 : 4 * (int)i;
             float *at = mesh->points[i];
             for (unsigned axis = 0; axis < 3; ++axis)
                 at[axis] = (float)(int)random_in(-1000, 1000);
             mesh->corners[i] = (ShineStreamCorner){whose, (int16_t)at[0], (int16_t)at[1],
-                                                   (int16_t)at[2], (int16_t)(ends ? -4 : 4 * i)};
+                                                   (int16_t)at[2], (int16_t)shade};
             mesh->point_corners[i] = point_corner(whose, (int)i, ends);
         }
         const void *first = mesh->is_points ? (void *)mesh->point_corners : mesh->corners;
@@ -463,12 +464,11 @@ static Affine mean(const Affine *a, const Affine *b)
     return middle;
 }
 
-// Cull a square, such as a door, that turns about one of its edges. The eye of
-// the picture between can be in front of it when this tick's eye is behind.
-// Every third square is a shadow on the floor, which its camera flattens.
-static void test_cull(void)
+enum { HALF_SIDE = 30000 }; // of a square, in steps, to fill the grid as a baker would
+
+// Cull a square for both pictures. Returns whether either list has it.
+static bool lists_square(const shz_mat4x4_t *camera, uint64_t key)
 {
-    enum { HALF_SIDE = 30000 }; // in steps, to fill the grid as a baker would
     static const ShineStreamCorner corners[4] = {
         {0, -HALF_SIDE, -HALF_SIDE, 0, 0}, {0, HALF_SIDE, -HALF_SIDE, 0, 4},
         {0, -HALF_SIDE, HALF_SIDE, 0, 8}, {0, HALF_SIDE, HALF_SIDE, 0, -4},
@@ -478,9 +478,25 @@ static void test_cull(void)
     static _Alignas(32) ShineStreamChunk chunk = {
         .corners = corners, .planes = &plane, .clusters = 1, .radius = 1.415f * HALF_SIDE,
     };
+    ShineStreamRun runs[3], cut[3];
+    const ShineStreamChunk *crossing[2];
+    const ShineStreamView view = shine_tick_view(&tick, camera, key);
+    ShineStreamRun *stop = shine_stream_cull(&chunk, 1, &view, runs, crossing);
+    shine_stream_cull_near(crossing, &view, stop - 1, cut);
+    return runs[0].first || cut[0].first;
+}
+
+// Cull a square, such as a door, that turns about one of its edges. The eye of
+// the picture between can be in front of it when this tick's eye is behind.
+// Every third square is a shadow on the floor, which its camera flattens.
+static void test_cull(void)
+{
     // The light goes along (0.3, -1, 0.4), and the floor is 1 below the eye.
     const Affine onto_floor = {{{1, 0, 0}, {0.3, 0, 0.4}, {0, 0, 1}, {0.3, -1, 0.4}}};
     static const double limits[5] = {0, 5, 20, 20, 180}; // of a square's turn, in degrees
+    // In the last of these sizes, a camera's determinant is so small that its
+    // square is 0.
+    static const double sizes[4] = {1, 1, 0.05, 0.0005};
     unsigned only_between = 0, hidden = 0;
     for (unsigned n = 0; n < 20000; ++n) {
         const ShineWorldView last_lens = n % 2 ? random_lens() : screen;
@@ -488,7 +504,7 @@ static void test_cull(void)
             view_from(random_in(-0.2, 0.2), 0, 0, random_in(-3, 3), random_in(-3, 3)),
             view_from(0, 0, random_in(-0.2, 0.2), 0, 0),
         };
-        const double most = limits[n % 5], size = n % 11 < 6 ? 1 : 0.05, far = random_in(0, 20);
+        const double most = limits[n % 5], size = sizes[n % 11 % 4], far = random_in(0, 20);
         Affine turn = view_from(HALF_SIDE, 0, 0, random_in(-most, most), 0);
         turn.c[3][0] += HALF_SIDE;
         Affine world[2] = {random_place(random_in(-far, far), random_in(-far, far), far)};
@@ -508,12 +524,7 @@ static void test_cull(void)
         assert(shine_tick_stream(&tick, &draw, NULL, NULL));
         begin(&views[1], false);
 
-        ShineStreamRun runs[3], cut[3];
-        const ShineStreamChunk *crossing[2];
-        ShineStreamView view = shine_tick_view(&tick, &camera, key);
-        ShineStreamRun *stop = shine_stream_cull(&chunk, 1, &view, runs, crossing);
-        shine_stream_cull_near(crossing, &view, stop - 1, cut);
-        bool is_listed = runs[0].first || cut[0].first;
+        const bool is_listed = lists_square(&camera, key);
         last = through(&last_lens, &last);
         const Affine between = mean(&last, &now);
         bool shows_now = shows(&now, HALF_SIDE), shows_between = shows(&between, HALF_SIDE);
@@ -521,8 +532,31 @@ static void test_cull(void)
         only_between += shows_between && !shows_now;
         hidden += !is_listed;
     }
-    // Without the sides of the screen, only about 6,000 would be hidden.
-    assert(only_between > 200 && hidden > 8000);
+    // Planes alone would hide about 6,000, and the sides of the screen alone about
+    // 8,200.
+    assert(only_between > 200 && hidden > 9500);
+}
+
+// A light straight down and a level camera flatten a shadow. Through a lens of
+// powers of two, nothing is rounded, and the determinant is exactly 0. This tick
+// has the back of the shadow. But its caster turned over and shrank, so the
+// picture between has the front.
+static void test_exactly_flat(void)
+{
+    const ShineWorldView lens = {.scale_x = 512, .scale_y = 512, .cx = 256, .cy = 256,
+                                 .near_z = 0.125f, .width = 512, .height = 512};
+    const Affine ahead = view_from(0, 0, 0, 0, 0);
+    const Affine back = {{{0x1p-19, 0, 0}, {0, 0, 0x1p-19}, {0, 0, 0}, {0, -1, 4}}};
+    Affine front = back;
+    front.c[0][0] *= -3;
+    const shz_mat4x4_t last_camera = rounded(&front), camera = rounded(&back);
+    init();
+    begin_through(&lens, &ahead, false);
+    const ShineTickDraw draw = {.camera = &last_camera, .key = 1, .runs = &nothing};
+    assert(shine_tick_stream(&tick, &draw, NULL, NULL));
+    begin_through(&lens, &ahead, false);
+    assert(!lists_square(&camera, 0));
+    assert(lists_square(&camera, 1));
 }
 
 // A color multiplies the headers of both of a mesh's lists, in copies of them.
@@ -943,6 +977,7 @@ int main(void)
     test_equal_pictures();
     test_margin();
     test_cull();
+    test_exactly_flat();
     test_colors();
     test_shared_matrix();
     test_refused_runs();

@@ -129,6 +129,10 @@ void shine_tick_begin(ShineTick *tick, const ShineWorldView *view,
 // key that the mesh's draw will have. The camera may stretch or shear the grid,
 // or flatten it into a shadow. The result keeps the address of the camera, and
 // one in the tick's memory.
+//
+// Planes hide nothing of a mesh that turns far in a tick, nor of a shadow whose
+// key was in the last one. The list then has the clusters that face away too,
+// and the TA's cull mode hides them.
 ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key);
 
 // Where to write the list of the next draw, if it has up to so many runs, its

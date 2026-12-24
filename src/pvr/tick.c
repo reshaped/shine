@@ -304,12 +304,21 @@ ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camer
     // it, and planes hide clusters from an eye. The eye of the picture between
     // is at 0 in that picture's view. So in this tick's view it is as far from
     // 0 as step moves it.
+    //
+    // If that picture's camera flattens the mesh, its eye has no place. Its w
+    // is 0 then, or what rounding leaves of that.
     shz_vec4_t eye = eye_of(&between);
-    shz_xmtrx_load_4x4(&step);
-    float w = shz_fabsf(eye.w), eye_move = shz_vec3_magnitude(shz_xmtrx_transform_vec4(eye).xyz);
-    if (eye_move < 0.5f * w * shz_vec3_magnitude(camera->col[3].xyz)) {
-        view.max_move = shz_fmaxf(view.max_move, shz_divf(eye_move, w));
-        return view;
+    float w = shz_fabsf(eye.w);
+    if (w > 0x1p-18f * view.stretch * view.stretch * view.stretch) {
+        // Divide by w before any squares. In a small grid, the square of w is
+        // below what a float can hold. shz_divf takes that square.
+        shz_xmtrx_load_4x4(&step);
+        eye = shz_vec4_scale(eye, 1.0f / w);
+        float eye_move = shz_vec3_magnitude(shz_xmtrx_transform_vec4(eye).xyz);
+        if (eye_move < 0.5f * shz_vec3_magnitude(camera->col[3].xyz)) {
+            view.max_move = shz_fmaxf(view.max_move, eye_move);
+            return view;
+        }
     }
 
     // If the eye goes farther, planes hide little, and a max_move that long
