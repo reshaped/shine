@@ -896,6 +896,29 @@ static void test_yuv_after_overflow(void)
     shine_hw_shutdown();
 }
 
+// An upload that times out can stop inside a macroblock. The converter must
+// start over before a texture burst, and before the next frame.
+static void test_yuv_timeout(void)
+{
+    enum { WIDTH = 32, HEIGHT = 16 };
+    _Alignas(32) uint8_t src[WIDTH * HEIGHT * 3 / 2];
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t offset = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
+    uint32_t other = shine_hw_vram_alloc(UPLOAD_BYTES);
+    shine_hw_host_set_auto_progress(false);
+    fill_planes(src, WIDTH, HEIGHT, 1);
+    assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    assert(!shine_hw_dma_faulted());
+    assert(upload_and_verify(other) == UPLOAD_BURST_BYTES);
+    shine_hw_host_set_auto_progress(true);
+    fill_planes(src, WIDTH, HEIGHT, 101);
+    assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+    check_texels(offset, WIDTH, HEIGHT, 101);
+    shine_hw_shutdown();
+}
+
 static void count_move(uint32_t from, uint32_t to, void *arg)
 {
     (void)from;
@@ -2162,6 +2185,7 @@ int main(void)
     test_channel_already_running();
     test_texture_bursts();
     test_yuv_after_overflow();
+    test_yuv_timeout();
     test_stuck_channel(true);
     test_stuck_channel(false);
     test_late_end();

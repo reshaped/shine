@@ -553,11 +553,16 @@ static uint32_t mock_longest_burst;
 static ShineHwCable mock_cable = SHINE_HW_CABLE_VGA;
 // The converter's registers as they reach it: at a read of the control.
 static uint32_t mock_yuv_base, mock_yuv_control;
+static bool mock_yuv_restart; // The base was written since.
+static bool mock_yuv_partial; // The converter waits for the rest of a frame.
 static uint32_t mock_yuv_uploads;
 
 static inline uint32_t pvr_read(uint32_t off)
 {
     if (off == PVR_YUV_CONTROL) {
+        if (mock_yuv_restart)
+            mock_yuv_partial = false;
+        mock_yuv_restart = false;
         mock_yuv_base = mock_pvr[PVR_YUV_BASE >> 2];
         mock_yuv_control = mock_pvr[PVR_YUV_CONTROL >> 2];
     }
@@ -574,6 +579,8 @@ static inline void pvr_write(uint32_t off, uint32_t val)
     }
     mock_write_count++;
     mock_pvr[(off & 0x1fffu) >> 2] = val;
+    if (off == PVR_YUV_BASE)
+        mock_yuv_restart = true;
     if (off == PVR_TA_LIST_INIT && (val & INIT_LISTS))
         mock_pvr[PVR_TA_ISP_CURRENT >> 2] = mock_pvr[PVR_TA_ISP_BASE >> 2];
 }
@@ -690,6 +697,7 @@ static void mock_yuv420(const uint8_t *src, uint32_t bytes)
     uint32_t width = ((mock_yuv_control & 63u) + 1u) * 16u;
     uint8_t *dst = mock_vram64 + mock_yuv_base;
     ++mock_yuv_uploads;
+    mock_yuv_partial = true;
     for (uint32_t i = 0; i < bytes / 384u; ++i, src += 384u) {
         uint32_t x0 = (16u * i) % width;
         uint32_t y0 = (16u * i) / width * 16u;
@@ -771,6 +779,11 @@ static bool hw_dma2_stop(void)
     }
     hw_dma2_ack();
     sb_write(SB_ISTNRM, IRQ_DMA2_END);
+    // The YUV converter may hold part of a macroblock, and no texture burst may
+    // reach the TA before the rest. Writing the base restarts the converter, and
+    // the read waits for that write.
+    pvr_write(PVR_YUV_BASE, 0u);
+    (void)pvr_read(PVR_YUV_CONTROL);
     return true;
 }
 
@@ -4090,8 +4103,9 @@ static void burst_locked(uint32_t offset_64, const uint32_t *wsrc,
     SH4_QACR0 = old_qacr0;
     SH4_QACR1 = old_qacr1;
 #else
-    // A burst during a transfer can make the TA lose some of its data.
-    assert(!mock_dma_running());
+    // A burst during a transfer can make the TA lose some of its data. None may
+    // arrive inside a YUV macroblock either.
+    assert(!mock_dma_running() && !mock_yuv_partial);
     volatile uint32_t *dst = (volatile uint32_t *)vram64_ptr(offset_64);
     for (uint32_t i = 0; i < bytes >> 2; ++i)
         dst[i] = wsrc[i];
@@ -4279,6 +4293,8 @@ void shine_hw_host_reset_mock(void)
     mock_longest_burst = 0u;
     mock_yuv_base = 0u;
     mock_yuv_control = 0u;
+    mock_yuv_restart = false;
+    mock_yuv_partial = false;
     mock_yuv_uploads = 0u;
     mock_cable = SHINE_HW_CABLE_VGA;
 }
@@ -4345,6 +4361,8 @@ void shine_hw_host_fire_irq(uint32_t normal_bits, uint32_t error_bits)
     }
     if (normal_bits & IRQ_DMA2_END)
         mock_dma_end();
+    if (normal_bits & IRQ_YUV_END)
+        mock_yuv_partial = false;
     mock_sb[SB_ISTNRM >> 2] |= normal_bits;
     mock_sb[SB_ISTERR >> 2] |= error_bits;
     shine_hw_isr();
