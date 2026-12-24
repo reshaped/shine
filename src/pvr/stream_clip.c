@@ -519,7 +519,11 @@ void shine_points_project_near(const float *points, size_t stride, size_t count,
     }
 }
 
-enum { ENDS_STRIP = SHINE_PVR_EOL ^ SHINE_PVR_VERTEX }; // in a ShinePointsCorner's control
+static inline bool ends_strip(const ShinePointsCorner *c)
+{
+    // The high half is 0xf000 or 0xe000, so the place below it decides nothing.
+    return c->control >= SHINE_PVR_EOL;
+}
 
 static inline const ShinePointsPlace *place_of(const ShinePointsCorner *c, const void *places)
 {
@@ -532,7 +536,7 @@ static inline Vertex points_corner(const void *corner, const void *places, float
     (void)near_z;
     const ShinePointsCorner *c = corner;
     const ShinePointsPlace *p = place_of(c, places);
-    return (Vertex){p->x, p->y, {p->inverse_z}, p->shade, c->uv, c->control & ENDS_STRIP};
+    return (Vertex){p->x, p->y, {p->inverse_z}, p->shade, c->uv, ends_strip(c)};
 }
 
 // Return the first strip from c on that has a corner too near, or end if none
@@ -544,7 +548,7 @@ find_near(const ShinePointsCorner *c, const ShinePointsCorner *end, const ShineP
     uint32_t signs = 0;
     while (c < end) {
         signs |= shine_f32_bits(place_of(c, places)->inverse_z);
-        if (c++->control & ENDS_STRIP) {
+        if (ends_strip(c++)) {
             if ((int32_t)signs < 0)
                 return strip;
             strip = c;
