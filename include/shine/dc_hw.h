@@ -167,8 +167,10 @@ bool shine_hw_init(const ShineHwConfig *cfg);
 bool shine_hw_reconfigure(const ShineHwConfig *cfg);
 void shine_hw_shutdown(void);
 
-// True if channel 2 failed to stop. Keep its source storage allocated and
-// untouched until shutdown or initialization clears the fault.
+// True if channel 2 failed to stop. It can still read its source, and a YUV
+// upload can still write its texture. Keep both allocated and untouched until
+// shutdown or initialization clears the fault. If a shutdown leaves the fault
+// set, a later one tries again.
 bool shine_hw_dma_faulted(void);
 
 // Supply 32-byte-aligned main RAM while idle. SH-4 accepts P0, P1 or P2 aliases.
@@ -298,9 +300,9 @@ void shine_hw_vram_stats(uint32_t *total_free, uint32_t *largest_block,
 
 // Upload or read back 64-bit Texture VRAM within 8 MiB.
 // Serialize SQ producers with vram_write; avoid SQ uploads inside callbacks.
-// A write bursts only while no scene is open and the TA is idle, from a source
-// aligned to 4 bytes to an offset aligned to 32. Otherwise it goes a word at a
-// time, as do the last bytes short of 32.
+// A write bursts only while no scene is open and the TA and channel 2 are idle,
+// from a source aligned to 4 bytes to an offset aligned to 32. Otherwise it goes
+// a word at a time, as do the last bytes short of 32.
 // A burst masks interrupts for up to 8 KiB at a time. It may prefetch the cache
 // line after the source.
 void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes);
@@ -312,13 +314,14 @@ void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes);
 // 1024. Supply width * height * 2 bytes at an 8-byte-aligned texture offset.
 // Call on the foreground thread with IRQs enabled and list DMA idle.
 // Waits for both channel 2 and the converter, without calling the wait hook.
-// On failure check shine_hw_dma_faulted() before recycling the source.
+// On failure check shine_hw_dma_faulted() before recycling the source or the texture.
 bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
                             uint32_t width, uint32_t height);
 
 // Move a 64-bit VRAM span, or compact movable blocks around pinned VQ pages.
 // Call compact while idle with a non-NULL on_move callback and exclusive
-// allocator ownership. Update only texture handles inside on_move.
+// allocator ownership. Update only texture handles inside on_move. Compact moves
+// nothing during a DMA fault.
 // After compaction, rebuild affected materials and rebind moved stage textures.
 typedef void (*ShineHwVramMoveFn)(uint32_t old_offset_64,
                                   uint32_t new_offset_64, void *user);

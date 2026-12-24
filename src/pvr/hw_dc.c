@@ -197,6 +197,16 @@ enum {
     TA_BANK_RENDERING = 3
 };
 
+// Who has channel 2, and with it the TA's input. The lists have it until their
+// last transfer ends, and a YUV upload until the converter is done too. A
+// transfer that won't stop keeps it until shutdown or initialization can stop it.
+enum {
+    DMA2_FREE = 0,
+    DMA2_LISTS = 1,
+    DMA2_YUV = 2,
+    DMA2_STUCK = 3
+};
+
 typedef struct {
     uint32_t control;
     uint32_t opaque;
@@ -662,6 +672,7 @@ static inline void hw_sq_emit32(uint32_t target_area, const uint32_t words[8])
 {
     (void)target_area;
     (void)words;
+    assert(!mock_dma_running());
     mock_pvr[PVR_TA_ISP_CURRENT >> 2] += 32u;
 }
 static inline void hw_sq_retire(void) {}
@@ -766,7 +777,6 @@ static bool hw_dma2_stop(void)
 static struct {
     bool initialized;
     bool shutting_down;
-    bool dma_fault;
     volatile uint8_t in_callback;
     ShineHwConfig cfg;
     void (*irq_remove)(void *ctx);
@@ -841,8 +851,8 @@ static struct {
     DmaJob dma_q[DMA_QUEUE_CAP];
     volatile uint8_t dma_head;
     volatile uint8_t dma_tail;
-    volatile uint8_t dma_busy;
-    volatile uint32_t yuv_pending;
+    volatile uint8_t dma_owner;
+    volatile uint32_t yuv_pending; // The end interrupts still to come.
     SharedModSpan tm_spans[TM_MAX_SPANS];
     uint8_t tm_span_count;
     uint32_t tm_shared_bytes;
@@ -1247,16 +1257,16 @@ static void reset_list_cursors(void)
 
 static inline bool submission_owns_buffers(void)
 {
-    return g_hw.scene_submitted || g_hw.ta_sealed || g_hw.dma_busy != 0u ||
-           g_hw.texture_render || g_hw.dma_fault;
+    return g_hw.scene_submitted || g_hw.ta_sealed ||
+           g_hw.dma_owner != DMA2_FREE || g_hw.texture_render;
 }
 
 static void abort_ta_and_dma_locked(uint8_t bank)
 {
-    // A timeout does not release the source buffer. Keep the fault latched
-    // if channel 2 could still be reading from it.
+    // A timeout does not release the source buffer. Keep the channel too if it
+    // could still be reading from it.
     if (!hw_dma2_stop()) {
-        g_hw.dma_fault = true;
+        g_hw.dma_owner = DMA2_STUCK;
         g_hw.stats.ta_busy = 0u;
         g_hw.ta_sealed = false;
         g_hw.inflight_ta_bank = -1;
@@ -1271,7 +1281,7 @@ static void abort_ta_and_dma_locked(uint8_t bank)
     g_hw.inflight_ta_bank = -1;
     g_hw.dma_head = 0u;
     g_hw.dma_tail = 0u;
-    g_hw.dma_busy = 0u;
+    g_hw.dma_owner = DMA2_FREE;
     g_hw.ta_bank_state[bank] = TA_BANK_FREE;
 }
 
@@ -1441,7 +1451,7 @@ static void finalize_ta_locked(void)
 // submissions, so also wait for the foreground to seal the scene.
 static bool ta_lists_complete_locked(void)
 {
-    return g_hw.ta_sealed && g_hw.stats.ta_busy && !g_hw.dma_busy &&
+    return g_hw.ta_sealed && g_hw.stats.ta_busy && g_hw.dma_owner == DMA2_FREE &&
            g_hw.stats.lists_sent != 0u &&
            (g_hw.stats.lists_done & g_hw.stats.lists_sent) ==
                g_hw.stats.lists_sent;
@@ -1460,7 +1470,7 @@ static void dma_start_next_locked(void)
 static void dma_enqueue_locked(const uint32_t *src, uint32_t target,
                                uint32_t bytes)
 {
-    if (!bytes || g_hw.dma_fault)
+    if (!bytes)
         return;
     g_hw.stats.dma_bytes += bytes;
     ++g_hw.stats.dma_jobs;
@@ -1469,8 +1479,8 @@ static void dma_enqueue_locked(const uint32_t *src, uint32_t target,
     g_hw.dma_q[tail].target = target;
     g_hw.dma_q[tail].bytes = bytes;
     g_hw.dma_tail = (uint8_t)((tail + 1u) & (DMA_QUEUE_CAP - 1u));
-    if (!g_hw.dma_busy) {
-        g_hw.dma_busy = 1u;
+    if (g_hw.dma_owner == DMA2_FREE) {
+        g_hw.dma_owner = DMA2_LISTS;
         g_hw.dma_start_tcnt = hw_timer_now();
         dma_start_next_locked();
     }
@@ -1480,9 +1490,9 @@ static void dma_step_locked(void)
 {
     if (g_hw.dma_head != g_hw.dma_tail) {
         dma_start_next_locked();
-    } else if (g_hw.dma_busy) {
+    } else {
         g_hw.stats.dma_time = g_hw.dma_start_tcnt - hw_timer_now();
-        g_hw.dma_busy = 0u;
+        g_hw.dma_owner = DMA2_FREE;
     }
 }
 
@@ -1878,9 +1888,10 @@ bool shine_hw_init(const ShineHwConfig *cfg)
         shine_hw_shutdown();
     // The channel's registers can't be set up under a transfer that an earlier
     // owner or a failed stop left running.
-    g_hw.dma_fault = !hw_dma2_stop();
-    if (g_hw.dma_fault)
+    if (!hw_dma2_stop()) {
+        g_hw.dma_owner = DMA2_STUCK;
         return false;
+    }
 
     if (cfg->enable_ocram)
         hw_enable_ocram();
@@ -1987,21 +1998,23 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
         return shine_hw_init(cfg);
     if (!compute_effective_mode(cfg, g_hw.capabilities, NULL, NULL))
         return false;
-    if (shine_hw_scene_open() || g_hw.texture_render || g_hw.dma_fault)
+    if (shine_hw_scene_open() || g_hw.texture_render || shine_hw_dma_faulted())
         return false;
 
     // Drain any in-flight TA / CORE / Ch2 DMA work before altering scanout.
     uint32_t guard = 0;
-    while ((g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy) &&
+    while ((g_hw.stats.ta_busy || g_hw.stats.core_busy ||
+            g_hw.dma_owner != DMA2_FREE) &&
            guard++ < 500000u) {
         hw_invoke_wait_cb();
     }
-    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy)
+    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_owner != DMA2_FREE)
         return false;
 
     uint32_t sr = hw_irq_save();
-    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy ||
-        shine_hw_scene_open() || g_hw.texture_render) {
+    if (g_hw.stats.ta_busy || g_hw.stats.core_busy ||
+        g_hw.dma_owner != DMA2_FREE || shine_hw_scene_open() ||
+        g_hw.texture_render) {
         hw_irq_restore(sr);
         return false;
     }
@@ -2036,7 +2049,6 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
     g_hw.stats.lists_done = 0u;
     g_hw.dma_head = 0u;
     g_hw.dma_tail = 0u;
-    g_hw.dma_busy = 0u;
     g_hw.scene_open = false;
     g_hw.scene_submitted = false;
     g_hw.display_frame_queued = false;
@@ -2053,13 +2065,19 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
 
 bool shine_hw_dma_faulted(void)
 {
-    return g_hw.dma_fault;
+    return g_hw.dma_owner == DMA2_STUCK;
 }
 
 void shine_hw_shutdown(void)
 {
-    if (!g_hw.initialized || g_hw.shutting_down || g_hw.in_callback)
+    if (g_hw.shutting_down || g_hw.in_callback)
         return;
+    if (!g_hw.initialized) {
+        // All that can be left is a transfer that would not stop the last time.
+        if (shine_hw_dma_faulted() && hw_dma2_stop())
+            g_hw.dma_owner = DMA2_FREE;
+        return;
+    }
     uint32_t sr = hw_irq_save();
     g_hw.shutting_down = true;
     g_hw.initialized = false;
@@ -2105,8 +2123,7 @@ void shine_hw_shutdown(void)
     g_hw.stats.lists_done = 0u;
     g_hw.dma_head = 0u;
     g_hw.dma_tail = 0u;
-    g_hw.dma_busy = 0u;
-    g_hw.dma_fault = !dma_quiet;
+    g_hw.dma_owner = dma_quiet ? DMA2_FREE : DMA2_STUCK;
     g_hw.ta_sealed = false;
     g_hw.scene_open = false;
     g_hw.scene_submitted = false;
@@ -2665,7 +2682,7 @@ static void submit_current_lists(void)
 void shine_hw_end_scene(void)
 {
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
-        g_hw.dma_fault)
+        shine_hw_dma_faulted())
         return;
     if (g_hw.scene_submitted)
         return;
@@ -2798,7 +2815,7 @@ void shine_hw_acquire_next_ta(void)
                 list_irqs |= IRQ_TRANS_MOD_END;
             if (g_hw.stats.lists_sent & (1u << SHINE_HW_LIST_PUNCH_POLY))
                 list_irqs |= IRQ_PUNCH_END;
-            if (g_hw.dma_busy)
+            if (g_hw.dma_owner == DMA2_LISTS)
                 list_irqs |= IRQ_DMA2_END;
             shine_hw_host_fire_irq(list_irqs, 0u);
             continue;
@@ -2816,7 +2833,7 @@ void shine_hw_acquire_next_ta(void)
             break;
         }
     }
-    if (g_hw.dma_fault)
+    if (shine_hw_dma_faulted())
         return;
 
     if (wait_for_ta_switch(cur_bank)) {
@@ -3065,12 +3082,12 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
             g_hw.stats.ta_timeouts++;
             abort_ta_and_dma_locked(g_hw.active_ta_bank);
             g_hw.texture_render = false;
-            if (!g_hw.dma_fault) {
+            if (!shine_hw_dma_faulted()) {
                 rearm_active_ta_locked(g_hw.active_ta_bank);
                 try_start_core_locked();
             }
             hw_irq_restore(sr);
-            if (!g_hw.dma_fault) {
+            if (!shine_hw_dma_faulted()) {
                 reset_list_cursors();
                 g_hw.scene_open = false;
                 g_hw.scene_submitted = false;
@@ -3553,9 +3570,9 @@ int32_t shine_hw_isr(void)
     if (status & IRQ_DMA2_END) {
         hw_dma2_ack();
         sb_write(SB_ISTNRM, IRQ_DMA2_END);
-        if (g_hw.yuv_pending) {
+        if (g_hw.dma_owner == DMA2_YUV) {
             g_hw.yuv_pending &= ~IRQ_DMA2_END;
-        } else {
+        } else if (g_hw.dma_owner == DMA2_LISTS) {
             dma_step_locked();
             if (ta_lists_complete_locked())
                 finalize_ta_locked();
@@ -3972,6 +3989,7 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
         return false;
     }
     sb_write(SB_ISTNRM, IRQ_YUV_END | IRQ_DMA2_END);
+    g_hw.dma_owner = DMA2_YUV;
     g_hw.yuv_pending = IRQ_YUV_END | IRQ_DMA2_END;
     // The base restarts the converter. Both writes are posted, and reading the
     // control back waits for them.
@@ -3994,16 +4012,15 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
         if (hw_wait_expired(blank, 30u, tmu, &guard)) {
             sr = hw_irq_save();
             bool done = !g_hw.yuv_pending;
-            if (!done) {
-                if (!hw_dma2_stop())
-                    g_hw.dma_fault = true;
-                sb_write(SB_ISTNRM, IRQ_YUV_END);
-                g_hw.yuv_pending = 0u;
-            }
+            bool stopped = done || hw_dma2_stop();
+            sb_write(SB_ISTNRM, IRQ_YUV_END);
+            g_hw.yuv_pending = 0u;
+            g_hw.dma_owner = stopped ? DMA2_FREE : DMA2_STUCK;
             hw_irq_restore(sr);
             return done;
         }
     }
+    g_hw.dma_owner = DMA2_FREE;
     return true;
 }
 
@@ -4016,8 +4033,9 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
 // overflow the TA may have stopped taking data, so wait for its reset.
 static bool ta_input_is_free_locked(void)
 {
-    return !shine_hw_scene_open() && !g_hw.stats.ta_busy && !g_hw.dma_busy &&
-           !g_hw.texture_render && !g_hw.ta_dirty;
+    return !shine_hw_scene_open() && !g_hw.stats.ta_busy &&
+           g_hw.dma_owner == DMA2_FREE && !g_hw.texture_render &&
+           !g_hw.ta_dirty;
 }
 
 // The offset and size are multiples of 32.
@@ -4071,6 +4089,8 @@ static void burst_locked(uint32_t offset_64, const uint32_t *wsrc,
     SH4_QACR0 = old_qacr0;
     SH4_QACR1 = old_qacr1;
 #else
+    // A burst during a transfer can make the TA lose some of its data.
+    assert(!mock_dma_running());
     volatile uint32_t *dst = (volatile uint32_t *)vram64_ptr(offset_64);
     for (uint32_t i = 0; i < bytes >> 2; ++i)
         dst[i] = wsrc[i];
@@ -4176,8 +4196,9 @@ static bool is_vq_page_offset(uint32_t offset_64)
 void shine_hw_vram_compact(ShineHwVramMoveFn on_move, void *user)
 {
     if (!on_move || !g_hw.vram_ready || g_hw.compacting || g_hw.in_callback ||
-        g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy ||
-        g_hw.scene_open || g_hw.scene_submitted || g_hw.texture_render)
+        g_hw.stats.ta_busy || g_hw.stats.core_busy ||
+        g_hw.dma_owner != DMA2_FREE || g_hw.scene_open ||
+        g_hw.scene_submitted || g_hw.texture_render)
         return;
     g_hw.compacting = true;
 

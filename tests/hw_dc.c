@@ -860,6 +860,90 @@ static void test_texture_bursts(void)
     shine_hw_shutdown();
 }
 
+static void count_move(uint32_t from, uint32_t to, void *arg)
+{
+    (void)from;
+    (void)to;
+    ++*(unsigned *)arg;
+}
+
+// Time out an upload or a scene while channel 2 won't stop. Until shutdown or
+// initialization stops it, nothing else may go to the TA and no texture may move.
+static void test_stuck_channel(bool yuv)
+{
+    enum { WIDTH = 16, HEIGHT = 16 };
+    _Alignas(32) static const uint8_t src[WIDTH * HEIGHT * 3 / 2];
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t gap = shine_hw_vram_alloc(4096u);
+    uint32_t texture = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
+    uint32_t other = shine_hw_vram_alloc(UPLOAD_BYTES);
+    assert(shine_hw_vram_free(gap));
+    unsigned moves = 0u;
+
+    shine_hw_host_set_dma_stuck(true);
+    if (yuv) {
+        assert(!shine_hw_upload_yuv420(texture, src, WIDTH, HEIGHT));
+    } else {
+        shine_hw_set_wait_callback(blank_while_waiting, NULL);
+        shine_hw_begin_scene();
+        shine_hw_mark_opaque_written();
+        shine_hw_end_scene();
+        shine_hw_acquire_next_ta();
+    }
+    for (unsigned shutdowns = 0; shutdowns < 3u; ++shutdowns) {
+        assert(shine_hw_dma_faulted());
+        assert(!shine_hw_upload_yuv420(texture, src, WIDTH, HEIGHT));
+        assert(upload_and_verify(other) == 0u);
+        shine_hw_vram_compact(count_move, &moves);
+        assert(!moves);
+        shine_hw_begin_scene();
+        shine_hw_close_opaque();
+        shine_hw_end_scene();
+        shine_hw_shutdown();
+    }
+    assert(!shine_hw_init(&cfg) && shine_hw_dma_faulted());
+
+    shine_hw_host_set_dma_stuck(false);
+    shine_hw_shutdown();
+    assert(!shine_hw_dma_faulted());
+    assert(shine_hw_init(&cfg));
+    gap = shine_hw_vram_alloc(4096u);
+    texture = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
+    assert(upload_and_verify(gap) == UPLOAD_BURST_BYTES);
+    assert(shine_hw_vram_free(gap));
+    shine_hw_vram_compact(count_move, &moves);
+    assert(moves == 1u);
+    shine_hw_host_set_auto_progress(true);
+    assert(shine_hw_upload_yuv420(gap, src, WIDTH, HEIGHT));
+    shine_hw_shutdown();
+}
+
+// A transfer can end after the driver gave up on it. The lists that waited behind
+// it belong to a lost scene, so they must not follow.
+static void test_late_end(void)
+{
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    shine_hw_host_set_dma_stuck(true);
+    shine_hw_set_wait_callback(blank_while_waiting, NULL);
+    shine_hw_begin_scene();
+    shine_hw_mark_opaque_written();
+    shine_hw_end_scene();
+    shine_hw_acquire_next_ta();
+    assert(shine_hw_dma_faulted());
+    uint32_t cursor = shine_hw_host_read_pvr(0x138u);
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
+    assert(shine_hw_host_read_pvr(0x138u) == cursor);
+    assert(shine_hw_dma_faulted());
+    shine_hw_shutdown();
+    assert(!shine_hw_dma_faulted());
+}
+
 // Writes of any alignment and size leave the bytes around them alone.
 static void test_unaligned_texture_writes(void)
 {
@@ -2041,6 +2125,9 @@ int main(void)
     test_yuv_setup();
     test_channel_already_running();
     test_texture_bursts();
+    test_stuck_channel(true);
+    test_stuck_channel(false);
+    test_late_end();
     test_unaligned_texture_writes();
     test_loop_without_flip();
     test_hung_render_recovery();
