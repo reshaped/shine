@@ -715,6 +715,14 @@ static void hw_dma2_init(void)
     hw_sq_point_at_ta();
 }
 
+// SB_C2DST reads 1 from a transfer's start until it has ended or stopped. Until
+// then no other register of channel 2 may be written.
+static inline bool hw_dma2_idle(void)
+{
+    return (sb_read(SB_C2DST) & 1u) == 0u;
+}
+
+// Call only while the channel is idle.
 static void hw_dma2_kick(const uint32_t *src, uint32_t target, uint32_t bytes)
 {
     (void)dmac_read(DMAC_CHCR2);
@@ -734,12 +742,10 @@ static void hw_dma2_ack(void)
     dmac_write(DMAC_CHCR2, ctrl & ~(CHCR2_ENABLE | CHCR2_ENDED));
 }
 
-// SB_C2DST reads 1 from a transfer's start until it has ended or stopped. Until
-// then no other register of channel 2 may be written.
 static bool hw_dma2_stop(void)
 {
     sb_write(SB_C2DST, 0u);
-    for (uint32_t guard = 0u; sb_read(SB_C2DST) & 1u; ++guard) {
+    for (uint32_t guard = 0u; !hw_dma2_idle(); ++guard) {
         if (guard == 65536u)
             return false;
     }
@@ -1432,6 +1438,16 @@ static bool ta_lists_complete_locked(void)
                g_hw.stats.lists_sent;
 }
 
+static void dma_start_next_locked(void)
+{
+    // Anything still running ends with an interrupt, which tries again.
+    if (!hw_dma2_idle())
+        return;
+    const DmaJob *job = &g_hw.dma_q[g_hw.dma_head];
+    g_hw.dma_head = (uint8_t)((g_hw.dma_head + 1u) & (DMA_QUEUE_CAP - 1u));
+    hw_dma2_kick(job->src, job->target, job->bytes);
+}
+
 static void dma_enqueue_locked(const uint32_t *src, uint32_t target,
                                uint32_t bytes)
 {
@@ -1447,20 +1463,14 @@ static void dma_enqueue_locked(const uint32_t *src, uint32_t target,
     if (!g_hw.dma_busy) {
         g_hw.dma_busy = 1u;
         g_hw.dma_start_tcnt = hw_timer_now();
-        uint8_t head = g_hw.dma_head;
-        g_hw.dma_head = (uint8_t)((head + 1u) & (DMA_QUEUE_CAP - 1u));
-        hw_dma2_kick(g_hw.dma_q[head].src, g_hw.dma_q[head].target,
-                     g_hw.dma_q[head].bytes);
+        dma_start_next_locked();
     }
 }
 
 static void dma_step_locked(void)
 {
     if (g_hw.dma_head != g_hw.dma_tail) {
-        uint8_t head = g_hw.dma_head;
-        g_hw.dma_head = (uint8_t)((head + 1u) & (DMA_QUEUE_CAP - 1u));
-        hw_dma2_kick(g_hw.dma_q[head].src, g_hw.dma_q[head].target,
-                     g_hw.dma_q[head].bytes);
+        dma_start_next_locked();
     } else if (g_hw.dma_busy) {
         g_hw.stats.dma_time = g_hw.dma_start_tcnt - hw_timer_now();
         g_hw.dma_busy = 0u;
@@ -1857,8 +1867,10 @@ bool shine_hw_init(const ShineHwConfig *cfg)
 
     if (g_hw.initialized)
         shine_hw_shutdown();
-    // Reinitialization clears the driver state, including the fault latch.
-    if (g_hw.dma_fault && !hw_dma2_stop())
+    // The channel's registers can't be set up under a transfer that an earlier
+    // owner or a failed stop left running.
+    g_hw.dma_fault = !hw_dma2_stop();
+    if (g_hw.dma_fault)
         return false;
 
     if (cfg->enable_ocram)
@@ -3946,6 +3958,10 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     // transfer out of the list queue and its picture statistics.
     hw_sq_retire();
     uint32_t sr = hw_irq_save();
+    if (!hw_dma2_idle()) {
+        hw_irq_restore(sr);
+        return false;
+    }
     sb_write(SB_ISTNRM, IRQ_YUV_END | IRQ_DMA2_END);
     g_hw.yuv_pending = IRQ_YUV_END | IRQ_DMA2_END;
     pvr_write(PVR_YUV_CONTROL, ((rows - 1u) << 8) | (cols - 1u));
@@ -4232,6 +4248,11 @@ void shine_hw_host_reset_mock(void)
 void shine_hw_host_set_dma_stuck(bool stuck)
 {
     mock_dma_stuck = stuck;
+}
+
+void shine_hw_host_start_dma(void)
+{
+    mock_sb[SB_C2DST >> 2] = 1u;
 }
 
 void shine_hw_host_set_auto_progress(bool enable)

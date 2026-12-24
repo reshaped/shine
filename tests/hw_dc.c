@@ -714,6 +714,53 @@ static void test_render_end_callback(void)
     shine_hw_shutdown();
 }
 
+// Leave channel 2 running a transfer that the driver didn't start. Not in a header.
+void shine_hw_host_start_dma(void);
+
+// Holly allows one transfer at a time, and no change to channel 2 during it.
+static void test_channel_already_running(void)
+{
+    enum { BLOCK_BYTES = 384 };
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    ShineHwConfig cfg = default_vga_cfg();
+    shine_hw_host_start_dma();
+    shine_hw_host_set_dma_stuck(true);
+    assert(!shine_hw_init(&cfg) && shine_hw_dma_faulted());
+    shine_hw_host_set_dma_stuck(false);
+    assert(shine_hw_init(&cfg) && !shine_hw_dma_faulted());
+
+    // An upload is refused before it touches the converter.
+    uint32_t offset = shine_hw_vram_alloc(16u * 16u * 2u);
+    memset(align32_buf, 0, BLOCK_BYTES);
+    shine_hw_host_start_dma();
+    take_trace();
+    assert(!shine_hw_upload_yuv420(offset, align32_buf, 16u, 16u));
+    take_trace();
+    assert(!trace_count && !shine_hw_dma_faulted());
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
+
+    // Lists wait for the end interrupt, then go out in turn.
+    shine_hw_begin_scene();
+    shine_hw_mark_opaque_written();
+    shine_hw_close_opaque();
+    shine_hw_host_start_dma();
+    shine_hw_end_scene();
+    uint32_t before = shine_hw_host_read_pvr(0x138u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END | IRQ_DMA_END, 0u);
+    assert(shine_hw_host_read_pvr(0x138u) - before == 64u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
+    assert(shine_hw_host_read_pvr(0x138u) - before == 4u * 64u);
+    shine_hw_host_fire_irq(IRQ_PUNCH_END | IRQ_DMA_END, 0u);
+    assert(!shine_hw_stats()->ta_busy && shine_hw_stats()->core_busy);
+    shine_hw_acquire_next_ta();
+    shine_hw_host_set_auto_progress(true);
+    assert(shine_hw_upload_yuv420(offset, align32_buf, 16u, 16u));
+    shine_hw_shutdown();
+}
+
 // Bytes that vram_write has burst since shine_hw_host_reset_mock, and the most
 // of them that went without a chance for interrupts. No header has these two.
 uint32_t shine_hw_host_burst_bytes(void);
@@ -1954,6 +2001,7 @@ int main(void)
     test_second_render_waits_for_flip();
     test_kos_start_and_ta_switch();
     test_render_end_callback();
+    test_channel_already_running();
     test_texture_bursts();
     test_unaligned_texture_writes();
     test_loop_without_flip();
