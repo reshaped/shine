@@ -23,9 +23,9 @@ extern "C" {
 // it against the view. The header's cull mode hides the triangles that face
 // away.
 //
-// The loops prefetch up to 96 bytes past the end of what they read. That does
-// no harm, and it pays when the next mesh's points, normals or corners lie
-// there.
+// The loops prefetch up to 96 bytes past the end of what they read. That pays
+// when the next mesh's points, normals or corners lie there. As in stream.h, no
+// DMA may be writing there.
 
 // A corner of a strip, 8-byte aligned. The high half of control is 0xf000 if
 // the corner ends its strip, and 0xe000 if not, as in the TA's control word. The
@@ -33,8 +33,9 @@ extern "C" {
 // -2,048 to 2,047, counts from the first point of the corner's own mesh. So it
 // is below 0 for a point of a mesh before that one.
 //
-// A list of runs is as in stream.h, but has these corners. A run of them has one
-// corner or more.
+// A list of runs is as in stream.h, but has these corners. Its headers are of the
+// same kinds, with any cull mode. A run has one corner or more. If a point of the
+// body may be too near, the run ends where a strip does.
 typedef struct {
     uint32_t uv; // shine_uv16_pack
     uint32_t control;

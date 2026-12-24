@@ -84,8 +84,8 @@ size_t shine_points_project(const float *points, size_t stride, const void *shad
 void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places);
 
 // Write a list as shine_stream_send does, but cut its triangles at the near
-// plane. The list starts with a header. A triangle sends up to 4 packets, so a
-// strip of n corners sends up to 4 * (n - 2).
+// plane. The list starts with a header, and its runs are of whole strips. A
+// triangle sends up to 4 packets, so a strip of n corners sends up to 4 * (n - 2).
 //
 // near_z is the lens's, and above 0. XMTRX can also be the sum of the two that
 // shine_stream_camera sets for two cameras, to draw the picture halfway between
@@ -94,7 +94,7 @@ void *shine_stream_send_near(const ShineStreamRun *runs, void *sq, const void *s
                              float near_z);
 
 // Cut a mesh of points.h at the near plane. Here too the list starts with a
-// header, and a strip sends as many packets.
+// header, its runs are of whole strips, and a strip sends as many packets.
 //
 // shine_points_project returns how many points are too near. If there are any,
 // pass the same points, places and near_z to shine_points_project_near before

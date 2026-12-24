@@ -116,7 +116,8 @@ static __attribute__((noinline)) void sort_strips(const ShineStreamCorner *first
 {
     uint32_t left = 0, right = 0, top = 0, bottom = 0, near = 0, a, b, shade_0, shade_8;
     const void *c = &first->x, *ahead = first + 3;
-    // Up to two corners past the end load too, which does no harm.
+    // Up to 20 bytes past the end load too, as stream.h says. That does no harm,
+    // and a test for the end would take longer.
     __asm__ volatile("mov.w @%[c]+, %[a]\n\t"
             "fldi1 fr11\n\t"
             "mov.w @%[c]+, %[b]\n\t"

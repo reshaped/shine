@@ -26,7 +26,13 @@ extern "C" {
 // Meshes that touch need the same grid, or a seam shows between them.
 //
 // Cull once a tick and send once a picture. A list of runs holds addresses,
-// not projected points, so the camera may move between the two.
+// not projected points, so the camera may move between the two. The headers and
+// corners must stay as they are until the last send.
+//
+// The loops prefetch up to 96 bytes past the end of what they read, and
+// shine_stream_cull_near loads up to 20 bytes past a chunk's last corner. That
+// has to be memory, but it doesn't matter what it holds. No DMA may be writing
+// to it, for the cache would keep the old bytes.
 
 // shade is 4 times the number of the corner's shade, which is its byte offset
 // from shade 0 of a table. A number below 0 ends the strip, so a table has
@@ -56,7 +62,7 @@ typedef struct {
 // plane whose d is too low hides too much.
 typedef struct {
     float x, y, z;
-    float d; // its low 8 bits are the cluster's number of corners
+    float d; // its low 8 bits are the cluster's number of corners, 3 to 255
 } ShineStreamPlane;
 
 // The first triangle of a strip is clockwise from the side that shows. A
@@ -68,7 +74,11 @@ typedef struct {
 // are hidden by the header's mode as well, so the wrong one hides what shows. A
 // camera that flattens the grid can have either.
 //
-// The header also asks for 16-bit UVs and no offset color.
+// The header is one of 32 bytes, for one volume, with 16-bit UVs and no offset
+// color. Its color type is 0 if the shades are packed ARGB. If they are
+// intensities, it is 2, and the header has their face color. Type 3 won't do. It
+// takes the face color of the header before, which may be hidden or in another
+// list.
 typedef struct {
     uint32_t header[8];               // 32-byte aligned
     const ShineStreamCorner *corners; // of every cluster, in order
@@ -78,8 +88,8 @@ typedef struct {
     uint32_t unused;                  // by the library. The program may use it
 } ShineStreamChunk;
 
-// The corners from first up to end, two or more. If end is null, first is a
-// 32-byte header instead. If both are null, the list ends.
+// The corners from first up to end, in whole strips. If end is null, first is a
+// header of 32 bytes instead, 8-byte aligned. If both are null, the list ends.
 typedef struct {
     const void *first, *end;
 } ShineStreamRun;
