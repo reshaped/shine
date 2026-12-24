@@ -819,6 +819,52 @@ static void test_rounding_when_cut(void)
     }
 }
 
+// An edge can run so close along the plane that 1 / z can't tell where the two
+// meet. The cut can then be many pixels from there, but it must still be a point
+// of the edge. Its place and UV must fit its shade, and the edge must be as good
+// as on the plane there.
+static void test_edge_along_plane(void)
+{
+    static const _Alignas(32) uint32_t header[8] = {SHINE_PCW_POLY | INTENSITY | SHINE_PCW_GOURAUD};
+    static const _Alignas(8) ShinePointsCorner strip[3] = {
+        {0, 0xe0000000u}, {0x3f800000u, 0xe0000010u}, {0x3f800000u, 0xf0000020u}, // u is 0, 1 and 1
+    };
+    static const float shade[3] = {0, 1, 1};
+    const ShineStreamRun list[3] = {{header, NULL}, {strip, strip + 3}, {NULL, NULL}};
+    const shz_mat4x4_t camera = {.elem2D = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}};
+    const ShineStreamLens lens = shine_stream_lens(&screen);
+    double farthest = 0;
+    for (unsigned n = 0; n < 5000; ++n) {
+        static _Alignas(32) ShinePointsPlace places[4];
+        float at[3][3];
+        for (unsigned i = 0; i < 3; ++i) {
+            const double past_by = NEAR_Z * pow(2, random_in(-23, -1));
+            at[i][0] = (float)random_in(-0.06, 0.06), at[i][1] = (float)random_in(-0.04, 0.04);
+            at[i][2] = (float)(i == 0 ? NEAR_Z + past_by : NEAR_Z - past_by);
+        }
+        shine_stream_camera(&camera, &lens);
+        assert(shine_points_project(at[0], sizeof(at[0]), shade, 3, places, NEAR_Z) == 2);
+        shine_points_project_near(at[0], sizeof(at[0]), 3, places, NEAR_Z);
+        assert(shine_points_send_near(list, packets, places, NEAR_Z) == packets + 8 * 4);
+        for (unsigned i = 1; i < 3; ++i) {
+            const uint32_t *p = packets + 8 * (1 + i);
+            const double t = shine_bits_f32(p[6]);
+            double on[3];
+            for (unsigned k = 0; k < 3; ++k)
+                on[k] = at[0][k] + t * ((double)at[i][k] - at[0][k]);
+            const double x = screen.cx + screen.scale_x * on[0] / on[2], y = screen.cy + screen.scale_y * on[1] / on[2];
+            assert(fabs(on[2] / NEAR_Z - 1) < 1e-6);
+            assert(hypot(shine_bits_f32(p[1]) - x, shine_bits_f32(p[2]) - y) < 0.01);
+            assert(fabs(shine_bits_f32(p[4] & 0xffff0000u) - t) < 1.0 / 256);
+
+            const double exact = ((double)at[0][2] - NEAR_Z) / ((double)at[0][2] - at[i][2]);
+            const double off = (exact - t) * ((double)at[i][0] - at[0][0]);
+            farthest = fmax(farthest, fabs(off) / NEAR_Z * screen.scale_x);
+        }
+    }
+    assert(farthest > 1);
+}
+
 static void test_empty_lists(void)
 {
     const ShineStreamChunk *const crossing[1] = {NULL};
@@ -844,6 +890,7 @@ int main(void)
     test_on_plane();
     test_rounding_when_sorted();
     test_rounding_when_cut();
+    test_edge_along_plane();
     test_empty_lists();
     return 0;
 }

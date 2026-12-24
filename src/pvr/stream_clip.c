@@ -375,7 +375,8 @@ static inline uint32_t mix_halves(uint32_t a, uint32_t b, float t)
 static void put_cut(Output *out, uint32_t control, const Vertex *past, const Vertex *near)
 {
     // Measure how far each end is from the plane in units of past's z. Rounding
-    // can put past just short of the plane, so drop the sign.
+    // can put past just short of the plane, so drop the sign. If near is as close
+    // as that too, so is the whole edge, and any point of it will do for the cut.
     float past_part = shz_fabsf(1.0f - out->near_z * past->inverse_z);
     float near_part = -near->past_by * past->inverse_z;
     float inverse_whole = shz_invf_fsrra(past_part + near_part);
