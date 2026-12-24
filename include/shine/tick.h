@@ -177,8 +177,50 @@ uint32_t *shine_tick_packets(ShineTick *tick, ShineHwList list, size_t count);
 // place in each list where its next packet goes, from shine_hw_list_cursor.
 // This moves it past the packets that it writes, for shine_hw_list_commit. A
 // list without records needs no cursor. The caller owns both store queues.
+//
+// Commit only a cursor that moved. The driver gives an empty opaque list the
+// header that the TA needs, but not once that list has been committed.
 void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
                      uint32_t *cursors[SHINE_HW_LIST_COUNT]);
+
+// A whole tick, with a mesh of stream.h, and a mesh of points.h in two lists:
+//
+//     shine_tick_begin(&tick, &view, &world_to_view, is_cut);
+//
+//     // If nothing of the mesh shows, both lists are empty. Record it all the
+//     // same, so that the next tick knows where it was.
+//     ShineStreamView seen = shine_tick_view(&tick, &camera, key);
+//     ShineStreamRun *runs = shine_tick_runs(&tick, shine_stream_room(chunks, count));
+//     if (runs) {
+//         ShineStreamRun *stop = shine_stream_cull(chunks, count, &seen, runs, crossing);
+//         size_t near = shine_stream_near_room(crossing); // cut has room for as many
+//         if (shine_tick_runs(&tick, (size_t)(stop - runs) + near)) { // still at runs
+//             shine_stream_cull_near(crossing, &seen, stop - 1, cut);
+//             ShineTickDraw mesh = {.camera = &camera, .key = key, .runs = runs};
+//             shine_tick_stream(&tick, &mesh, cut, shades);
+//         }
+//     }
+//
+//     ShineTickDraw body = {.camera = &body_camera, .key = body_key, .runs = solid};
+//     ShineTickPoints points = {.points = body_points, .shades = body_shades, .places = places,
+//                               .stride = 12, .count = body_count};
+//     shine_tick_points(&tick, &body, &points);
+//     body = (ShineTickDraw){.runs = glass, .list = SHINE_HW_LIST_TRANS_POLY};
+//     points.count = 0;
+//     shine_tick_points(&tick, &body, &points);
+//
+//     for (int picture = SHINE_TICK_BETWEEN; picture <= SHINE_TICK_FINAL; ++picture) {
+//         shine_hw_begin_scene();
+//         uint32_t *starts[SHINE_HW_LIST_COUNT], *cursors[SHINE_HW_LIST_COUNT];
+//         for (int i = 0; i < SHINE_HW_LIST_COUNT; ++i)
+//             starts[i] = cursors[i] = shine_hw_list_cursor(i);
+//         shine_tick_send(&tick, picture, cursors);
+//         for (int i = 0; i < SHINE_HW_LIST_COUNT; ++i)
+//             if (cursors[i] != starts[i])
+//                 shine_hw_list_commit(i, cursors[i]);
+//         shine_hw_end_scene();
+//         shine_hw_flip(NULL, NULL, NULL);
+//     }
 
 #ifdef __cplusplus
 }
