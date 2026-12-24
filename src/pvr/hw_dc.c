@@ -3984,7 +3984,8 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     // transfer out of the list queue and its picture statistics.
     hw_sq_retire();
     uint32_t sr = hw_irq_save();
-    if (!hw_dma2_idle()) {
+    // As with a burst, wait for the TA's reset after an overflow.
+    if (g_hw.ta_dirty || !hw_dma2_idle()) {
         hw_irq_restore(sr);
         return false;
     }

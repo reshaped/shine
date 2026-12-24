@@ -860,6 +860,42 @@ static void test_texture_bursts(void)
     shine_hw_shutdown();
 }
 
+// An open scene can take an upload until it overflows. Then one of three calls
+// has to reset the TA first.
+static void test_yuv_after_overflow(void)
+{
+    enum { WIDTH = 32, HEIGHT = 16 };
+    _Alignas(32) uint8_t src[WIDTH * HEIGHT * 3 / 2];
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t offset = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
+    uint32_t target = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
+    for (unsigned reset = 0; reset < 3u; ++reset) {
+        shine_hw_begin_scene();
+        shine_hw_mark_opaque_written();
+        fill_planes(src, WIDTH, HEIGHT, 1);
+        assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+        shine_hw_host_fire_irq(0u, ERR_PARAM_OVERFLOW);
+        fill_planes(src, WIDTH, HEIGHT, 101);
+        assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+        assert(!shine_hw_dma_faulted());
+        check_texels(offset, WIDTH, HEIGHT, 1);
+        if (reset == 0u) {
+            shine_hw_end_scene();
+            shine_hw_acquire_next_ta();
+        } else if (reset == 1u) {
+            assert(shine_hw_discard_scene());
+        } else {
+            assert(!shine_hw_render_to_texture(target, WIDTH, HEIGHT,
+                                               SHINE_HW_TEX_RGB565, false));
+        }
+        assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
+        check_texels(offset, WIDTH, HEIGHT, 101);
+    }
+    shine_hw_shutdown();
+}
+
 static void count_move(uint32_t from, uint32_t to, void *arg)
 {
     (void)from;
@@ -2125,6 +2161,7 @@ int main(void)
     test_yuv_setup();
     test_channel_already_running();
     test_texture_bursts();
+    test_yuv_after_overflow();
     test_stuck_channel(true);
     test_stuck_channel(false);
     test_late_end();

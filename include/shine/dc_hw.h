@@ -314,6 +314,8 @@ void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes);
 // 1024. Supply width * height * 2 bytes at an 8-byte-aligned texture offset.
 // Call on the foreground thread with IRQs enabled and list DMA idle.
 // Waits for both channel 2 and the converter, without calling the wait hook.
+// Fails from a TA overflow until acquire_next_ta, discard_scene or
+// render_to_texture resets the TA.
 // On failure check shine_hw_dma_faulted() before recycling the source or the texture.
 bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
                             uint32_t width, uint32_t height);
