@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <shine/dc_hw.h>
+#include <shine/pvr/sq.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -1034,6 +1035,25 @@ static void test_late_end(void)
     assert(shine_hw_dma_faulted());
     shine_hw_shutdown();
     assert(!shine_hw_dma_faulted());
+}
+
+// A copy of slots takes words at any multiple of 4 bytes, and writes nothing else.
+static void test_copied_slots(void)
+{
+    enum { MOST = 5, WORDS = 8 * MOST };
+    _Alignas(32) uint32_t words[WORDS + 7], slots[WORDS + 8], untouched[8];
+    for (uint32_t i = 0; i < WORDS + 7; ++i)
+        words[i] = i + 1u;
+    memset(untouched, 0xee, sizeof(untouched));
+    for (uint32_t count = 0; count <= MOST; ++count) {
+        for (unsigned from = 0; from < 8u; ++from) {
+            memset(slots, 0xee, sizeof(slots));
+            uint32_t *end = shine_sq_emit_slots(slots, words + from, count);
+            assert(end == slots + 8u * count);
+            assert(!memcmp(slots, words + from, 32u * count));
+            assert(!memcmp(end, untouched, sizeof(untouched)));
+        }
+    }
 }
 
 // Writes of any alignment and size leave the bytes around them alone.
@@ -2224,6 +2244,7 @@ int main(void)
     test_stuck_channel(true);
     test_stuck_channel(false);
     test_late_end();
+    test_copied_slots();
     test_unaligned_texture_writes();
     test_loop_without_flip();
     test_hung_render_recovery();

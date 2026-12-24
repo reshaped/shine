@@ -4063,44 +4063,7 @@ static void burst_locked(uint32_t offset_64, const uint32_t *wsrc,
     uint32_t old_qacr1 = SH4_QACR1;
     ShineSqStream stream;
     shine_sq_bind(&stream, (void *)(uintptr_t)(TA_TEX64_INPUT + offset_64), false);
-    uint32_t *sq = shine_sq_prepare(&stream);
-    if (!((uintptr_t)wsrc & 7u)) {
-        uint32_t blks = bytes >> 5;
-        // One block ahead of the loads, so the last prefetch is past the source.
-        const uint32_t *pref_src = wsrc + 8;
-        uint32_t *dst = sq - 8;
-        __asm__ volatile(
-            "pref   @%[s]\n\t"
-            "fschg\n"
-            "1:\n\t"
-            "fmov.d @%[s]+, dr0\n\t"
-            "add    #64, %[d]\n\t"
-            "fmov.d @%[s]+, dr2\n\t"
-            "dt     %[n]\n\t"
-            "fmov.d @%[s]+, dr4\n\t"
-            "fmov.d @%[s]+, dr6\n\t"
-            "pref   @%[p]\n\t"
-            "add    #32, %[p]\n\t"
-            "fmov.d dr6, @-%[d]\n\t"
-            "fmov.d dr4, @-%[d]\n\t"
-            "fmov.d dr2, @-%[d]\n\t"
-            "fmov.d dr0, @-%[d]\n\t"
-            "bf.s   1b\n\t"
-            "pref   @%[d]\n\t"
-            "fschg"
-            : [d] "+&r"(dst), [s] "+&r"(wsrc),
-              [p] "+&r"(pref_src), [n] "+&r"(blks),
-              "=m"(*(uint8_t (*)[])sq)
-            : "m"(*(const uint8_t (*)[])wsrc)
-            : "t", "fr0", "fr1", "fr2", "fr3",
-              "fr4", "fr5", "fr6", "fr7");
-    } else {
-        for (uint32_t off = 0; off < bytes; off += 32u, wsrc += 8) {
-            if (off + 64u < bytes)
-                SHZ_PREFETCH(wsrc + 16);
-            sq = shine_sq_emit_words(sq, wsrc);
-        }
-    }
+    (void)shine_sq_emit_slots(shine_sq_prepare(&stream), wsrc, bytes >> 5);
     shine_sq_wait();
     SH4_QACR0 = old_qacr0;
     SH4_QACR1 = old_qacr1;

@@ -572,16 +572,6 @@ static void load_matrix(const State *state, const Record *r, ShineTickPicture pi
         shz_xmtrx_load_apply_4x4(&state->to_between, r->matrix);
 }
 
-static uint32_t *send_packets(const Record *r, uint32_t *sq)
-{
-    const uint32_t *packet = r->packets;
-    for (unsigned left = r->count; left; --left, packet += PACKET / 4) {
-        SHZ_PREFETCH(packet + 2 * PACKET / 4);
-        sq = shine_sq_emit_words(sq, packet);
-    }
-    return sq;
-}
-
 static uint32_t *send_stream(const Record *r, uint32_t *sq, float near_z)
 {
     sq = shine_stream_send(r->runs, sq, r->shades);
@@ -632,7 +622,8 @@ void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
         for (; r >= state->records && r->list == list; --r) {
             SHZ_PREFETCH(r - 1);
             if (r->kind == PACKETS) {
-                sq = send_packets(r, sq);
+                const uint32_t *packets = __builtin_assume_aligned(r->packets, LINE);
+                sq = shine_sq_emit_slots(sq, packets, r->count);
                 continue;
             }
             // A send keeps all of XMTRX that the next one needs, so a matrix

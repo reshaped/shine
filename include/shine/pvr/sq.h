@@ -219,6 +219,88 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_words(uint32_t *sq, const uint32_t *word
 #endif
 }
 
+// Copy 8 * count disjoint 4-byte-aligned words into count slots. count may be 0.
+// It never loads or prefetches a cache line past the words.
+SHINE_SQ_INLINE uint32_t *shine_sq_emit_slots(uint32_t *sq, const uint32_t *words,
+                                              uint32_t count)
+{
+    uint32_t *out = (uint32_t *)__builtin_assume_aligned(sq, 32);
+#ifdef __sh__
+    if (!count)
+        return out;
+    // The stores predecrement p from a slot's end to its start. PREF then sends the
+    // slot.
+    uint32_t *p = out + SHINE_SQ_SLOT_WORDS;
+    // The next slot's words can straddle two cache lines. If they do, this slot's
+    // loads bring in the first, so prefetch the line of the next slot's last word.
+    const uint32_t *ahead = words + SHINE_SQ_SLOT_WORDS - 1;
+    // On its last pass each loop's DT sets T. That skips the prefetch and ends the
+    // loop, so nothing between DT and BF/S may write T.
+    //
+    // FMOV moves a pair only at a multiple of 8 bytes.
+    if (!((uintptr_t)words & 7u)) {
+        __asm__ volatile(
+            "fschg\n"
+            "1:\n\t"
+            "fmov.d @%[s]+, dr0\n\t"
+            "dt     %[n]\n\t"
+            "fmov.d @%[s]+, dr2\n\t"
+            "add    #32, %[ahead]\n\t"
+            "fmov.d @%[s]+, dr4\n\t"
+            "fmov.d @%[s]+, dr6\n\t"
+            "fmov.d dr6, @-%[p]\n\t"
+            "fmov.d dr4, @-%[p]\n\t"
+            "fmov.d dr2, @-%[p]\n\t"
+            "fmov.d dr0, @-%[p]\n\t"
+            "bt     2f\n\t"
+            "pref   @%[ahead]\n"
+            "2:\n\t"
+            "pref   @%[p]\n\t"
+            "bf/s   1b\n\t"
+            " add   #64, %[p]\n\t"
+            "fschg"
+            : [p] "+&r"(p), [s] "+&r"(words), [ahead] "+&r"(ahead), [n] "+&r"(count),
+              "=m"(*(uint32_t (*)[])out)
+            : "m"(*(const uint32_t (*)[])words)
+            : "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "t");
+    } else {
+        __asm__ volatile(
+            "1:\n\t"
+            "fmov.s @%[s]+, fr0\n\t"
+            "dt     %[n]\n\t"
+            "fmov.s @%[s]+, fr1\n\t"
+            "add    #32, %[ahead]\n\t"
+            "fmov.s @%[s]+, fr2\n\t"
+            "fmov.s @%[s]+, fr3\n\t"
+            "fmov.s @%[s]+, fr4\n\t"
+            "fmov.s @%[s]+, fr5\n\t"
+            "fmov.s @%[s]+, fr6\n\t"
+            "fmov.s @%[s]+, fr7\n\t"
+            "fschg\n\t"
+            "fmov.d dr6, @-%[p]\n\t"
+            "fmov.d dr4, @-%[p]\n\t"
+            "fmov.d dr2, @-%[p]\n\t"
+            "fmov.d dr0, @-%[p]\n\t"
+            "fschg\n\t"
+            "bt     2f\n\t"
+            "pref   @%[ahead]\n"
+            "2:\n\t"
+            "pref   @%[p]\n\t"
+            "bf/s   1b\n\t"
+            " add   #64, %[p]"
+            : [p] "+&r"(p), [s] "+&r"(words), [ahead] "+&r"(ahead), [n] "+&r"(count),
+              "=m"(*(uint32_t (*)[])out)
+            : "m"(*(const uint32_t (*)[])words)
+            : "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "t");
+    }
+    return p - SHINE_SQ_SLOT_WORDS;
+#else
+    for (; count; --count, words += SHINE_SQ_SLOT_WORDS)
+        out = shine_sq_emit_words(out, words);
+    return out;
+#endif
+}
+
 // One intensity header without offset color. Keep the four face channels
 // in floating-point registers until the packet reaches the store queue.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_intensity_header(uint32_t *sq,

@@ -949,7 +949,8 @@ static void test_longest_list(void)
     }
 }
 
-// Packets go out as they came in, in their order among the meshes.
+// Packets go out as they came in, in their order among the meshes. A record of
+// none sends nothing.
 static void test_packets(void)
 {
     make_meshes();
@@ -962,6 +963,7 @@ static void test_packets(void)
     for (unsigned i = 0; i < 8 * TEXT; ++i)
         text[i] = (uint32_t)rand();
     assert(record(&meshes[0], 1, &views[1], NULL));
+    assert(shine_tick_packets(&tick, SHINE_HW_LIST_TRANS_POLY, 0));
     memcpy(shine_tick_packets(&tick, SHINE_HW_LIST_TRANS_POLY, TEXT), text, sizeof text);
     assert(record(&meshes[1], 1, &views[1], NULL));
     for (unsigned picture = 0; picture < 2; ++picture) {
