@@ -541,9 +541,16 @@ static uint32_t mock_burst_bytes;
 static uint32_t mock_masked_burst; // Since interrupts were last let in.
 static uint32_t mock_longest_burst;
 static ShineHwCable mock_cable = SHINE_HW_CABLE_VGA;
+// The converter's registers as they reach it: at a read of the control.
+static uint32_t mock_yuv_base, mock_yuv_control;
+static uint32_t mock_yuv_uploads;
 
 static inline uint32_t pvr_read(uint32_t off)
 {
+    if (off == PVR_YUV_CONTROL) {
+        mock_yuv_base = mock_pvr[PVR_YUV_BASE >> 2];
+        mock_yuv_control = mock_pvr[PVR_YUV_CONTROL >> 2];
+    }
     return mock_pvr[(off & 0x1fffu) >> 2];
 }
 
@@ -564,6 +571,7 @@ static inline void pvr_write(uint32_t off, uint32_t val)
 static inline void pvr_verify_write(uint32_t off, uint32_t val)
 {
     pvr_write(off, val);
+    (void)pvr_read(off);
 }
 
 // SB_C2DST reads 1 from a transfer's start until it ends or has stopped.
@@ -668,8 +676,9 @@ static inline void hw_sq_point_at_ta(void) {}
 // packed UYVY in the 64-bit texture view, replicating chroma vertically.
 static void mock_yuv420(const uint8_t *src, uint32_t bytes)
 {
-    uint32_t width = ((pvr_read(PVR_YUV_CONTROL) & 63u) + 1u) * 16u;
-    uint8_t *dst = mock_vram64 + pvr_read(PVR_YUV_BASE);
+    uint32_t width = ((mock_yuv_control & 63u) + 1u) * 16u;
+    uint8_t *dst = mock_vram64 + mock_yuv_base;
+    ++mock_yuv_uploads;
     for (uint32_t i = 0; i < bytes / 384u; ++i, src += 384u) {
         uint32_t x0 = (16u * i) % width;
         uint32_t y0 = (16u * i) / width * 16u;
@@ -3964,8 +3973,10 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     }
     sb_write(SB_ISTNRM, IRQ_YUV_END | IRQ_DMA2_END);
     g_hw.yuv_pending = IRQ_YUV_END | IRQ_DMA2_END;
-    pvr_write(PVR_YUV_CONTROL, ((rows - 1u) << 8) | (cols - 1u));
+    // The base restarts the converter. Both writes are posted, and reading the
+    // control back waits for them.
     pvr_write(PVR_YUV_BASE, offset_64);
+    pvr_verify_write(PVR_YUV_CONTROL, ((rows - 1u) << 8) | (cols - 1u));
     hw_dma2_kick(src, TA_YUV_INPUT, bytes);
     hw_irq_restore(sr);
 
@@ -3973,8 +3984,10 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     while (g_hw.yuv_pending) {
 #ifndef __sh__
         if (mock_auto_progress) {
-            shine_hw_host_fire_irq((g_hw.yuv_pending & IRQ_DMA2_END)
-                                       ? IRQ_DMA2_END : IRQ_YUV_END, 0u);
+            // The channel ends first in one upload, and the converter in the next.
+            uint32_t first = mock_yuv_uploads & 1u ? IRQ_DMA2_END : IRQ_YUV_END;
+            shine_hw_host_fire_irq(g_hw.yuv_pending & first ? first
+                                                            : g_hw.yuv_pending, 0u);
             continue;
         }
 #endif
@@ -4242,6 +4255,9 @@ void shine_hw_host_reset_mock(void)
     mock_burst_bytes = 0u;
     mock_masked_burst = 0u;
     mock_longest_burst = 0u;
+    mock_yuv_base = 0u;
+    mock_yuv_control = 0u;
+    mock_yuv_uploads = 0u;
     mock_cable = SHINE_HW_CABLE_VGA;
 }
 
@@ -4267,7 +4283,7 @@ void shine_hw_host_set_cable(ShineHwCable cable)
 
 uint32_t shine_hw_host_read_pvr(uint32_t reg_offset)
 {
-    return pvr_read(reg_offset);
+    return mock_pvr[(reg_offset & 0x1fffu) >> 2];
 }
 
 uint32_t shine_hw_host_read_vram32(uint32_t offset_32)

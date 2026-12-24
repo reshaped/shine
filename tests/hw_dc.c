@@ -36,19 +36,36 @@ static ShineHwConfig default_vga_cfg(void)
     };
 }
 
+// Give each 8x8 plane of a YUV420 frame one value, counting up from first.
+static void fill_planes(uint8_t *src, unsigned width, unsigned height, unsigned first)
+{
+    for (unsigned plane = 0; plane < width * height / 256u * 6u; ++plane)
+        memset(src + plane * 64u, (int)(first + plane), 64);
+}
+
+static void check_texels(uint32_t offset, unsigned width, unsigned height, unsigned first)
+{
+    for (unsigned y = 0; y < height; ++y) {
+        uint8_t row[1024 * 2];
+        shine_hw_vram_read(row, offset + y * width * 2u, width * 2u);
+        for (unsigned x = 0; x < width; ++x) {
+            unsigned block = first + (y / 16 * (width / 16) + x / 16) * 6;
+            assert(row[2 * x] == (uint8_t)(block + (x & 1)));
+            assert(row[2 * x + 1] == (uint8_t)(block + 2 + (y / 8 % 2) * 2 + x / 8 % 2));
+        }
+    }
+}
+
 static void test_yuv420(void)
 {
-    enum { WIDTH = 48, HEIGHT = 32, BLOCKS = WIDTH * HEIGHT / 256 };
-    _Alignas(32) uint8_t src[BLOCKS * 384];
-    uint8_t pixels[HEIGHT][WIDTH * 2];
+    enum { WIDTH = 48, HEIGHT = 32 };
+    _Alignas(32) uint8_t src[WIDTH * HEIGHT * 3 / 2];
     shine_hw_host_reset_mock();
     ShineHwConfig cfg = default_vga_cfg();
     assert(shine_hw_init(&cfg));
-    uint32_t offset = shine_hw_vram_alloc(sizeof(pixels));
+    uint32_t offset = shine_hw_vram_alloc(WIDTH * HEIGHT * 2);
     assert(offset == TEXTURE_BASE);
-    for (unsigned b = 0; b < BLOCKS; ++b)
-        for (unsigned q = 0; q < 6; ++q)
-            memset(src + b * 384 + q * 64, b * 6 + q, 64);
+    fill_planes(src, WIDTH, HEIGHT, 0);
     assert(!shine_hw_upload_yuv420(offset, src + 1, WIDTH, HEIGHT));
     assert(!shine_hw_upload_yuv420(offset, src, WIDTH, 0));
     assert(!shine_hw_upload_yuv420(offset, src, WIDTH - 1, HEIGHT));
@@ -65,14 +82,7 @@ static void test_yuv420(void)
     assert(shine_hw_host_read_pvr(0x148u) == offset);
     assert(shine_hw_host_read_pvr(0x138u) == cursor);
     assert(!shine_hw_stats()->dma_jobs);
-    shine_hw_vram_read(pixels, offset, sizeof(pixels));
-    for (unsigned y = 0; y < HEIGHT; ++y) {
-        for (unsigned x = 0; x < WIDTH; ++x) {
-            unsigned base = (y / 16 * (WIDTH / 16) + x / 16) * 6;
-            assert(pixels[y][2 * x] == base + (x & 1));
-            assert(pixels[y][2 * x + 1] == base + 2 + (y / 8 % 2) * 2 + x / 8 % 2);
-        }
-    }
+    check_texels(offset, WIDTH, HEIGHT, 0);
     shine_hw_end_scene();
     assert(!shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
     shine_hw_flip(NULL, NULL, NULL);
@@ -660,6 +670,33 @@ enum {
     IRQ_PUNCH_END = 1 << 21,
     ERR_PARAM_OVERFLOW = 1 << 2
 };
+
+// Two films of different sizes take turns, two frames each. A frame must use its
+// own base and size, and the channel or the converter may be the one to end last.
+static void test_yuv_setup(void)
+{
+    enum { REG_YUV_BASE = 0x148, REG_YUV_CONTROL = 0x14c };
+    static const struct { uint32_t width, height; } sizes[2] = {{64u, 16u}, {32u, 48u}};
+    _Alignas(32) uint8_t src[64 * 48 * 3 / 2];
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    uint32_t offsets[2];
+    for (unsigned i = 0; i < 2u; ++i)
+        offsets[i] = shine_hw_vram_alloc(sizes[i].width * sizes[i].height * 2u);
+    for (unsigned frame = 0; frame < 8u; ++frame) {
+        unsigned film = frame / 2u % 2u;
+        uint32_t width = sizes[film].width, height = sizes[film].height;
+        fill_planes(src, width, height, 50u * frame);
+        take_trace();
+        assert(shine_hw_upload_yuv420(offsets[film], src, width, height));
+        take_trace();
+        assert(trace_count == 2u);
+        assert(trace_reg[0] == REG_YUV_BASE && trace_reg[1] == REG_YUV_CONTROL);
+        check_texels(offsets[film], width, height, 50u * frame);
+    }
+    shine_hw_shutdown();
+}
 
 static void count_call_between_renders(void *arg)
 {
@@ -2001,6 +2038,7 @@ int main(void)
     test_second_render_waits_for_flip();
     test_kos_start_and_ta_switch();
     test_render_end_callback();
+    test_yuv_setup();
     test_channel_already_running();
     test_texture_bursts();
     test_unaligned_texture_writes();
