@@ -6,6 +6,9 @@
 #include <shine/dc_hw.h>
 #include <shine/pvr/header.h>
 #include <shine/pvr/sq.h>
+#ifndef __sh__
+#include <assert.h>
+#endif
 
 // PowerVR2 CLX2 / Holly ASIC register offsets (from 0xA05F8000).
 #define PVR_CHIP_ID          0x000u
@@ -87,6 +90,19 @@
 #define SB_IML6NRM           0x130u
 #define SB_IML6EXT           0x134u
 #define SB_IML6ERR           0x138u
+
+// SH-4 DMA controller offsets (from 0xffa00000). Channel 2 feeds the TA.
+#define DMAC_SAR2            0x020u
+#define DMAC_DAR2            0x024u
+#define DMAC_DMATCR2         0x028u
+#define DMAC_CHCR2           0x02cu
+#define DMAC_DMAOR           0x040u
+#define DMAC_BYTES           0x044u
+
+// CHCR2 bits. TA_BURST reads rising addresses, 32 bytes at each request.
+#define CHCR2_ENABLE         0x0001u
+#define CHCR2_ENDED          0x0002u
+#define CHCR2_TA_BURST       0x12c0u
 
 // Holly IRQ masks.
 #define IRQ_RENDER_END_VIDEO 0x000001u
@@ -247,6 +263,7 @@ typedef struct {
 #ifdef __sh__
 #define PVR_MMIO_BASE 0xa05f8000u
 #define SB_MMIO_BASE  0xa05f6800u
+#define DMAC_BASE     0xffa00000u
 #define VRAM32_BASE   0xa5000000u
 #define VRAM64_BASE   0xa4000000u
 #define SQ_BASE_ADDR  0xe0000000u
@@ -256,11 +273,6 @@ typedef struct {
 #define SH4_CCR       (*(volatile uint32_t *)0xff00001cu)
 #define SH4_QACR0     (*(volatile uint32_t *)0xff000038u)
 #define SH4_QACR1     (*(volatile uint32_t *)0xff00003cu)
-#define SH4_SAR2      (*(volatile uint32_t *)0xffa00020u)
-#define SH4_DAR2      (*(volatile uint32_t *)0xffa00024u)
-#define SH4_DMATCR2   (*(volatile uint32_t *)0xffa00028u)
-#define SH4_CHCR2     (*(volatile uint32_t *)0xffa0002cu)
-#define SH4_DMAOR     (*(volatile uint32_t *)0xffa00040u)
 #define SH4_TCNT0     (*(volatile uint32_t *)0xffd8000cu)
 #define SH4_PCTRA     (*(volatile uint32_t *)0xff80002cu)
 #define SH4_PDTRA     (*(volatile uint16_t *)0xff800030u)
@@ -293,6 +305,21 @@ static inline uint32_t sb_read(uint32_t off)
 static inline void sb_write(uint32_t off, uint32_t val)
 {
     *(volatile uint32_t *)(SB_MMIO_BASE + off) = val;
+}
+
+static inline uint32_t dmac_read(uint32_t off)
+{
+    return *(volatile uint32_t *)(DMAC_BASE + off);
+}
+
+static inline void dmac_write(uint32_t off, uint32_t val)
+{
+    *(volatile uint32_t *)(DMAC_BASE + off) = val;
+}
+
+static inline uint32_t dmac_address(const uint32_t *src)
+{
+    return (uint32_t)(uintptr_t)src & 0x1fffffe0u;
 }
 
 static inline volatile uint32_t *vram32_ptr(uint32_t offset_32)
@@ -489,54 +516,10 @@ static bool hw_set_aica_cable(ShineHwCable cable)
     return ok;
 }
 
-static void hw_dma2_init(void)
+static inline void hw_sq_point_at_ta(void)
 {
-    (void)SH4_CHCR2;
-    SH4_SAR2 = 0u;
-    SH4_DAR2 = 0u;
-    SH4_DMATCR2 = 0u;
-    SH4_CHCR2 = 0x12c0u;
-    SH4_DMAOR = (SH4_DMAOR & ~0x0006u) | 0x8201u;
-    sb_write(SB_LMMODE0, 0u);
-    sb_write(SB_LMMODE1, 0u);
     SH4_QACR0 = (TA_POLYGON_INPUT >> 24) & 0x1cu;
     SH4_QACR1 = (TA_POLYGON_INPUT >> 24) & 0x1cu;
-}
-
-static void hw_dma2_kick(const uint32_t *src, uint32_t target, uint32_t bytes)
-{
-    uintptr_t phys = (uintptr_t)src & 0x1fffffe0u;
-    (void)SH4_CHCR2;
-    SH4_CHCR2 = 0x12c0u;
-    SH4_SAR2 = (uint32_t)phys;
-    SH4_DAR2 = (target - TA_POLYGON_INPUT) * 2u;
-    SH4_DMATCR2 = bytes >> 5;
-    SH4_CHCR2 = 0x12c1u;
-    sb_write(SB_C2DSTAT, target);
-    sb_write(SB_C2DLEN, bytes);
-    sb_write(SB_C2DST, 1u);
-}
-
-static void hw_dma2_ack(void)
-{
-    uint32_t ctrl = SH4_CHCR2;
-    SH4_CHCR2 = ctrl & ~0x3u;
-}
-
-static bool hw_dma2_stop(void)
-{
-    uint32_t ctrl = SH4_CHCR2;
-    SH4_CHCR2 = ctrl & ~0x3u;
-    sb_write(SB_C2DST, 0u);
-    bool quiet = false;
-    for (uint32_t guard = 0u; guard < 65536u; ++guard) {
-        if ((sb_read(SB_C2DST) & 1u) == 0u && (SH4_CHCR2 & 1u) == 0u) {
-            quiet = true;
-            break;
-        }
-    }
-    sb_write(SB_ISTNRM, IRQ_DMA2_END);
-    return quiet;
 }
 
 #else // !__sh__ (Host mock silicon for unit tests)
@@ -544,6 +527,9 @@ static bool hw_dma2_stop(void)
 #define MOCK_OP_SINK_WORDS 16384u
 static uint32_t mock_pvr[0x2000u / 4u];
 static uint32_t mock_sb[0x200u / 4u];
+static uint32_t mock_dmac[DMAC_BYTES / 4u];
+static const uint32_t *mock_dma_src; // SAR2 can't hold a host's pointer.
+static uint32_t mock_dma_stopping; // Reads until a stop takes effect.
 static uint32_t mock_vram32[VRAM_TOTAL_BYTES / 4u];
 static uint8_t mock_vram64[VRAM_TOTAL_BYTES];
 static uint32_t mock_op_sink[MOCK_OP_SINK_WORDS] __attribute__((aligned(32)));
@@ -580,8 +566,43 @@ static inline void pvr_verify_write(uint32_t off, uint32_t val)
     pvr_write(off, val);
 }
 
+// SB_C2DST reads 1 from a transfer's start until it ends or has stopped.
+static inline bool mock_dma_running(void)
+{
+    return (mock_sb[SB_C2DST >> 2] & 1u) != 0u;
+}
+
+static inline uint32_t dmac_read(uint32_t off)
+{
+    return mock_dmac[off >> 2];
+}
+
+static inline void dmac_write(uint32_t off, uint32_t val)
+{
+    mock_dmac[off >> 2] = val;
+}
+
+static inline uint32_t dmac_address(const uint32_t *src)
+{
+    mock_dma_src = src;
+    return (uint32_t)(uintptr_t)src & 0x1fffffe0u;
+}
+
+static void mock_dma_start(void);
+
+static void mock_dma_end(void)
+{
+    mock_dma_stopping = 0u;
+    mock_sb[SB_C2DST >> 2] = 0u;
+    mock_sb[SB_C2DLEN >> 2] = 0u;
+    mock_dmac[DMAC_DMATCR2 >> 2] = 0u;
+    mock_dmac[DMAC_CHCR2 >> 2] |= CHCR2_ENDED;
+}
+
 static inline uint32_t sb_read(uint32_t off)
 {
+    if (off == SB_C2DST && mock_dma_stopping && --mock_dma_stopping == 0u)
+        mock_sb[SB_C2DST >> 2] = 0u;
     return mock_sb[(off & 0x1ffu) >> 2];
 }
 
@@ -589,9 +610,13 @@ static inline void sb_write(uint32_t off, uint32_t val)
 {
     if (off == SB_ISTNRM || off == SB_ISTERR) {
         mock_sb[off >> 2] &= ~val;
-        return;
+    } else if (off != SB_C2DST) {
+        mock_sb[(off & 0x1ffu) >> 2] = val;
+    } else if (val & 1u) {
+        mock_dma_start();
+    } else if (mock_dma_running() && !mock_dma_stuck) {
+        mock_dma_stopping = 4u;
     }
-    mock_sb[(off & 0x1ffu) >> 2] = val;
 }
 
 static inline volatile uint32_t *vram32_ptr(uint32_t offset_32)
@@ -636,7 +661,7 @@ static inline bool hw_set_aica_cable(ShineHwCable cable)
     (void)cable;
     return true;
 }
-static inline void hw_dma2_init(void) {}
+static inline void hw_sq_point_at_ta(void) {}
 // The host has no TA. Expand the decoder's Cb, Cr, Y0..Y3 blocks to
 // packed UYVY in the 64-bit texture view, replicating chroma vertically.
 static void mock_yuv420(const uint8_t *src, uint32_t bytes)
@@ -660,24 +685,69 @@ static void mock_yuv420(const uint8_t *src, uint32_t bytes)
         }
     }
 }
-static inline void hw_dma2_kick(const uint32_t *src, uint32_t target,
-                                uint32_t bytes)
+// The TA takes the data at once, but the transfer runs until a test fires its end.
+static void mock_dma_start(void)
 {
-    if (target == TA_YUV_INPUT)
-        mock_yuv420((const uint8_t *)src, bytes);
+    uint32_t bytes = mock_sb[SB_C2DLEN >> 2];
+    assert(!mock_dma_running());
+    assert(mock_dmac[DMAC_CHCR2 >> 2] == (CHCR2_TA_BURST | CHCR2_ENABLE));
+    assert(bytes && mock_dmac[DMAC_DMATCR2 >> 2] * 32u == bytes);
+    mock_sb[SB_C2DST >> 2] = 1u;
+    if (mock_sb[SB_C2DSTAT >> 2] == TA_YUV_INPUT)
+        mock_yuv420((const uint8_t *)mock_dma_src, bytes);
     else
         mock_pvr[PVR_TA_ISP_CURRENT >> 2] += bytes;
 }
-static inline void hw_dma2_ack(void) {}
-static inline bool hw_dma2_stop(void)
-{
-    if (mock_dma_stuck)
-        return false;
-    mock_sb[SB_C2DST >> 2] = 0u;
-    sb_write(SB_ISTNRM, IRQ_DMA2_END);
-    return true;
-}
 #endif
+
+static void hw_dma2_init(void)
+{
+    (void)dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_SAR2, 0u);
+    dmac_write(DMAC_DAR2, 0u);
+    dmac_write(DMAC_DMATCR2, 0u);
+    dmac_write(DMAC_CHCR2, CHCR2_TA_BURST);
+    dmac_write(DMAC_DMAOR, (dmac_read(DMAC_DMAOR) & ~0x0006u) | 0x8201u);
+    sb_write(SB_LMMODE0, 0u);
+    sb_write(SB_LMMODE1, 0u);
+    hw_sq_point_at_ta();
+}
+
+static void hw_dma2_kick(const uint32_t *src, uint32_t target, uint32_t bytes)
+{
+    (void)dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_CHCR2, CHCR2_TA_BURST);
+    dmac_write(DMAC_SAR2, dmac_address(src));
+    dmac_write(DMAC_DAR2, (target - TA_POLYGON_INPUT) * 2u);
+    dmac_write(DMAC_DMATCR2, bytes >> 5);
+    dmac_write(DMAC_CHCR2, CHCR2_TA_BURST | CHCR2_ENABLE);
+    sb_write(SB_C2DSTAT, target);
+    sb_write(SB_C2DLEN, bytes);
+    sb_write(SB_C2DST, 1u);
+}
+
+static void hw_dma2_ack(void)
+{
+    uint32_t ctrl = dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_CHCR2, ctrl & ~(CHCR2_ENABLE | CHCR2_ENDED));
+}
+
+static bool hw_dma2_stop(void)
+{
+    uint32_t ctrl = dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_CHCR2, ctrl & ~(CHCR2_ENABLE | CHCR2_ENDED));
+    sb_write(SB_C2DST, 0u);
+    bool quiet = false;
+    for (uint32_t guard = 0u; guard < 65536u; ++guard) {
+        if ((sb_read(SB_C2DST) & 1u) == 0u &&
+            (dmac_read(DMAC_CHCR2) & CHCR2_ENABLE) == 0u) {
+            quiet = true;
+            break;
+        }
+    }
+    sb_write(SB_ISTNRM, IRQ_DMA2_END);
+    return quiet;
+}
 
 static struct {
     bool initialized;
@@ -4144,6 +4214,8 @@ void shine_hw_host_reset_mock(void)
 {
     __builtin_memset(mock_pvr, 0, sizeof(mock_pvr));
     __builtin_memset(mock_sb, 0, sizeof(mock_sb));
+    __builtin_memset(mock_dmac, 0, sizeof(mock_dmac));
+    mock_dma_stopping = 0u;
     __builtin_memset(mock_vram32, 0, sizeof(mock_vram32));
     __builtin_memset(mock_vram64, 0, sizeof(mock_vram64));
     __builtin_memset(&g_hw, 0, sizeof(g_hw));
@@ -4213,6 +4285,8 @@ void shine_hw_host_fire_irq(uint32_t normal_bits, uint32_t error_bits)
          g_hw.eff_height >= 480u)) {
         mock_pvr[PVR_SYNC_STATUS >> 2] ^= SYNC_FIELD_BIT;
     }
+    if (normal_bits & IRQ_DMA2_END)
+        mock_dma_end();
     mock_sb[SB_ISTNRM >> 2] |= normal_bits;
     mock_sb[SB_ISTERR >> 2] |= error_bits;
     shine_hw_isr();
