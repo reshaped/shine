@@ -712,7 +712,8 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
         "fmov.s fr10, @-%[sq]\n\t"
         "bra    2f\n\t"
         " fmov.s fr9, @-%[sq]\n\t"
-        // A-C-B, then B-C-D. T remains set until the first PREF.
+        // A-C-B, then B-C-D. FCMP/GT's T picks the second face too, after the first
+        // PREF.
         "1: fmov.s fr8, @-%[sq]\n\t"
         "fmov.s fr7, @-%[sq]\n\t"
         "fmov.s fr6, @-%[sq]\n\t"
@@ -720,13 +721,13 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
         "fmov.s fr1, @-%[sq]\n\t"
         "fmov.s fr0, @-%[sq]\n\t"
         "mov.l  %[cmd], @-%[sq]\n\t"
+        "pref   @%[sq]\n\t"
         "bf/s   3f\n\t"
-        " pref  @%[sq]\n\t"
+        " add   #40, %[sq]\n\t"
         "fmov   fr3, fr0\n\t"
         "fmov   fr4, fr1\n\t"
         "fmov   fr5, fr2\n\t"
-        "3: add #40, %[sq]\n\t"
-        "fmov.s fr5, @-%[sq]\n\t"
+        "3: fmov.s fr5, @-%[sq]\n\t"
         "fmov.s fr4, @-%[sq]\n\t"
         "pref   @%[sq]\n\t"
         "tst    %[pcw], %[pcw]\n\t"
