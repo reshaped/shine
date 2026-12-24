@@ -19,9 +19,10 @@
 ! when the next point loads into the same registers.
 !
 ! R4 is where n is, and R8 is the stride less the 12 bytes that loading n moves
-! R4 by. R3 is what to prefetch. R6 is where p's shade is, R0 is q's shade, and
-! R2 is where q's place goes. R7 counts the points left to load, and R1 the
-! points that are too near. FR12 is near_z.
+! R4 by. R6 is where p's shade is, R0 is q's shade, and R2 is where q's place
+! goes. R7 counts the points left to load, and R1 the points that are too near.
+! FR12 is near_z. R3 is what to prefetch. The PREF comes after all of STEP's
+! loads and stores.
 !
 ! MOVCA.L claims a cache line, so that writing to the line doesn't read it from
 ! memory first. A line has two places. In the loop, a step that writes the first
@@ -65,8 +66,10 @@
     add       #16, r2
     .endif
     .if       \has_n
-    pref      @r3
     add       r8, r4
+    .endif
+    .if       \has_p
+    mov.l     @r6+, r0
     .endif
     .if       \has_q
     fmov.s    fr\q3, @-r2
@@ -85,12 +88,8 @@
     fmov.s    fr\q1, @-r2
     .endif
     .if       \has_n
+    pref      @r3
     add       r5, r3
-    .endif
-    .if       \has_p
-    mov.l     @r6+, r0
-    .endif
-    .if       \has_n
     dt        r7
     .endif
     .if       \has_q
@@ -224,40 +223,41 @@ _shine_points_project:
 ! normals at once:
 !
 !     n    is loaded into FR0, FR1 and FR2
-!     p    came before n. Its h comes in FR3, and |h| goes in FR9. The FADD that
-!          follows the macro leaves their sum in FR9
-!     q    came before p. The ambient is added to its sum, which is then written
+!     p    came before n. FIPR puts its h in FR3, and the FMOV in the delay slot
+!          after NEXT copies it to FR9
+!     q    came before p. NEXT starts with its h in FR3 and FR9. FR9 becomes its
+!          shade, which is then written
 !
-! FR3 is also the last word of the vector that FIPR takes the normal from. It
-! still has the h of the normal before, so the light's own last word, FR7, is 0.
-! FR8 is the ambient, and R3 is what to prefetch. R0 is the stride, and R5 is the
-! stride less 12.
+! FR3 is also the last word of the vector that FIPR takes p from. It has q's h
+! then, so the light's own last word, FR7, is 0. FR8 is the ambient.
+!
+! R0 is the stride. R5 is the stride less 12, and takes R4 from the end of p to
+! n. R6 is where q's shade goes, and R7 counts the normals left to load. R3 is
+! what to prefetch. The PREF comes after NEXT's loads and its store.
     .macro    NEXT has_p, has_q
+    .if       \has_q
+    fabs      fr9
+    fadd      fr3, fr9
+    .endif
     .if       \has_p
     fipr      fv4, fv0
+    add       r5, r4
     .endif
     fmov.s    @r4+, fr0
-    pref      @r3
+    .if       \has_p
     add       r0, r3
+    .endif
     .if       \has_q
     fadd      fr8, fr9
     .endif
     fmov.s    @r4+, fr1
     fmov.s    @r4+, fr2
     dt        r7
-    add       r5, r4
     .if       \has_q
     fmov.s    fr9, @r6
-    .endif
-    .if       \has_p
-    fmov      fr3, fr9
-    .endif
-    .if       \has_q
     add       #4, r6
     .endif
-    .if       \has_p
-    fabs      fr9
-    .endif
+    pref      @r3
     .endm
 
     .section  .text.shine_points_light_vertices, "ax", %progbits
@@ -301,12 +301,14 @@ _shine_points_light_vertices:
     bt        .Lonly
     NEXT      1, 0
     bt/s      .Llast
-    fadd      fr3, fr9
+    fmov      fr3, fr9
 .Llight:
     NEXT      1, 1
     bf/s      .Llight
-    fadd      fr3, fr9
+    fmov      fr3, fr9
 .Llast:
+    fabs      fr9
+    fadd      fr3, fr9
     fipr      fv4, fv0
     fadd      fr8, fr9
     fmov.s    fr9, @r6
