@@ -50,8 +50,8 @@ typedef struct {
     //
     // A mesh whose number wasn't in the last tick moves only as the camera
     // does. So give a new number to a mesh that jumps, or that spins too fast
-    // to blend. If a number comes twice in a tick, both draws have the first
-    // one's camera.
+    // to blend. If a number comes twice in a tick, each draw has its own
+    // camera. In the next tick, that number goes on from the first draw's.
     uint64_t key;
 
     // A list of runs, as stream.h or points.h has it. One that was written where
@@ -104,8 +104,8 @@ typedef struct {
 // most_keys is how many meshes with a key a tick can have. It is below 65,535.
 // Each takes up to 160 bytes, and the tick itself up to 640. The rest of the
 // memory is for records. One takes 32 bytes, and 64 for its matrix if the mesh
-// has no key. A list takes 8 for each run and 8 for its end, rounded up to 32. A
-// header with a color takes 32.
+// has no key, or one that came before in the tick. A list takes 8 for each run
+// and 8 for its end, rounded up to 32. A header with a color takes 32.
 //
 // list_bytes is how much each of the TA's lists can take in a picture, as for
 // shine_hw_set_list_buffers. That function ignores the opaque list's size, and

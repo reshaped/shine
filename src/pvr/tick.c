@@ -406,17 +406,29 @@ static void take_packets(State *state, ShineHwList list, size_t packets)
     state->list_left[list] -= (uint32_t)(packets * PACKET);
 }
 
+// Where a draw puts its key, or null if its matrix has no place in the table of
+// keys. A draw without a key has none, and nor has one whose key came before in
+// the tick.
+static uint16_t *new_slot(const State *state, const ShineTickDraw *draw)
+{
+    if (!draw->camera || !draw->key)
+        return NULL;
+    uint16_t *slot = slot_of(&state->keys, state->slot_shift, draw->key);
+    return *slot ? NULL : slot;
+}
+
 // Take the packets of a draw from its list of the TA, if all of the draw fits.
-// bytes is what it takes of the tick's memory beside a matrix. If it doesn't
-// fit, or goes on from a draw that didn't, the draw is refused.
-static bool reserve(State *state, const ShineTickDraw *draw, bool is_linked, size_t packets,
-                    size_t bytes)
+// slot is its new_slot, and bytes is what it takes of the tick's memory beside a
+// matrix. If it doesn't fit, or goes on from a draw that didn't, the draw is
+// refused.
+static bool reserve(State *state, const ShineTickDraw *draw, const uint16_t *slot, bool is_linked,
+                    size_t packets, size_t bytes)
 {
     bool fits = state->matrix || (draw->camera && !is_linked);
-    if (draw->camera && !draw->key)
+    if (slot)
+        fits = fits && state->keys.count < state->most_keys;
+    else if (draw->camera)
         bytes += MATRIX;
-    else if (draw->camera && state->keys.count == state->most_keys) // only a key that it has fits
-        fits = fits && *slot_of(&state->keys, state->slot_shift, draw->key);
     if (!fits || !has_room(state, draw->list, packets, bytes)) {
         state->matrix = NULL;
         return false;
@@ -425,30 +437,23 @@ static bool reserve(State *state, const ShineTickDraw *draw, bool is_linked, siz
     return true;
 }
 
-// Find both matrices of a draw. Keep this tick's, unless its key has one
-// already.
-static void set_matrix(State *state, const ShineTickDraw *draw)
+// Find both matrices of a draw, and keep this tick's. The next tick finds the
+// one that slot is for.
+static void set_matrix(State *state, const ShineTickDraw *draw, uint16_t *slot)
 {
     if (!draw->camera)
         return;
     shz_mat4x4_t *matrix;
-    bool is_kept = false;
-    if (draw->key) {
+    if (slot) {
         Keys *keys = &state->keys;
-        uint16_t *slot = slot_of(keys, state->slot_shift, draw->key);
-        is_kept = *slot;
-        if (!is_kept) {
-            keys->keys[keys->count] = draw->key;
-            *slot = (uint16_t)++keys->count;
-        }
-        matrix = &keys->matrices[*slot - 1];
+        keys->keys[keys->count] = draw->key;
+        matrix = &keys->matrices[keys->count];
+        *slot = (uint16_t)++keys->count;
     } else {
         matrix = take(state, MATRIX);
     }
-    if (!is_kept) {
-        shine_stream_camera(draw->camera, &state->half_lens);
-        shz_xmtrx_store_aligned32_4x4(matrix);
-    }
+    shine_stream_camera(draw->camera, &state->half_lens);
+    shz_xmtrx_store_aligned32_4x4(matrix);
     const shz_mat4x4_t *past = past_of(state, draw->key);
     if (!past && state->same_camera) // then nothing moves the mesh
         past = matrix;
@@ -470,11 +475,12 @@ bool shine_tick_stream(ShineTick *tick, const ShineTickDraw *draw, const ShineSt
 {
     State *state = tick->state;
     const ShineStreamRun *runs = draw->runs;
+    uint16_t *slot = new_slot(state, draw);
     bool has_cut = cut && cut->first;
     if (!runs->first && !has_cut) {
-        if (!reserve(state, draw, false, 0, 0))
+        if (!reserve(state, draw, slot, false, 0, 0))
             return false;
-        set_matrix(state, draw);
+        set_matrix(state, draw, slot);
         return true;
     }
 
@@ -488,12 +494,12 @@ bool shine_tick_stream(ShineTick *tick, const ShineTickDraw *draw, const ShineSt
         packets += cut_count.headers + CUT_PACKETS * corners;
         bytes += kept_size(cut_count, draw->color);
     }
-    if (!reserve(state, draw, false, packets, bytes))
+    if (!reserve(state, draw, slot, false, packets, bytes))
         return false;
     if (keeps)
         runs = keep(state, runs, count.runs, draw->color);
     cut = has_cut ? keep(state, cut, cut_count.runs, draw->color) : NULL;
-    set_matrix(state, draw);
+    set_matrix(state, draw, slot);
     *next_record(state) = (Record){
         .matrix = state->matrix,
         .past = state->past_matrix,
@@ -510,16 +516,17 @@ bool shine_tick_points(ShineTick *tick, const ShineTickDraw *draw, const ShineTi
 {
     State *state = tick->state;
     const ShineStreamRun *runs = draw->runs;
+    uint16_t *slot = new_slot(state, draw);
     bool keeps = keeps_runs(state, draw), is_linked = points->is_linked || !points->count;
     Count count = count_runs(runs);
     size_t corners = count.corner_bytes / sizeof(ShinePointsCorner);
     size_t packets = count.headers + corners * (points->may_be_near ? CUT_PACKETS : 1);
     size_t bytes = sizeof(Record) + (keeps ? kept_size(count, draw->color) : 0);
-    if (!reserve(state, draw, is_linked, packets, bytes))
+    if (!reserve(state, draw, slot, is_linked, packets, bytes))
         return false;
     if (keeps)
         runs = keep(state, runs, count.runs, draw->color);
-    set_matrix(state, draw);
+    set_matrix(state, draw, slot);
     *next_record(state) = (Record){
         .matrix = state->matrix,
         .past = state->past_matrix,

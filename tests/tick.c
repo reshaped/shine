@@ -586,8 +586,8 @@ static void test_colors(void)
     }
 }
 
-// A mesh in two lists has one matrix. Its second draw leaves out the camera, or
-// has the key again, and then its camera isn't read.
+// A mesh can be in several lists. Its next draw has the same camera and key again,
+// or leaves out the camera.
 static void test_shared_matrix(void)
 {
     make_meshes();
@@ -602,7 +602,7 @@ static void test_shared_matrix(void)
     assert(!shine_tick_stream(&tick, &rest, NULL, shades + 1));
     assert(record(mesh, 1, &views[1], NULL));
     mesh->list = SHINE_HW_LIST_TRANS_POLY;
-    assert(record(mesh, 0, &views[0], NULL));
+    assert(record(mesh, 1, &views[1], NULL));
     assert(shine_tick_stream(&tick, &rest, NULL, shades + 1));
     send(SHINE_TICK_BETWEEN, 0);
     assert(is_vertex(sent[0][0] + 8));
@@ -618,6 +618,53 @@ static void test_shared_matrix(void)
     assert(!shine_tick_stream(&tick, &rest, NULL, shades + 1));
     assert(record(&meshes[2], 1, &views[1], NULL));
     assert(shine_tick_stream(&tick, &rest, NULL, shades + 1));
+}
+
+// If two meshes have one key, each is culled and sent by its own camera. So the
+// second draw sends what it would without the first. The meshes are far away, at
+// the near plane, and off to both sides.
+static void test_repeated_key(void)
+{
+    enum { PLACES = 4, KEY = 17 };
+    static const double places_of[PLACES][3] = {{0, 0, 20}, {0, 0, 1}, {-12, 0, 15}, {12, 0, 15}};
+    static _Alignas(8) ShineStreamPlane plane; // it hides nothing
+    static _Alignas(32) ShineStreamChunk chunk;
+    make_meshes();
+    plane.d = shine_bits_f32(CORNERS);
+    chunk = (ShineStreamChunk){.corners = meshes[1].corners, .planes = &plane, .clusters = 1,
+                               .radius = 1733};
+    memcpy(chunk.header, headers[1], sizeof chunk.header);
+    const Affine views[2] = {view_from(0.1, 0, 0, 2, 0), view_from(0, 0, 0, 0, 0)};
+    shz_mat4x4_t cameras[PLACES];
+    for (unsigned i = 0; i < PLACES; ++i) {
+        const Affine place = random_place(places_of[i][0], places_of[i][1], places_of[i][2]);
+        cameras[i] = rounded(&place);
+    }
+    unsigned drawn = 0;
+    for (unsigned n = 0; n < PLACES * PLACES * 4; ++n) {
+        const bool has_past = n & 1;
+        const ShineTickPicture picture = n & 2 ? SHINE_TICK_FINAL : SHINE_TICK_BETWEEN;
+        const shz_mat4x4_t *first = &cameras[n / 4 % PLACES], *second = &cameras[n / 4 / PLACES];
+        for (unsigned alone = 0; alone < 2; ++alone) {
+            ShineTickDraw draw = {.camera = first, .key = KEY, .runs = &nothing};
+            init();
+            begin(&views[0], false);
+            assert(!has_past || shine_tick_stream(&tick, &draw, NULL, NULL));
+            begin(&views[1], false);
+            assert(alone || shine_tick_stream(&tick, &draw, NULL, NULL));
+
+            ShineStreamRun runs[3], cut[3];
+            const ShineStreamChunk *crossing[2];
+            const ShineStreamView view = shine_tick_view(&tick, second, KEY);
+            ShineStreamRun *stop = shine_stream_cull(&chunk, 1, &view, runs, crossing);
+            shine_stream_cull_near(crossing, &view, stop - 1, cut);
+            draw.camera = second, draw.runs = runs;
+            assert(shine_tick_stream(&tick, &draw, cut, shades + 1));
+            drawn += send(picture, alone).of[0] > 0;
+        }
+        assert(!memcmp(sent[0], sent[1], sizeof sent[0]));
+    }
+    assert(drawn > PLACES * PLACES * 4);
 }
 
 // A list that has no room refuses its mesh. The mesh's next list is smaller and
@@ -980,6 +1027,7 @@ int main(void)
     test_exactly_flat();
     test_colors();
     test_shared_matrix();
+    test_repeated_key();
     test_refused_runs();
     test_broken_body();
     test_unexpected_near();
