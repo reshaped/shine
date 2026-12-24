@@ -1,13 +1,21 @@
 // Draw strips that a baker laid out in the order the TA takes them.
-// stream.S has the SH-4's loops. The C ones here say what those do.
+// stream.S has the SH-4's loops. The C ones here say what those do, and assert
+// what those don't check.
 #include "stream_send.h"
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
 
+_Static_assert(sizeof(ShineStreamCorner) == 12 && offsetof(ShineStreamCorner, x) == 4 &&
+               offsetof(ShineStreamCorner, y) == 6 && offsetof(ShineStreamCorner, z) == 8 &&
+               offsetof(ShineStreamCorner, shade) == 10, "a corner's layout");
+_Static_assert(sizeof(ShineStreamPlane) == 16 && offsetof(ShineStreamPlane, d) == 12,
+               "a plane's layout");
+
 #ifdef __sh__
-_Static_assert(sizeof(ShineStreamCorner) == 12 && sizeof(ShineStreamPlane) == 16 &&
-               sizeof(ShineStreamChunk) == 64 && sizeof(ShineStreamRun) == 8,
-               "stream.S layout");
+_Static_assert(sizeof(ShineStreamRun) == 8 && offsetof(ShineStreamRun, end) == 4,
+               "a run's layout");
+_Static_assert(sizeof(ShineStreamChunk) == 64 && offsetof(ShineStreamChunk, corners) == 32,
+               "a chunk's header has a cache line, and all else has the next");
 
 // List the clusters whose plane's product with the eye is above a number, and
 // return the end of the list. Neighbors that both show share a run.
@@ -30,12 +38,15 @@ void shine_stream_light(const uint32_t *normals, float *shades, size_t count,
                                half * unit * light.y, half * unit * light.z, 0.0f, ambient);
 }
 #else
+#include <assert.h>
+
 static ShineStreamRun *shine_stream_clusters(const ShineStreamPlane *planes, unsigned clusters,
                                              const ShineStreamCorner *corners, ShineStreamRun *runs,
                                              float eye_x, float eye_y, float eye_z, float eye_w,
                                              float above)
 {
     const ShineStreamCorner *open = NULL;
+    assert(clusters && (uintptr_t)planes % 8 == 0);
     for (const ShineStreamPlane *p = planes, *end = planes + clusters; p < end; ++p) {
         bool shows = p->x * eye_x + p->y * eye_y + p->z * eye_z + p->d * eye_w > above;
         if (shows && !open)
@@ -54,6 +65,7 @@ static ShineStreamRun *shine_stream_clusters(const ShineStreamPlane *planes, uns
 void shine_stream_light(const uint32_t *normals, float *shades, size_t count,
                         shz_vec3_t light, float ambient)
 {
+    assert(count);
     for (; count; --count) {
         uint32_t n = *normals++;
         float x = (float)(int32_t)n, y = (float)(int32_t)(n << 10), z = (float)(int32_t)(n << 20);
@@ -68,13 +80,15 @@ void *shine_stream_send(const ShineStreamRun *runs, void *sq, const void *shades
     for (; runs->first; ++runs) {
         if (!runs->end) {
             const uint32_t *header = runs->first;
+            assert((uintptr_t)header % 8 == 0);
             for (unsigned i = 0; i < 8; ++i)
                 packet[i] = header[i];
             packet += 8;
             continue;
         }
-        const ShineStreamCorner *end = runs->end;
-        for (const ShineStreamCorner *c = runs->first; c < end; ++c, packet += 8) {
+        const ShineStreamCorner *c = runs->first, *end = runs->end;
+        assert(end - c >= 2);
+        for (; c < end; ++c, packet += 8) {
             shz_vec4_t p = shz_xmtrx_transform_vec4(shz_vec4_init(1.0f, c->x, c->y, c->z));
             float inverse_z = shz_inv_sqrtf_fsrra(p.w * p.w);
             // A shade below 0 sets bit 28, which ends a strip. This takes the

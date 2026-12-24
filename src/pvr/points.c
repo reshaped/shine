@@ -4,10 +4,13 @@
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
 
-#ifdef __sh__
-_Static_assert(sizeof(ShinePointsCorner) == 8 && sizeof(ShinePointsPlace) == 16 &&
-               sizeof(ShineStreamRun) == 8, "points.S layout");
-#else
+_Static_assert(sizeof(ShinePointsCorner) == 8 && offsetof(ShinePointsCorner, control) == 4,
+               "a corner's layout");
+_Static_assert(sizeof(ShinePointsPlace) == 16 && offsetof(ShinePointsPlace, x) == 4 &&
+               offsetof(ShinePointsPlace, y) == 8 && offsetof(ShinePointsPlace, inverse_z) == 12,
+               "a place's layout");
+
+#ifndef __sh__
 #include <assert.h>
 
 static const float *step(const float *at, size_t stride)
@@ -18,7 +21,7 @@ static const float *step(const float *at, size_t stride)
 void shine_points_light_vertices(const float *normals, size_t stride, float *shades, size_t count,
                                  shz_vec3_t light, float ambient)
 {
-    assert(count);
+    assert(count && (uintptr_t)shades % 32 == 0);
     for (const float *n = normals; count; --count, n = step(n, stride)) {
         float lit = light.x * n[0] + light.y * n[1] + light.z * n[2];
         *shades++ = ambient + shz_fmaxf(lit, 0.0f);
@@ -30,7 +33,7 @@ size_t shine_points_project(const float *points, size_t stride, const void *shad
 {
     const uint32_t *shade = shades;
     size_t too_near = 0;
-    assert(count);
+    assert(count && (uintptr_t)places % 32 == 0);
     for (const float *at = points; count; --count, at = step(at, stride)) {
         // (1, x * z, y * z, z), where x and y are on the screen
         shz_vec4_t p = shz_xmtrx_transform_vec4(shz_vec4_init(1.0f, at[0], at[1], at[2]));
@@ -50,13 +53,14 @@ void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsP
     for (; runs->first; ++runs) {
         if (!runs->end) {
             const uint32_t *header = runs->first;
+            assert((uintptr_t)header % 8 == 0);
             for (unsigned i = 0; i < 8; ++i)
                 packet[i] = header[i];
             packet += 8;
             continue;
         }
         const ShinePointsCorner *c = runs->first, *end = runs->end;
-        assert(c < end);
+        assert(c < end && (uintptr_t)c % 8 == 0);
         for (; c < end; ++c, packet += 8) {
             const ShinePointsPlace *p = places + (int16_t)c->control / 16;
             // The low half has 16 times the point's number. The TA ignores it.
