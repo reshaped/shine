@@ -80,7 +80,8 @@ typedef struct ShineStreamLens ShineStreamLens; // the library's own
 
 // What shine_stream_cull needs of a mesh's camera, which is an affine matrix from
 // the grid to a view with +Z ahead. shine_tick_view makes one. Stretch and shrink
-// are never too small, and are exact for a camera that keeps right angles.
+// are never too small. Both are exact for a camera that keeps right angles, but
+// shrink is too big for one that squeezes the grid almost into a line.
 //
 // The camera may change before the list is sent. The list still holds all that
 // shows if the camera has turned about its eye by no more than max_turn

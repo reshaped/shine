@@ -643,6 +643,33 @@ static void test_points(void)
     assert(compared > 2000 && cut_meshes > 300);
 }
 
+// A camera can squeeze the grid almost into a line that is still many pixels
+// wide. Two triangles meet at a right angle here, along a ridge across the line.
+// Whichever way the camera skews the grid, one of them is clockwise on the
+// screen, so their cluster has to be listed.
+static void test_squeezed(void)
+{
+    static const ShineStreamCorner c[4] = {{0, 141, 141, 346, 0}, {0, -30000, 30000, 0, 0},
+                                           {0, 30000, -30000, 0, 0}, {0, 245, 245, -200, -4}};
+    static _Alignas(8) ShineStreamPlane plane;
+    static _Alignas(32) ShineStreamChunk chunk = {.corners = c, .planes = &plane, .clusters = 1, .radius = 42500};
+    const ShineStreamChunk *const crossing[2] = {&chunk, NULL};
+    const ShineStreamLens lens = shine_stream_lens(&screen);
+    chunk.header[SHINE_HEADER_ISP_WORD] = 2u << SHINE_ISP_CULL_SHIFT;
+    plane = plane_of(c, c + 4, unit((Point){0.683, 0.683, 0.259}), (Point){0, 0, 0});
+    assert(plane.x > 0.6f); // it can hide them
+    for (unsigned n = 0; n < 1000; ++n) {
+        const double roll = random_in(0, 6.283), skew = (n & 1 ? 1 : -1) * pow(10, random_in(-6, -3));
+        const shz_mat4x4_t camera = {.elem2D = {
+            {(float)(0.01 * cos(roll)), (float)(0.01 * sin(roll)), 0, 0},
+            {(float)(0.01 * cos(roll + skew)), (float)(0.01 * sin(roll + skew)), 0, 0},
+            {0, 0, 0, 0}, {0, 0, 3, 1}}};
+        const ShineStreamView view = shine_stream_view(&camera, &lens, 0, 0);
+        shine_stream_cull_near(crossing, &view, runs, cut);
+        assert(runs[0].first && !cut[0].first);
+    }
+}
+
 // Every second strip is off the screen here, so each of the others needs a run
 // of its own, and the list takes all of the room.
 static void test_room(void)
@@ -772,6 +799,7 @@ int main(void)
         shades[i] = random_shade(i & 1);
     test_streams();
     test_points();
+    test_squeezed();
     test_room();
     test_on_plane();
     test_rounding_when_sorted();

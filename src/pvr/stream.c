@@ -98,13 +98,13 @@ static inline float root(float square)
     return square * shz_inv_sqrtf_fsrra(square + 0x1p-126f);
 }
 
-// The most that a matrix can lengthen a vector, from the products of its
-// columns with each other. It is exact for columns at right angles, and never
-// too little.
-static float longest(float xx, float yy, float zz, float xy, float yz, float zx)
+// The square of the most that a matrix can lengthen a vector, from the products
+// of its columns with each other. It is exact for columns at right angles, and
+// never too little.
+static float longest_square(float xx, float yy, float zz, float xy, float yz, float zx)
 {
     xy = shz_fabsf(xy), yz = shz_fabsf(yz), zx = shz_fabsf(zx);
-    return root(shz_fmaxf(xx + xy + zx, shz_fmaxf(yy + xy + yz, zz + yz + zx)));
+    return shz_fmaxf(xx + xy + zx, shz_fmaxf(yy + xy + yz, zz + yz + zx));
 }
 
 // One side lets a point in while scale * x + (offset + half) * z is above 0, and
@@ -141,9 +141,16 @@ ShineStreamView shine_stream_view(const shz_mat4x4_t *camera, const ShineStreamL
     shz_vec4_t x = shz_xmtrx_transform_vec4(camera->col[0]);
     shz_vec4_t y = shz_xmtrx_transform_vec4(camera->col[1]);
     shz_vec4_t z = shz_xmtrx_transform_vec4(camera->col[2]);
-    float stretch = longest(x.x, y.y, z.z, x.y, y.z, x.z);
-    float shrink = longest(y.y * z.z - y.z * y.z, z.z * x.x - x.z * x.z, x.x * y.y - x.y * x.y,
-                           y.z * x.z - x.y * z.z, x.z * x.y - y.z * x.x, x.y * y.z - x.z * y.y);
+    float stretch = root(longest_square(x.x, y.y, z.z, x.y, y.z, x.z));
+
+    // Rounding can take up to 2^-21 of stretch's fourth power from the differences
+    // here. A camera that squeezes the grid almost into a line may leave nothing
+    // else of them. So add twice as much, which hardly matters for any other.
+    float shrink_square = longest_square(
+        y.y * z.z - y.z * y.z, z.z * x.x - x.z * x.z, x.x * y.y - x.y * x.y,
+        y.z * x.z - x.y * z.z, x.z * x.y - y.z * x.x, x.y * y.z - x.z * y.y);
+    float rounding = 0x1p-10f * stretch * stretch;
+    float shrink = root(shrink_square + rounding * rounding);
 
     // The eye is the point of the grid that the camera takes to 0. Cramer's rule
     // gives it times the determinant, which is its w. A camera that flattens the
