@@ -57,6 +57,10 @@ typedef struct ShineTickState {
     // Of the draw before. matrix is null if that was refused.
     const shz_mat4x4_t *matrix, *past_matrix;
 
+    // Of the mesh that shine_tick_view had last, if keep_size changed it: its
+    // matrix of the last tick, and what its draw takes instead. Else null.
+    const shz_mat4x4_t *spun, *stand_in;
+
     char *start, *free;    // lists and matrices go up from start
     Record *records, *end; // records go down from end
     uint32_t list_bytes[SHINE_HW_LIST_COUNT], list_left[SHINE_HW_LIST_COUNT];
@@ -77,6 +81,11 @@ static void *take(State *state, size_t bytes)
     void *at = state->free;
     state->free += whole_lines(bytes);
     return at;
+}
+
+static size_t room(const State *state)
+{
+    return (size_t)((char *)state->records - state->free);
 }
 
 static size_t slot_count(unsigned slot_shift)
@@ -240,7 +249,7 @@ void shine_tick_begin(ShineTick *tick, const ShineWorldView *view,
 
     state->free = state->start;
     state->records = state->end;
-    state->matrix = NULL;
+    state->matrix = state->spun = NULL;
     for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i)
         state->list_left[i] = state->list_bytes[i];
 }
@@ -276,11 +285,57 @@ static shz_vec4_t eye_of(const shz_mat4x4_t *camera)
                          shz_vec3_dot(x, yz));
 }
 
-ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key)
+// If a mesh turned by over 60 degrees, change last, its camera of the last tick.
+// The mean of last and this tick's camera then has the mesh as large as it is
+// now. The mean of an axis in two ticks is too short. With its length back, it is
+// the axis at half the turn. That is exact if the mesh turned about one of its
+// axes, as a wheel does, and close if not. Near 180 degrees the mean is too short
+// to have a direction. So over 150 the picture between has this tick's axis.
+//
+// Returns false, and changes nothing, if the mesh turned less, or if it changed
+// its size as well. A shadow on a floor does that, and has to stay the shadow of
+// what the mean shows.
+//
+// The columns of last are for (1, x, y, z), so the axes are its last three.
+static bool keep_size(const shz_mat4x4_t *camera, shz_mat4x4_t *last)
 {
-    const State *state = tick->state;
+    shz_vec4_t *axes = &last->col[1];
+    float squares[3], cosines[3]; // a cosine is times its square
+    bool is_far = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        shz_vec3_t now = camera->col[i].xyz;
+        squares[i] = shz_vec3_dot(now, now);
+        cosines[i] = shz_vec3_dot(now, axes[i].xyz);
+        is_far |= cosines[i] < 0.5f * squares[i];
+    }
+    if (!is_far)
+        return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        float square = shz_vec3_dot(axes[i].xyz, axes[i].xyz);
+        if (shz_fabsf(square - squares[i]) > 0.125f * squares[i])
+            return false;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        shz_vec3_t now = camera->col[i].xyz;
+        const float cos_150 = -0.866f;
+        if (cosines[i] < cos_150 * squares[i]) {
+            axes[i].xyz = now;
+            continue;
+        }
+        // The sum is 2 * (1 + cosine) times the square. Make it 4 times.
+        float stretch = shz_sqrtf(shz_divf(2.0f * squares[i], squares[i] + cosines[i]));
+        shz_vec3_t sum = shz_vec3_scale(shz_vec3_add(now, axes[i].xyz), stretch);
+        axes[i].xyz = shz_vec3_sub(sum, now);
+    }
+    return true;
+}
+
+ShineStreamView shine_tick_view(ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key)
+{
+    State *state = tick->state;
     ShineStreamView view = shine_stream_view(camera, &state->lens, tick->max_move, tick->max_turn);
     const shz_mat4x4_t *past = past_of(state, key);
+    state->spun = NULL;
     if (!past)
         return view;
 
@@ -290,6 +345,16 @@ ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camer
     shz_mat4x4_t last, step, between;
     shz_xmtrx_load_apply_4x4(&state->unproject, past);
     shz_xmtrx_store_4x4(&last);
+    if (room(state) >= MATRIX && keep_size(camera, &last)) {
+        const shz_mat4x4_t changed = {
+            .col = {last.col[1], last.col[2], last.col[3], last.col[0]},
+        };
+        shz_mat4x4_t *stand_in = take(state, MATRIX);
+        shine_stream_camera(&changed, &state->half_lens);
+        shz_xmtrx_store_aligned32_4x4(stand_in);
+        state->spun = past;
+        state->stand_in = stand_in;
+    }
     for (unsigned c = 0; c < 4; ++c) {
         for (unsigned r = 0; r < 3; ++r) {
             step.elem2D[c][r] = 0.5f * (last.elem2D[(c + 1) % 4][r] - camera->elem2D[c][r]);
@@ -331,11 +396,6 @@ ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camer
     view.eye = shz_vec4_init(0.0f, 0.0f, 0.0f, 0.0f);
     view.shrink = 1.0f;
     return view;
-}
-
-static size_t room(const State *state)
-{
-    return (size_t)((char *)state->records - state->free);
 }
 
 ShineStreamRun *shine_tick_runs(ShineTick *tick, size_t runs)
@@ -461,6 +521,8 @@ static void set_matrix(State *state, const ShineTickDraw *draw, uint16_t *slot)
     const shz_mat4x4_t *past = past_of(state, draw->key);
     if (!past && state->same_camera) // then nothing moves the mesh
         past = matrix;
+    if (past && past == state->spun)
+        past = state->stand_in;
     state->matrix = matrix;
     state->past_matrix = past;
 }

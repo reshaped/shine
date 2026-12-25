@@ -29,7 +29,9 @@ extern "C" {
 // arc instead, so what turns is drawn a little too small. If the camera turns
 // by 10 degrees, that puts the points of a 640x480 picture up to 1.7 pixels off.
 // A mesh that turns shrinks to the cosine of half its angle: to 0.87 at 60
-// degrees a tick, and to nothing at 180.
+// degrees a tick. A mesh of stream.h that turns farther, such as a wheel, keeps
+// its size. A body of points.h goes on shrinking, to nothing at 180, for its
+// meshes have to meet at their joints.
 //
 // Only the matrices of a mesh are blended. Its points and shades are the same in
 // both pictures. So a mesh that the program changes point by point, such as
@@ -53,9 +55,9 @@ typedef struct {
     // order.
     //
     // A mesh whose number wasn't in the last tick moves only as the camera
-    // does. So give a new number to a mesh that jumps, or that spins too fast
-    // to blend. If a number comes twice in a tick, each draw has its own
-    // camera. In the next tick, that number goes on from the first draw's.
+    // does. So give a new number to a mesh that jumps. If a number comes twice in
+    // a tick, each draw has its own camera. In the next tick, that number goes on
+    // from the first draw's.
     uint64_t key;
 
     // A list of runs, as stream.h or points.h has it. One that was written where
@@ -140,10 +142,13 @@ void shine_tick_begin(ShineTick *tick, const ShineWorldView *view,
 // or flatten it into a shadow. The result keeps the address of the camera, and
 // one in the tick's memory.
 //
+// Record the mesh before you call this for another. The tick finds here whether
+// the mesh turned by over 60 degrees, and its draw has to know that.
+//
 // Planes hide nothing of a mesh that turns far in a tick, nor of a shadow whose
 // key was in the last one. The list then has the clusters that face away too,
 // and the TA's cull mode hides them.
-ShineStreamView shine_tick_view(const ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key);
+ShineStreamView shine_tick_view(ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key);
 
 // Where to write the list of the next draw, if it has up to so many runs, its
 // end included. The tick takes only what the list turns out to need, once the

@@ -482,6 +482,29 @@ static Affine mean(const Affine *a, const Affine *b)
     return middle;
 }
 
+// The mesh in the picture between, as a list that shine_tick_view prepared has it.
+// If it turned by over 60 degrees and kept its size, the middle of an axis is
+// made as long as the axis is now. Over 150 degrees, it is the axis of now.
+static Affine middle_of(const Affine *last, const Affine *now)
+{
+    Affine middle = mean(last, now);
+    double cosines[3], squares[3];
+    bool is_far = false;
+    for (unsigned c = 0; c < 3; ++c) {
+        const double *a = last->c[c], *b = now->c[c];
+        squares[c] = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+        cosines[c] = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / squares[c];
+        is_far |= cosines[c] < 0.5;
+        if (fabs(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] - squares[c]) > squares[c] / 8)
+            return middle;
+    }
+    for (unsigned c = 0; is_far && c < 3; ++c)
+        for (unsigned r = 0; r < 3; ++r)
+            middle.c[c][r] = cosines[c] < -0.866 ? now->c[c][r]
+                                                 : middle.c[c][r] / sqrt((1 + cosines[c]) / 2);
+    return middle;
+}
+
 enum { HALF_SIDE = 30000 }; // of a square, in steps, to fill the grid as a baker would
 
 // Cull a square for both pictures. Returns whether either list has it.
@@ -544,7 +567,7 @@ static void test_cull(void)
 
         const bool is_listed = lists_square(&camera, key);
         last = through(&last_lens, &last);
-        const Affine between = mean(&last, &now);
+        const Affine between = middle_of(&last, &now);
         bool shows_now = shows(&now, HALF_SIDE), shows_between = shows(&between, HALF_SIDE);
         assert(is_listed || !(shows_now || shows_between));
         only_between += shows_between && !shows_now;
@@ -553,6 +576,110 @@ static void test_cull(void)
     // Planes alone would hide about 6,000, and the sides of the screen alone about
     // 8,200.
     assert(only_between > 200 && hidden > 9500);
+}
+
+enum { WHEEL = 7 }; // its key
+static ShineStreamCorner wheel[CORNERS];
+
+static void make_wheel(unsigned axle)
+{
+    for (unsigned i = 0; i < CORNERS; ++i) {
+        double angle = 2 * M_PI * i / CORNERS;
+        int16_t at[3];
+        at[axle] = i % 2 ? 100 : -100;
+        at[(axle + 1) % 3] = (int16_t)(400 * cos(angle));
+        at[(axle + 2) % 3] = (int16_t)(400 * sin(angle));
+        wheel[i] = (ShineStreamCorner){i, at[0], at[1], at[2], i == CORNERS - 1 ? -4 : 0};
+    }
+}
+
+static Affine roll(unsigned axle, double degrees)
+{
+    double c = cos(degrees * M_PI / 180), s = sin(degrees * M_PI / 180);
+    unsigned y = (axle + 1) % 3, z = (axle + 2) % 3;
+    Affine turn = {{{0}}};
+    turn.c[axle][axle] = 1;
+    turn.c[y][y] = c, turn.c[y][z] = s, turn.c[z][y] = -s, turn.c[z][z] = c;
+    return turn;
+}
+
+static void record_wheel(const Affine *to_view, bool is_prepared)
+{
+    static const uint32_t header[8] = {0x80840000};
+    static const ShineStreamRun runs[3] = {{header, NULL}, {wheel, wheel + CORNERS}, {NULL, NULL}};
+    shz_mat4x4_t camera = rounded(to_view);
+    ShineTickDraw draw = {.camera = &camera, .key = WHEEL, .runs = runs};
+    if (is_prepared)
+        shine_tick_view(&tick, &camera, WHEEL);
+    assert(shine_tick_stream(&tick, &draw, NULL, shades));
+    // The same mesh in another list.
+    draw.camera = NULL, draw.list = SHINE_HW_LIST_TRANS_POLY;
+    assert(shine_tick_stream(&tick, &draw, NULL, shades));
+}
+
+// Check wheel number n of a picture, in both of its lists.
+static void check_wheel(ShineTickPicture picture, unsigned n, const Affine *to_view)
+{
+    send(picture, 0);
+    for (unsigned i = 0; i < CORNERS; ++i) {
+        const float at[3] = {wheel[i].x, wheel[i].y, wheel[i].z};
+        Point p = transform(to_view, at);
+        double x = screen.cx + screen.scale_x * p.x / p.z;
+        double y = screen.cy + screen.scale_y * p.y / p.z;
+        for (unsigned list = 0; list <= SHINE_HW_LIST_TRANS_POLY; list += 2) {
+            const uint32_t *packet = sent[0][list] + 8 * (n * (CORNERS + 1) + 1 + i);
+            assert(is_vertex(packet) && packet[4] == i);
+            assert(hypot(shine_bits_f32(packet[1]) - x, shine_bits_f32(packet[2]) - y) < 0.05);
+        }
+    }
+}
+
+// A wheel turns about its axle while it and the camera move. Once it turns by
+// over 60 degrees, it has its own size in the picture between.
+static void test_wheel(void)
+{
+    const Affine views[2] = {view_from(0, 1, 0, 3, 2), view_from(0.1, 1, 0.2, 0, 1)};
+    for (unsigned n = 0; n < 3 * 180; ++n) {
+        const unsigned axle = n / 180, degrees = n % 180;
+        make_wheel(axle);
+        Affine place = random_place(random_in(-2, 2), 0, random_in(8, 20)), cameras[2];
+        const Affine turn = roll(axle, degrees);
+        init();
+        for (unsigned when = 0; when < 2; ++when) {
+            cameras[when] = times(&views[when], &place);
+            begin(&views[when], false);
+            record_wheel(&cameras[when], true);
+            place = times(&place, &turn);
+            place.c[3][0] += 0.2;
+        }
+        if (degrees >= 55 && degrees <= 65) // the camera turns too
+            continue;
+        const Affine between = middle_of(&cameras[0], &cameras[1]);
+        check_wheel(SHINE_TICK_BETWEEN, 0, &between);
+        check_wheel(SHINE_TICK_FINAL, 0, &cameras[1]);
+        const double *spoke = between.c[(axle + 1) % 3];
+        double size = 1000 * length(spoke[0], spoke[1], spoke[2]);
+        assert(size < 1.001 && size > (degrees < 60 ? 0.86 : 0.999));
+    }
+}
+
+// What the tick finds of a wheel is for the draws of that wheel alone: not for a
+// mesh with the same key, and not for one that has its place in a later tick.
+static void test_after_wheel(void)
+{
+    const Affine view = view_from(0, 0, 0, 0, 0), place = random_place(0, 0, 9);
+    const Affine turn = roll(0, 90), turned = times(&place, &turn), middle = mean(&place, &turned);
+    make_wheel(0);
+    init();
+    for (unsigned when = 0; when < 4; ++when) {
+        begin(&view, false);
+        record_wheel(when % 2 ? &turned : &place, when == 1);
+    }
+    check_wheel(SHINE_TICK_BETWEEN, 0, &middle);
+    begin(&view, false);
+    record_wheel(&place, true);
+    record_wheel(&turned, true);
+    check_wheel(SHINE_TICK_BETWEEN, 1, &turned);
 }
 
 // A light straight down and a level camera flatten a shadow. Through a lens of
@@ -1086,6 +1213,8 @@ int main(void)
     test_margin();
     test_cull();
     test_exactly_flat();
+    test_wheel();
+    test_after_wheel();
     test_colors();
     test_shared_matrix();
     test_repeated_key();
