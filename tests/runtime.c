@@ -9,6 +9,7 @@
 #include <shine/pvr/extrusion.h>
 #include <shine/pvr/cel.h>
 #include <shine/pvr/lit.h>
+#include <shine/pvr/sprite.h>
 #include "../src/pvr/frame.h"
 
 typedef struct {
@@ -222,6 +223,20 @@ static bool ram_open(ShineList list)
 static bool ram_close(void)
 {
     return true;
+}
+
+static void test_sprite_packets(void)
+{
+    alignas(32) uint32_t packets[16];
+    const uint32_t uv[] = {0x3f003f80u, 0x3f000000u, 0x3f800000u};
+    shine_pvr_sprite_head(packets, 1, 2, 4, 8, 0.5f);
+    shine_pvr_sprite_tail(packets + 8, 2, 4, 8, 0.5f, uv[0], uv[1], uv[2]);
+
+    // The TA infers the fourth depth. Word 12 is padding before the three UVs.
+    const float positions[] = {1, 8, 0.5f, 1, 2, 0.5f, 4, 2, 0.5f, 4, 8};
+    assert(packets[0] == SHINE_PVR_EOL);
+    assert(!memcmp(packets + 1, positions, sizeof positions));
+    assert(!memcmp(packets + 13, uv, sizeof uv));
 }
 
 static void test_materials_and_formats(void)
@@ -1457,6 +1472,32 @@ static void test_cel_strips(void)
     assert(shared == 2);
 }
 
+// The host can check the SH-4 cursor arithmetic without writing to the queues.
+static void test_direct_ta_cursor(void)
+{
+    ShineSqStream stream = {.direct_ta = 1};
+    uintptr_t start = SHINE_SQ_TA_BASE;
+    shine_sq_wrap_ta(&stream, start);
+    assert(shine_sq_ta_cursor(&stream) == start);
+
+    // Starting a new burst after 2048 packets reuses the first queue address.
+    // The logical cursor must retain the 64 KiB already sent.
+    stream.sq = (uint32_t *)((uintptr_t)stream.sq + 65536);
+    assert(shine_sq_ta_cursor(&stream) == start + 65536);
+    shine_sq_wrap_ta(&stream, shine_sq_ta_cursor(&stream));
+    assert((uintptr_t)stream.sq == SHINE_SQ_APERTURE);
+    assert(shine_sq_ta_cursor(&stream) == start + 65536);
+    stream.sq = (uint32_t *)((uintptr_t)stream.sq + 32);
+    assert(shine_sq_ta_cursor(&stream) == start + 65536 + 32);
+
+    // The last logical slot maps to SQ1 at the end of the first 64 KiB.
+    // Two more packets wrap the logical cursor at 8 MiB.
+    shine_sq_wrap_ta(&stream, start + 0x800000 - 32);
+    assert((uintptr_t)stream.sq == SHINE_SQ_APERTURE + 65536 - 32);
+    stream.sq = (uint32_t *)((uintptr_t)stream.sq + 64);
+    assert(shine_sq_ta_cursor(&stream) == start + 32);
+}
+
 static void test_modifier_packet(void)
 {
     _Alignas(32) uint32_t out[25];
@@ -1506,6 +1547,7 @@ static void test_modifier_side(void)
 int main(int argc, char **argv)
 {
     assert(argc >= 5);
+    test_direct_ta_cursor();
     test_lit_corners();
     test_outline();
     test_cel_strips();
@@ -1520,6 +1562,7 @@ int main(int argc, char **argv)
     mesh_asset(&view, argv[2], true);
     world(argv[3], true);
     world(argv[4], false);
+    test_sprite_packets();
     test_materials_and_formats();
     test_frontpage_api(&view, argv[4], argv[1]);
     test_round2_runtime();

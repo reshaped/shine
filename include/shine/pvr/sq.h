@@ -26,6 +26,12 @@ extern "C" {
 #define SHINE_SQ_MASK            0x03ffffe0u
 #define SHINE_SQ_TA_BASE         0x10000000u
 #define SHINE_SQ_TA_WINDOW_MASK  0x0000ffe0u
+// Direct bursts start in the first 64 KiB. Even the last start leaves
+// this many bytes before the end of the 8 MiB TA window.
+#define SHINE_SQ_TA_BURST_BYTES  0x007f0000u
+// Keep the full 8 MiB offset so a burst of exactly 64 KiB still moves
+// the cursor. Callers use that change to decide which lists to commit.
+#define SHINE_SQ_TA_CURSOR_MASK  0x007fffe0u
 #define SHINE_SQ_SEG_MASK        0xe0000000u
 #define SHINE_SQ_P2_SEG          0xa0000000u
 #define SHINE_SQ_AREA_MASK       0xfc000000u
@@ -71,6 +77,52 @@ SHINE_SQ_INLINE void shine_sq_wait(void)
 #endif
 }
 
+// Save and restore QACR0 and QACR1 to lend both queues to another writer.
+// Finish the current packet first. The binding holds no packet data.
+typedef struct {
+    uint32_t area0, area1;
+} ShineSqBinding;
+
+SHINE_SQ_INLINE ShineSqBinding shine_sq_binding(void)
+{
+    ShineSqBinding binding = {0u, 0u};
+#ifdef __sh__
+    binding.area0 = *(volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
+    binding.area1 = *(volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
+#endif
+    return binding;
+}
+
+SHINE_SQ_INLINE void shine_sq_set_binding(ShineSqBinding binding)
+{
+#ifdef __sh__
+    volatile uint32_t *qacr0 = (volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
+    volatile uint32_t *qacr1 = (volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
+    if (*qacr0 != binding.area0 || *qacr1 != binding.area1) {
+        shine_sq_wait();
+        *qacr0 = binding.area0;
+        *qacr1 = binding.area1;
+    }
+#else
+    (void)binding;
+#endif
+}
+
+// Direct TA bursts start in the first 64 KiB of the FIFO. Keep any higher
+// cursor bits in base while the physical SQ address advances.
+SHINE_SQ_INLINE void shine_sq_wrap_ta(ShineSqStream *stream, uintptr_t addr)
+{
+    stream->base = SHINE_SQ_TA_BASE |
+                   (addr & (SHINE_SQ_TA_CURSOR_MASK & ~SHINE_SQ_TA_WINDOW_MASK));
+    stream->sq = (uint32_t *)(SHINE_SQ_APERTURE | (addr & SHINE_SQ_TA_WINDOW_MASK));
+}
+
+SHINE_SQ_INLINE uintptr_t shine_sq_ta_cursor(const ShineSqStream *stream)
+{
+    uintptr_t addr = (uintptr_t)stream->sq + stream->base;
+    return SHINE_SQ_TA_BASE | (addr & SHINE_SQ_TA_CURSOR_MASK);
+}
+
 // Bind dest (32-byte aligned). Caller owns SQ0/SQ1 and QACR0/1 until done.
 // Rebinding to a different QACR area invalidates earlier SQ bindings.
 // Non-direct SQ bursts must stay within one 64 MiB QACR area.
@@ -84,19 +136,14 @@ SHINE_SQ_INLINE void shine_sq_bind(ShineSqStream *stream, void *dest, bool direc
         uint32_t area = direct_ta
             ? ((SHINE_SQ_TA_BASE >> SHINE_SQ_QACR_SHIFT) & SHINE_SQ_QACR_MASK)
             : (uint32_t)((addr >> SHINE_SQ_QACR_SHIFT) & SHINE_SQ_QACR_MASK);
-        volatile uint32_t *qacr0 = (volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
-        volatile uint32_t *qacr1 = (volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
-        // Both queues share this stream. Drain outstanding writes before
-        // changing the high destination bits for either queue.
-        if (*qacr0 != area || *qacr1 != area) {
-            shine_sq_wait();
-            *qacr0 = area;
-            *qacr1 = area;
+        ShineSqBinding binding = {area, area};
+        shine_sq_set_binding(binding);
+        if (direct_ta) {
+            shine_sq_wrap_ta(stream, addr);
+        } else {
+            stream->base = addr & ~(uintptr_t)SHINE_SQ_MASK;
+            stream->sq = (uint32_t *)(SHINE_SQ_APERTURE | (addr & SHINE_SQ_MASK));
         }
-        stream->base = direct_ta ? SHINE_SQ_TA_BASE
-                                 : (addr & ~(uintptr_t)SHINE_SQ_MASK);
-        stream->sq = (uint32_t *)(SHINE_SQ_APERTURE |
-            (addr & (direct_ta ? SHINE_SQ_TA_WINDOW_MASK : SHINE_SQ_MASK)));
         return;
     }
 #endif
@@ -110,22 +157,22 @@ SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
 {
 #ifdef __sh__
     if (stream->direct_ta)
-        return (void *)(SHINE_SQ_TA_BASE | ((uintptr_t)stream->sq & SHINE_SQ_TA_WINDOW_MASK));
+        return (void *)shine_sq_ta_cursor(stream);
     if (stream->base)
         return (void *)(stream->base | ((uintptr_t)stream->sq & SHINE_SQ_MASK));
 #endif
     return (void *)stream->sq;
 }
 
-// Wrap direct TA burst starts into the first 64 KiB of the 8 MiB FIFO window.
-// Contiguous packet bursts may advance past 64 KiB within that 8 MiB aperture.
-// shine_sq_cursor normalizes the returned address back into 64 KiB.
+// Return the first slot of a burst. On SH-4 a direct TA burst starts
+// in the first 64 KiB of the FIFO and can cross that boundary. Limit it
+// to SHINE_SQ_TA_BURST_BYTES to stay clear of the YUV converter.
+// The logical cursor wraps separately at 8 MiB.
 SHINE_SQ_INLINE uint32_t *shine_sq_prepare(ShineSqStream *stream)
 {
 #ifdef __sh__
     if (stream->direct_ta)
-        stream->sq = (uint32_t *)(SHINE_SQ_APERTURE |
-                                  ((uintptr_t)stream->sq & SHINE_SQ_TA_WINDOW_MASK));
+        shine_sq_wrap_ta(stream, shine_sq_ta_cursor(stream));
 #endif
     return (uint32_t *)__builtin_assume_aligned(stream->sq, 32);
 }
@@ -163,6 +210,94 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_words(uint32_t *sq, const uint32_t *word
     memcpy(out, words, SHINE_SQ_SLOT_WORDS * sizeof(uint32_t));
     shine_pvr_commit(out);
     return out + SHINE_SQ_SLOT_WORDS;
+#endif
+}
+
+// Copy count slots from words to sq and return the next slot. Each slot
+// holds eight words. Align words to 4 bytes and sq to 32. The two ranges
+// must be disjoint. A zero count leaves sq unchanged.
+//
+// On SH-4 a nonempty copy requires FPSCR.PR and FPSCR.SZ clear. Loads
+// and prefetches stop at the cache line containing the last source word.
+SHINE_SQ_INLINE uint32_t *shine_sq_emit_slots(uint32_t *sq, const uint32_t *words,
+                                              uint32_t count)
+{
+    uint32_t *out = (uint32_t *)__builtin_assume_aligned(sq, 32);
+#ifdef __sh__
+    if (!count)
+        return out;
+    // On the last pass p and ahead advance beyond their buffers. Keep them
+    // as integers until p is back at the end of the last slot.
+    const uintptr_t slot_bytes = SHINE_SQ_SLOT_WORDS * sizeof(*out);
+    // The stores predecrement p from a slot's end to its start. PREF sends it.
+    uintptr_t p = (uintptr_t)out + slot_bytes;
+    // The next slot's words can straddle two cache lines. If they do, this slot's
+    // loads bring in the first, so prefetch the line of the next slot's last word.
+    uintptr_t ahead = (uintptr_t)words + slot_bytes - sizeof(*words);
+    // On the last pass DT sets T. BT skips the source prefetch but
+    // still sends the packet. Preserve T through BF/S to end the loop.
+    //
+    // Both loops store pairs. Only an 8-byte-aligned source can load pairs.
+    if (!((uintptr_t)words & 7u)) {
+        __asm__ volatile(
+            "fschg\n"
+            "1:\n\t"
+            "fmov.d @%[s]+, dr0\n\t"
+            "dt     %[n]\n\t"
+            "fmov.d @%[s]+, dr2\n\t"
+            "add    #32, %[ahead]\n\t"
+            "fmov.d @%[s]+, dr4\n\t"
+            "fmov.d @%[s]+, dr6\n\t"
+            "fmov.d dr6, @-%[p]\n\t"
+            "fmov.d dr4, @-%[p]\n\t"
+            "fmov.d dr2, @-%[p]\n\t"
+            "fmov.d dr0, @-%[p]\n\t"
+            "bt     2f\n\t"
+            "pref   @%[ahead]\n"
+            "2:\n\t"
+            "pref   @%[p]\n\t"
+            "bf/s   1b\n\t"
+            " add   #64, %[p]\n\t"
+            "fschg"
+            : [p] "+&r"(p), [s] "+&r"(words), [ahead] "+&r"(ahead), [n] "+&r"(count),
+              "=m"(*(unsigned char (*)[])out)
+            : "m"(*(const unsigned char (*)[])words)
+            : "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "t");
+    } else {
+        __asm__ volatile(
+            "1:\n\t"
+            "fmov.s @%[s]+, fr0\n\t"
+            "dt     %[n]\n\t"
+            "fmov.s @%[s]+, fr1\n\t"
+            "add    #32, %[ahead]\n\t"
+            "fmov.s @%[s]+, fr2\n\t"
+            "fmov.s @%[s]+, fr3\n\t"
+            "fmov.s @%[s]+, fr4\n\t"
+            "fmov.s @%[s]+, fr5\n\t"
+            "fmov.s @%[s]+, fr6\n\t"
+            "fmov.s @%[s]+, fr7\n\t"
+            "fschg\n\t"
+            "fmov.d dr6, @-%[p]\n\t"
+            "fmov.d dr4, @-%[p]\n\t"
+            "fmov.d dr2, @-%[p]\n\t"
+            "fmov.d dr0, @-%[p]\n\t"
+            "fschg\n\t"
+            "bt     2f\n\t"
+            "pref   @%[ahead]\n"
+            "2:\n\t"
+            "pref   @%[p]\n\t"
+            "bf/s   1b\n\t"
+            " add   #64, %[p]"
+            : [p] "+&r"(p), [s] "+&r"(words), [ahead] "+&r"(ahead), [n] "+&r"(count),
+              "=m"(*(unsigned char (*)[])out)
+            : "m"(*(const unsigned char (*)[])words)
+            : "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "t");
+    }
+    return (uint32_t *)(p - slot_bytes);
+#else
+    for (; count; --count, words += SHINE_SQ_SLOT_WORDS)
+        out = shine_sq_emit_words(out, words);
+    return out;
 #endif
 }
 
@@ -365,6 +500,37 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
+// Emit a textured UV16 vertex with both packed colors. On SH-4 the
+// padding word between the UV pair and the colors is unspecified.
+SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_offset(uint32_t *sq, uint32_t cmd,
+                                                     float x, float y, float inv_z,
+                                                     uint32_t uv16, uint32_t argb,
+                                                     uint32_t oargb)
+{
+    uint32_t *out = (uint32_t *)__builtin_assume_aligned(sq, 32);
+#ifdef __sh__
+    uint32_t *p = out + 4;
+    __asm__ volatile(
+        "mov.l  %[argb], @(8, %[p])\n\t"
+        "mov.l  %[oargb], @(12, %[p])\n\t"
+        "mov.l  %[uv16], @%[p]\n\t"
+        "fmov.s %[inv], @-%[p]\n\t"
+        "fmov.s %[y], @-%[p]\n\t"
+        "fmov.s %[x], @-%[p]\n\t"
+        "mov.l  %[cmd], @-%[p]\n\t"
+        "pref   @%[p]"
+        : [p] "+&r"(p), "=m"(*(uint32_t (*)[8])out)
+        : [x] "f"(x), [y] "f"(y), [inv] "f"(inv_z),
+          [uv16] "r"(uv16), [argb] "r"(argb), [oargb] "r"(oargb), [cmd] "r"(cmd));
+    return p + SHINE_SQ_SLOT_WORDS;
+#else
+    ShinePvrVertex16 vtx = {cmd, x, y, inv_z, uv16, 0u, argb, oargb};
+    memcpy(out, &vtx, sizeof vtx);
+    shine_pvr_commit(out);
+    return out + SHINE_SQ_SLOT_WORDS;
+#endif
+}
+
 // Emit plain vertex words 0..3 and 6; words 4, 5, and 7 are unspecified on SH-4.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain(uint32_t *sq, uint32_t cmd,
                                                   float x, float y, float inv_z,
@@ -547,7 +713,8 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
         "fmov.s fr10, @-%[sq]\n\t"
         "bra    2f\n\t"
         " fmov.s fr9, @-%[sq]\n\t"
-        // A-C-B, then B-C-D. T remains set until the first PREF.
+        // A-C-B, then B-C-D. Preserve T from FCMP/GT across the first
+        // PREF. BF/S uses it to select the second face's first vertex.
         "1: fmov.s fr8, @-%[sq]\n\t"
         "fmov.s fr7, @-%[sq]\n\t"
         "fmov.s fr6, @-%[sq]\n\t"
@@ -555,13 +722,13 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
         "fmov.s fr1, @-%[sq]\n\t"
         "fmov.s fr0, @-%[sq]\n\t"
         "mov.l  %[cmd], @-%[sq]\n\t"
+        "pref   @%[sq]\n\t"
         "bf/s   3f\n\t"
-        " pref  @%[sq]\n\t"
+        " add   #40, %[sq]\n\t"
         "fmov   fr3, fr0\n\t"
         "fmov   fr4, fr1\n\t"
         "fmov   fr5, fr2\n\t"
-        "3: add #40, %[sq]\n\t"
-        "fmov.s fr5, @-%[sq]\n\t"
+        "3: fmov.s fr5, @-%[sq]\n\t"
         "fmov.s fr4, @-%[sq]\n\t"
         "pref   @%[sq]\n\t"
         "tst    %[pcw], %[pcw]\n\t"

@@ -201,7 +201,7 @@ typedef struct {
 } ShineWorldScene;
 
 // Projection parameters for the active camera. Choose world units so
-// the squared view depth of every projected point is a normal float.
+// each projected depth, including near_z, squares to a normal float.
 // The SH-4 uses FSRRA(z*z) for positive depths. Keep projected coordinates
 // within the PowerVR's input range, including corners outside the viewport.
 // The renderer clips individual edges only at the near plane.
@@ -224,6 +224,13 @@ typedef struct {
     uint8_t nx, ny, nz, pad1;
 } ShineWorldPlane;
 
+// A world can change its lighting without rewriting the corners.
+// The corner supplies alpha. Only the low 24 bits of rgb are used.
+// Textured blocks add offset after texturing. Plain blocks ignore it.
+typedef struct {
+    uint32_t rgb, offset;
+} ShineWorldShade;
+
 typedef struct __attribute__((aligned(8))) {
     shz_mat4x4_t scaled_mtx;
     ShineWorldPlane planes[6];
@@ -244,12 +251,24 @@ typedef struct __attribute__((aligned(8))) {
     unsigned occluder_capacity;
     float occluder_exit_y;
     ShinePvrWall *wall;
+    const ShineWorldShade *shades;
+    unsigned shade_count;
 } ShineWorldFrame;
 
 // Prepare frustum planes, eye, and scaled XMTRX once per camera view.
 // Prepared draws reload XMTRX from frame->scaled_mtx on entry.
 bool shine_world_frame_prepare(ShineWorldFrame *frame, const shz_mat4x4_t *view_mtx,
                                const ShineWorldView *view);
+
+// Set the table after shine_world_frame_prepare, which clears it on success.
+// The frame borrows shades through the last draw. Pass NULL or a count of
+// zero to use the corners' own colors again.
+//
+// For 12- and 16-byte corners, bits 0..11 of argb select the shade and bits
+// 24..31 supply alpha. Bits 12..23 are ignored. An index outside the table
+// selects shade zero. Compact corners ignore the table.
+void shine_world_frame_set_shades(ShineWorldFrame *frame,
+                                  const ShineWorldShade *shades, unsigned count);
 
 // Record selected two-sided opaque surfaces crossing exit_y to trim
 // shadow extrusions.

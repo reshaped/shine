@@ -4,7 +4,13 @@
 // try_start_core_locked() derive from KallistiOS (pvr_buffers.c, pvr_irq.c,
 // pvr_misc.c; BSD 3-clause KOS License; see THIRD_PARTY_NOTICES).
 #include <shine/dc_hw.h>
+#include <shine/pvr/header.h>
 #include <shine/pvr/sq.h>
+#ifndef __sh__
+// Keep the host model's register checks active in release builds.
+#undef NDEBUG
+#include <assert.h>
+#endif
 
 // PowerVR2 CLX2 / Holly ASIC register offsets (from 0xA05F8000).
 #define PVR_CHIP_ID          0x000u
@@ -65,8 +71,12 @@
 #define PVR_TA_GLOB_TILE     0x13cu
 #define PVR_TA_ALLOC_CTRL    0x140u
 #define PVR_TA_LIST_INIT     0x144u
+#define PVR_YUV_BASE         0x148u
+#define PVR_YUV_CONTROL      0x14cu
 #define PVR_TA_NEXT_OPB_INIT 0x164u
 #define PVR_FOG_TABLE        0x200u
+#define PVR_PALETTE          0x1000u
+#define PALETTE_COLORS       1024u
 
 // Holly System Bus offsets (from 0xA05F6800).
 #define SB_C2DSTAT           0x000u
@@ -82,6 +92,19 @@
 #define SB_IML6NRM           0x130u
 #define SB_IML6EXT           0x134u
 #define SB_IML6ERR           0x138u
+
+// SH-4 DMA controller offsets from 0xffa00000. Channel 2 feeds the TA.
+#define DMAC_SAR2            0x020u
+#define DMAC_DAR2            0x024u
+#define DMAC_DMATCR2         0x028u
+#define DMAC_CHCR2           0x02cu
+#define DMAC_DMAOR           0x040u
+#define DMAC_BYTES           0x044u
+
+// CHCR2_TA_BURST advances the source by 32 bytes per request.
+#define CHCR2_ENABLE         0x0001u
+#define CHCR2_ENDED          0x0002u
+#define CHCR2_TA_BURST       0x12c0u
 
 // Holly IRQ masks.
 #define IRQ_RENDER_END_VIDEO 0x000001u
@@ -133,15 +156,20 @@
 #define REGION_LIST_EMPTY    0x80000000u
 
 #define TA_POLYGON_INPUT     0x10000000u
+#define TA_YUV_INPUT         0x10800000u
 #define TA_TEX64_INPUT       0x11000000u
+#define YUV420_BLOCK_BYTES   384u
 
-// Lower 4 MiB pairs Chip 0 (TA1 + FB0) and Chip 1 (TA0 + FB1).
-// CORE stays isolated from TA binning and scanout; upper 4 MiB holds textures.
+// The 64-bit texture view interleaves equal spans of the two 32-bit banks.
+// Each chip holds one TA bank and one framebuffer below its texture span.
 #define VRAM_CHIP1_32        0x00400000u
-#define VRAM_CHIP_BUDGET_32  0x00200000u
-#define VRAM_TEX64_BASE      0x00400000u
-#define VRAM_TEX64_BYTES     0x00400000u
 #define VRAM_TOTAL_BYTES     0x00800000u
+#define VRAM_TEX64_BYTES     (SHINE_HW_TEXTURE_BYTES)
+#define VRAM_TEX64_BASE      (VRAM_TOTAL_BYTES - VRAM_TEX64_BYTES)
+#define VRAM_CHIP_BUDGET_32  (VRAM_TEX64_BASE / 2u)
+_Static_assert(VRAM_TEX64_BYTES > 0u && VRAM_TEX64_BYTES < VRAM_TOTAL_BYTES &&
+                   (VRAM_TEX64_BYTES % 256u) == 0u,
+               "The texture arena must leave two 128-byte-aligned TA + FB banks");
 #define VRAM_ALIGN           32u
 #define ISP_SPARE_BYTES      256u
 #define BG_PACKET_WORDS      15u
@@ -170,6 +198,16 @@ enum {
     TA_BANK_FILLING = 1,
     TA_BANK_READY = 2,
     TA_BANK_RENDERING = 3
+};
+
+// The list queue reserves channel 2 through its last transfer. A YUV
+// upload holds it until both DMA and conversion finish. If the channel
+// fails to stop, only shutdown or initialization can release it.
+enum {
+    DMA2_FREE = 0,
+    DMA2_LISTS = 1,
+    DMA2_YUV = 2,
+    DMA2_STUCK = 3
 };
 
 typedef struct {
@@ -238,18 +276,16 @@ typedef struct {
 #ifdef __sh__
 #define PVR_MMIO_BASE 0xa05f8000u
 #define SB_MMIO_BASE  0xa05f6800u
+#define DMAC_BASE     0xffa00000u
 #define VRAM32_BASE   0xa5000000u
 #define VRAM64_BASE   0xa4000000u
 #define SQ_BASE_ADDR  0xe0000000u
+// Select the uncached alias of RAM linked at 0x0c000000 or 0x8c000000.
+#define P2_SEGMENT    0xa0000000u
 
 #define SH4_CCR       (*(volatile uint32_t *)0xff00001cu)
 #define SH4_QACR0     (*(volatile uint32_t *)0xff000038u)
 #define SH4_QACR1     (*(volatile uint32_t *)0xff00003cu)
-#define SH4_SAR2      (*(volatile uint32_t *)0xffa00020u)
-#define SH4_DAR2      (*(volatile uint32_t *)0xffa00024u)
-#define SH4_DMATCR2   (*(volatile uint32_t *)0xffa00028u)
-#define SH4_CHCR2     (*(volatile uint32_t *)0xffa0002cu)
-#define SH4_DMAOR     (*(volatile uint32_t *)0xffa00040u)
 #define SH4_TCNT0     (*(volatile uint32_t *)0xffd8000cu)
 #define SH4_PCTRA     (*(volatile uint32_t *)0xff80002cu)
 #define SH4_PDTRA     (*(volatile uint16_t *)0xff800030u)
@@ -284,6 +320,21 @@ static inline void sb_write(uint32_t off, uint32_t val)
     *(volatile uint32_t *)(SB_MMIO_BASE + off) = val;
 }
 
+static inline uint32_t dmac_read(uint32_t off)
+{
+    return *(volatile uint32_t *)(DMAC_BASE + off);
+}
+
+static inline void dmac_write(uint32_t off, uint32_t val)
+{
+    *(volatile uint32_t *)(DMAC_BASE + off) = val;
+}
+
+static inline uint32_t dmac_prepare_source(const uint32_t *src)
+{
+    return (uint32_t)(uintptr_t)src & 0x1fffffe0u;
+}
+
 static inline volatile uint32_t *vram32_ptr(uint32_t offset_32)
 {
     return (volatile uint32_t *)(VRAM32_BASE + offset_32);
@@ -299,13 +350,13 @@ static inline uint32_t hw_irq_save(void)
     uint32_t sr, masked;
     __asm__ volatile("stc sr, %0" : "=r"(sr));
     masked = (sr & ~0x000000f0u) | 0x000000f0u;
-    __asm__ volatile("ldc %0, sr" : : "r"(masked) : "memory");
+    __asm__ volatile("ldc %0, sr" : : "r"(masked) : "t", "memory");
     return sr;
 }
 
 static inline void hw_irq_restore(uint32_t sr)
 {
-    __asm__ volatile("ldc %0, sr" : : "r"(sr) : "memory");
+    __asm__ volatile("ldc %0, sr" : : "r"(sr) : "t", "memory");
 }
 
 static inline void hw_cache_wb_range(const void *ptr, size_t bytes)
@@ -424,7 +475,7 @@ static void hw_enable_ocram(void)
 {
     uint32_t sr = hw_irq_save();
     void (*fn_p2)(void) =
-        (void (*)(void))((uintptr_t)&hw_enable_ocram_p2 | 0x20000000u);
+        (void (*)(void))((uintptr_t)&hw_enable_ocram_p2 | P2_SEGMENT);
     fn_p2();
     hw_irq_restore(sr);
 }
@@ -472,60 +523,16 @@ static bool hw_set_aica_cable(ShineHwCable cable)
 {
     uint32_t sr = hw_irq_save();
     bool (*fn_p2)(uint32_t) =
-        (bool (*)(uint32_t))((uintptr_t)&hw_set_aica_cable_p2 | 0x20000000u);
+        (bool (*)(uint32_t))((uintptr_t)&hw_set_aica_cable_p2 | P2_SEGMENT);
     bool ok = fn_p2((uint32_t)cable);
     hw_irq_restore(sr);
     return ok;
 }
 
-static void hw_dma2_init(void)
+static inline void hw_sq_point_at_ta(void)
 {
-    (void)SH4_CHCR2;
-    SH4_SAR2 = 0u;
-    SH4_DAR2 = 0u;
-    SH4_DMATCR2 = 0u;
-    SH4_CHCR2 = 0x12c0u;
-    SH4_DMAOR = (SH4_DMAOR & ~0x0006u) | 0x8201u;
-    sb_write(SB_LMMODE0, 0u);
-    sb_write(SB_LMMODE1, 0u);
     SH4_QACR0 = (TA_POLYGON_INPUT >> 24) & 0x1cu;
     SH4_QACR1 = (TA_POLYGON_INPUT >> 24) & 0x1cu;
-}
-
-static void hw_dma2_kick(const uint32_t *src, uint32_t target, uint32_t bytes)
-{
-    uintptr_t phys = (uintptr_t)src & 0x1fffffe0u;
-    (void)SH4_CHCR2;
-    SH4_CHCR2 = 0x12c0u;
-    SH4_SAR2 = (uint32_t)phys;
-    SH4_DAR2 = (target - TA_POLYGON_INPUT) * 2u;
-    SH4_DMATCR2 = bytes >> 5;
-    SH4_CHCR2 = 0x12c1u;
-    sb_write(SB_C2DSTAT, target);
-    sb_write(SB_C2DLEN, bytes);
-    sb_write(SB_C2DST, 1u);
-}
-
-static void hw_dma2_ack(void)
-{
-    uint32_t ctrl = SH4_CHCR2;
-    SH4_CHCR2 = ctrl & ~0x3u;
-}
-
-static bool hw_dma2_stop(void)
-{
-    uint32_t ctrl = SH4_CHCR2;
-    SH4_CHCR2 = ctrl & ~0x3u;
-    sb_write(SB_C2DST, 0u);
-    bool quiet = false;
-    for (uint32_t guard = 0u; guard < 65536u; ++guard) {
-        if ((sb_read(SB_C2DST) & 1u) == 0u && (SH4_CHCR2 & 1u) == 0u) {
-            quiet = true;
-            break;
-        }
-    }
-    sb_write(SB_ISTNRM, IRQ_DMA2_END);
-    return quiet;
 }
 
 #else // !__sh__ (Host mock silicon for unit tests)
@@ -533,16 +540,36 @@ static bool hw_dma2_stop(void)
 #define MOCK_OP_SINK_WORDS 16384u
 static uint32_t mock_pvr[0x2000u / 4u];
 static uint32_t mock_sb[0x200u / 4u];
+static uint32_t mock_dmac[DMAC_BYTES / 4u];
+static const uint32_t *mock_dma_src; // Only pointer bits 5..28 reach SAR2.
+static uint32_t mock_dma_stop_reads_left; // Only SB_C2DST reads count.
 static uint32_t mock_vram32[VRAM_TOTAL_BYTES / 4u];
-static uint8_t mock_vram64[VRAM_TOTAL_BYTES];
+static uint32_t mock_vram64[VRAM_TOTAL_BYTES / 4u];
 static uint32_t mock_op_sink[MOCK_OP_SINK_WORDS] __attribute__((aligned(32)));
 static uint32_t mock_tcnt0 = 0xffffffffu;
 static uint32_t mock_auto_progress = 1u;
 static bool mock_dma_stuck;
+static bool mock_irqs_masked;
+static uint32_t mock_burst_bytes;
+static uint32_t mock_masked_burst_bytes; // Reset when IRQs are unmasked.
+static uint32_t mock_longest_burst;
 static ShineHwCable mock_cable = SHINE_HW_CABLE_VGA;
+// Reading PVR_YUV_CONTROL latches both registers for the mock converter.
+// A pending base write also discards any partial frame.
+static uint32_t mock_yuv_base, mock_yuv_control;
+static bool mock_yuv_base_pending;
+static bool mock_yuv_partial; // Frame pending until YUV_END or a restart.
+static uint32_t mock_yuv_uploads;
 
 static inline uint32_t pvr_read(uint32_t off)
 {
+    if (off == PVR_YUV_CONTROL) {
+        if (mock_yuv_base_pending)
+            mock_yuv_partial = false;
+        mock_yuv_base_pending = false;
+        mock_yuv_base = mock_pvr[PVR_YUV_BASE >> 2];
+        mock_yuv_control = mock_pvr[PVR_YUV_CONTROL >> 2];
+    }
     return mock_pvr[(off & 0x1fffu) >> 2];
 }
 
@@ -556,6 +583,8 @@ static inline void pvr_write(uint32_t off, uint32_t val)
     }
     mock_write_count++;
     mock_pvr[(off & 0x1fffu) >> 2] = val;
+    if (off == PVR_YUV_BASE)
+        mock_yuv_base_pending = true;
     if (off == PVR_TA_LIST_INIT && (val & INIT_LISTS))
         mock_pvr[PVR_TA_ISP_CURRENT >> 2] = mock_pvr[PVR_TA_ISP_BASE >> 2];
 }
@@ -563,10 +592,47 @@ static inline void pvr_write(uint32_t off, uint32_t val)
 static inline void pvr_verify_write(uint32_t off, uint32_t val)
 {
     pvr_write(off, val);
+    (void)pvr_read(off);
+}
+
+// Unlike sb_read(SB_C2DST), this check leaves the stop countdown alone.
+static inline bool mock_dma_running(void)
+{
+    return (mock_sb[SB_C2DST >> 2] & 1u) != 0u;
+}
+
+static inline uint32_t dmac_read(uint32_t off)
+{
+    return mock_dmac[off >> 2];
+}
+
+static inline void dmac_write(uint32_t off, uint32_t val)
+{
+    assert(!mock_dma_running());
+    mock_dmac[off >> 2] = val;
+}
+
+static inline uint32_t dmac_prepare_source(const uint32_t *src)
+{
+    mock_dma_src = src;
+    return (uint32_t)(uintptr_t)src & 0x1fffffe0u;
+}
+
+static void mock_dma_start(void);
+
+static void mock_dma_end(void)
+{
+    mock_dma_stop_reads_left = 0u;
+    mock_sb[SB_C2DST >> 2] = 0u;
+    mock_sb[SB_C2DLEN >> 2] = 0u;
+    mock_dmac[DMAC_DMATCR2 >> 2] = 0u;
+    mock_dmac[DMAC_CHCR2 >> 2] |= CHCR2_ENDED;
 }
 
 static inline uint32_t sb_read(uint32_t off)
 {
+    if (off == SB_C2DST && mock_dma_stop_reads_left && --mock_dma_stop_reads_left == 0u)
+        mock_sb[SB_C2DST >> 2] = 0u;
     return mock_sb[(off & 0x1ffu) >> 2];
 }
 
@@ -574,9 +640,14 @@ static inline void sb_write(uint32_t off, uint32_t val)
 {
     if (off == SB_ISTNRM || off == SB_ISTERR) {
         mock_sb[off >> 2] &= ~val;
-        return;
+    } else if (off != SB_C2DST) {
+        assert((off != SB_C2DSTAT && off != SB_C2DLEN) || !mock_dma_running());
+        mock_sb[(off & 0x1ffu) >> 2] = val;
+    } else if (val & 1u) {
+        mock_dma_start();
+    } else if (mock_dma_running() && !mock_dma_stuck) {
+        mock_dma_stop_reads_left = 4u;
     }
-    mock_sb[(off & 0x1ffu) >> 2] = val;
 }
 
 static inline volatile uint32_t *vram32_ptr(uint32_t offset_32)
@@ -586,11 +657,23 @@ static inline volatile uint32_t *vram32_ptr(uint32_t offset_32)
 
 static inline volatile uint8_t *vram64_ptr(uint32_t offset_64)
 {
-    return &mock_vram64[offset_64 & (VRAM_TOTAL_BYTES - 1u)];
+    return (volatile uint8_t *)mock_vram64 + (offset_64 & (VRAM_TOTAL_BYTES - 1u));
 }
 
-static inline uint32_t hw_irq_save(void) { return 0u; }
-static inline void hw_irq_restore(uint32_t sr) { (void)sr; }
+static inline uint32_t hw_irq_save(void)
+{
+    uint32_t sr = mock_irqs_masked;
+    mock_irqs_masked = true;
+    return sr;
+}
+
+static inline void hw_irq_restore(uint32_t sr)
+{
+    mock_irqs_masked = sr != 0u;
+    if (!mock_irqs_masked)
+        mock_masked_burst_bytes = 0u;
+}
+
 static inline void hw_cache_wb_range(const void *ptr, size_t bytes)
 {
     (void)ptr;
@@ -600,6 +683,7 @@ static inline void hw_sq_emit32(uint32_t target_area, const uint32_t words[8])
 {
     (void)target_area;
     (void)words;
+    assert(!mock_dma_running());
     mock_pvr[PVR_TA_ISP_CURRENT >> 2] += 32u;
 }
 static inline void hw_sq_retire(void) {}
@@ -609,29 +693,120 @@ static inline bool hw_set_aica_cable(ShineHwCable cable)
     (void)cable;
     return true;
 }
-static inline void hw_dma2_init(void) {}
-static inline void hw_dma2_kick(const uint32_t *src, uint32_t target,
-                                uint32_t bytes)
+static inline void hw_sq_point_at_ta(void) {}
+
+// Expand Cb, Cr and four Y blocks to packed UYVY in the 64-bit texture
+// view. Each pair of rows shares chroma samples.
+static void mock_yuv420(const uint8_t *src, uint32_t bytes)
 {
-    (void)src;
-    (void)target;
-    mock_pvr[PVR_TA_ISP_CURRENT >> 2] += bytes;
+    uint32_t width = ((mock_yuv_control & 63u) + 1u) * 16u;
+    uint8_t *dst = (uint8_t *)mock_vram64 + mock_yuv_base;
+    ++mock_yuv_uploads;
+    mock_yuv_partial = true;
+    for (uint32_t i = 0; i < bytes / YUV420_BLOCK_BYTES;
+         ++i, src += YUV420_BLOCK_BYTES) {
+        uint32_t x0 = (16u * i) % width;
+        uint32_t y0 = (16u * i) / width * 16u;
+        for (uint32_t y = 0; y < 16u; ++y) {
+            uint8_t *row = dst + 2u * ((y0 + y) * width + x0);
+            for (uint32_t x = 0; x < 16u; x += 2u) {
+                uint32_t c = (y / 2u) * 8u + x / 2u;
+                uint32_t luma = 128u + (y / 8u * 2u + x / 8u) * 64u +
+                                (y % 8u) * 8u + x % 8u;
+                row[2u * x] = src[c];
+                row[2u * x + 1u] = src[luma];
+                row[2u * x + 2u] = src[64u + c];
+                row[2u * x + 3u] = src[luma + 1u];
+            }
+        }
+    }
 }
-static inline void hw_dma2_ack(void) {}
-static inline bool hw_dma2_stop(void)
+
+// The mock consumes the data immediately. Channel 2 stays busy until
+// the transfer ends or a stop takes effect.
+static void mock_dma_start(void)
 {
-    if (mock_dma_stuck)
-        return false;
-    mock_sb[SB_C2DST >> 2] = 0u;
-    sb_write(SB_ISTNRM, IRQ_DMA2_END);
-    return true;
+    uint32_t bytes = mock_sb[SB_C2DLEN >> 2];
+    assert(!mock_dma_running());
+    assert(mock_dmac[DMAC_CHCR2 >> 2] == (CHCR2_TA_BURST | CHCR2_ENABLE));
+    assert(bytes && mock_dmac[DMAC_DMATCR2 >> 2] * 32u == bytes);
+    mock_sb[SB_C2DST >> 2] = 1u;
+    if (mock_sb[SB_C2DSTAT >> 2] == TA_YUV_INPUT)
+        mock_yuv420((const uint8_t *)mock_dma_src, bytes);
+    else
+        mock_pvr[PVR_TA_ISP_CURRENT >> 2] += bytes;
 }
 #endif
+
+static void hw_dma2_init(void)
+{
+    (void)dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_SAR2, 0u);
+    dmac_write(DMAC_DAR2, 0u);
+    dmac_write(DMAC_DMATCR2, 0u);
+    dmac_write(DMAC_CHCR2, CHCR2_TA_BURST);
+    dmac_write(DMAC_DMAOR, (dmac_read(DMAC_DMAOR) & ~0x0006u) | 0x8201u);
+    sb_write(SB_LMMODE0, 0u);
+    sb_write(SB_LMMODE1, 0u);
+    hw_sq_point_at_ta();
+}
+
+// While SB_C2DST reads 1, only a stop request may write channel 2.
+// Wait for it to read 0 before programming the other registers.
+static inline bool hw_dma2_idle(void)
+{
+    return (sb_read(SB_C2DST) & 1u) == 0u;
+}
+
+// Call with channel 2 idle. Align src to 32 bytes and pass a positive
+// multiple of 32 for bytes.
+static void hw_dma2_kick(const uint32_t *src, uint32_t target, uint32_t bytes)
+{
+    (void)dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_CHCR2, CHCR2_TA_BURST);
+    dmac_write(DMAC_SAR2, dmac_prepare_source(src));
+    dmac_write(DMAC_DAR2, (target - TA_POLYGON_INPUT) * 2u);
+    dmac_write(DMAC_DMATCR2, bytes >> 5);
+    dmac_write(DMAC_CHCR2, CHCR2_TA_BURST | CHCR2_ENABLE);
+    sb_write(SB_C2DSTAT, target);
+    sb_write(SB_C2DLEN, bytes);
+    sb_write(SB_C2DST, 1u);
+}
+
+static void hw_dma2_ack(void)
+{
+    uint32_t ctrl = dmac_read(DMAC_CHCR2);
+    dmac_write(DMAC_CHCR2, ctrl & ~(CHCR2_ENABLE | CHCR2_ENDED));
+}
+
+static bool hw_dma2_stop(void)
+{
+    sb_write(SB_C2DST, 0u);
+    for (uint32_t guard = 0u; !hw_dma2_idle(); ++guard) {
+        if (guard == 65536u)
+            return false;
+    }
+    hw_dma2_ack();
+    sb_write(SB_ISTNRM, IRQ_DMA2_END);
+    // A stopped upload can leave the converter expecting more data.
+    // Restart it and wait for the write before allowing texture bursts.
+    pvr_write(PVR_YUV_BASE, 0u);
+    (void)pvr_read(PVR_YUV_CONTROL);
+    return true;
+}
+
+typedef struct {
+    ShineHwCallback fn;
+    void *arg;
+} Callback;
+
+typedef struct {
+    Callback vsync, hsync, eor, wait;
+} Callbacks;
 
 static struct {
     bool initialized;
     bool shutting_down;
-    bool dma_fault;
     volatile uint8_t in_callback;
     ShineHwConfig cfg;
     void (*irq_remove)(void *ctx);
@@ -653,6 +828,8 @@ static struct {
     uint32_t fb_clip_x;
     uint32_t fb_clip_y;
     uint32_t fb_read_size;
+    uint32_t video_start_x;
+    uint32_t video_start_y;
     uint32_t fb_read_ctrl;
     uint32_t fb_write_ctrl;
     uint32_t fb_write_stride;
@@ -704,7 +881,9 @@ static struct {
     DmaJob dma_q[DMA_QUEUE_CAP];
     volatile uint8_t dma_head;
     volatile uint8_t dma_tail;
-    volatile uint8_t dma_busy;
+    volatile uint8_t dma_owner;
+    volatile bool dma_head_started;
+    volatile uint32_t yuv_pending_irqs; // Mask of pending DMA2 and YUV end IRQs.
     SharedModSpan tm_spans[TM_MAX_SPANS];
     uint8_t tm_span_count;
     uint32_t tm_shared_bytes;
@@ -719,7 +898,6 @@ static struct {
     volatile uint32_t ta_start_tcnt;
     volatile uint32_t ta_done;
     volatile uint32_t dma_start_tcnt;
-    volatile uint32_t render_start_tcnt;
     volatile bool ta_dirty; // an overflow left the TA needing a reset
     volatile uint32_t render_start_blank; // vblank_count as CORE started
     volatile uint8_t scene_bank; // TA bank of the scene submitted last
@@ -730,15 +908,7 @@ static struct {
     volatile ShineHwFlip last_flip;
     volatile ShineHwStats stats;
 
-    // Callbacks.
-    ShineHwCallback vsync_cb;
-    void *vsync_arg;
-    ShineHwCallback hsync_cb;
-    void *hsync_arg;
-    ShineHwCallback eor_cb;
-    void *eor_arg;
-    ShineHwCallback wait_cb;
-    void *wait_arg;
+    Callbacks callbacks;
 
     // 64-bit Texture VRAM allocator state.
     VramBlock blocks[VRAM_MAX_BLOCKS];
@@ -791,10 +961,16 @@ static inline bool hw_wait_expired(uint32_t start_blank, uint32_t max_blanks,
 
 static inline void hw_invoke_wait_cb(void)
 {
-    if (!g_hw.wait_cb)
+    if (!g_hw.callbacks.wait.fn)
+        return;
+    // Snapshot the hook and argument together. The wait itself needs IRQs.
+    uint32_t sr = hw_irq_save();
+    Callback wait = g_hw.callbacks.wait;
+    hw_irq_restore(sr);
+    if (!wait.fn)
         return;
     g_hw.in_callback++;
-    g_hw.wait_cb(g_hw.wait_arg);
+    wait.fn(wait.arg);
     g_hw.in_callback--;
 }
 
@@ -1110,16 +1286,24 @@ static void reset_list_cursors(void)
 
 static inline bool submission_owns_buffers(void)
 {
-    return g_hw.scene_submitted || g_hw.ta_sealed || g_hw.dma_busy != 0u ||
-           g_hw.texture_render || g_hw.dma_fault;
+    return g_hw.scene_submitted || g_hw.ta_sealed ||
+           g_hw.dma_owner != DMA2_FREE || g_hw.texture_render;
+}
+
+// DMA2_FREE can coincide with a previous owner's transfer. A YUV upload
+// can hold the TA input after its DMA completes.
+static inline bool dma2_available(void)
+{
+    return g_hw.dma_owner == DMA2_FREE && hw_dma2_idle();
 }
 
 static void abort_ta_and_dma_locked(uint8_t bank)
 {
-    // A timeout does not release the source buffer. Keep the fault latched
-    // if channel 2 could still be reading from it.
+    g_hw.dma_head_started = false;
+    // DMA can still read the source after a timeout. A failed stop
+    // keeps both the buffer and the channel reserved.
     if (!hw_dma2_stop()) {
-        g_hw.dma_fault = true;
+        g_hw.dma_owner = DMA2_STUCK;
         g_hw.stats.ta_busy = 0u;
         g_hw.ta_sealed = false;
         g_hw.inflight_ta_bank = -1;
@@ -1134,7 +1318,7 @@ static void abort_ta_and_dma_locked(uint8_t bank)
     g_hw.inflight_ta_bank = -1;
     g_hw.dma_head = 0u;
     g_hw.dma_tail = 0u;
-    g_hw.dma_busy = 0u;
+    g_hw.dma_owner = DMA2_FREE;
     g_hw.ta_bank_state[bank] = TA_BANK_FREE;
 }
 
@@ -1241,7 +1425,7 @@ static void try_start_core_locked(void)
     }
 
     sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
-    g_hw.render_start_tcnt = hw_timer_now();
+    g_hw.stats.render_start_tcnt = hw_timer_now();
     pvr_write(PVR_START_RENDER, 0xffffffffu);
 
     // Move TA behind PVR_START_RENDER when chip-isolated; skip after a dropped
@@ -1304,44 +1488,60 @@ static void finalize_ta_locked(void)
 // submissions, so also wait for the foreground to seal the scene.
 static bool ta_lists_complete_locked(void)
 {
-    return g_hw.ta_sealed && g_hw.stats.ta_busy && !g_hw.dma_busy &&
+    return g_hw.ta_sealed && g_hw.stats.ta_busy && g_hw.dma_owner == DMA2_FREE &&
            g_hw.stats.lists_sent != 0u &&
            (g_hw.stats.lists_done & g_hw.stats.lists_sent) ==
                g_hw.stats.lists_sent;
 }
 
+static void dma_start_next_locked(void)
+{
+    // If the channel is busy, the next DMA end interrupt retries this job.
+    if (!hw_dma2_idle())
+        return;
+    // An idle channel can still have an interrupt pending. Clear it so
+    // the previous transfer cannot count as our first completion.
+    if (!g_hw.stats.dma_jobs) {
+        sb_write(SB_ISTNRM, IRQ_DMA2_END);
+        g_hw.dma_start_tcnt = hw_timer_now();
+    }
+    const DmaJob *job = &g_hw.dma_q[g_hw.dma_head];
+    g_hw.dma_head_started = true;
+    hw_dma2_kick(job->src, job->target, job->bytes);
+}
+
 static void dma_enqueue_locked(const uint32_t *src, uint32_t target,
                                uint32_t bytes)
 {
-    if (!bytes || g_hw.dma_fault)
+    if (!bytes)
         return;
-    g_hw.stats.dma_bytes += bytes;
-    ++g_hw.stats.dma_jobs;
     uint8_t tail = g_hw.dma_tail;
     g_hw.dma_q[tail].src = src;
     g_hw.dma_q[tail].target = target;
     g_hw.dma_q[tail].bytes = bytes;
     g_hw.dma_tail = (uint8_t)((tail + 1u) & (DMA_QUEUE_CAP - 1u));
-    if (!g_hw.dma_busy) {
-        g_hw.dma_busy = 1u;
-        g_hw.dma_start_tcnt = hw_timer_now();
-        uint8_t head = g_hw.dma_head;
-        g_hw.dma_head = (uint8_t)((head + 1u) & (DMA_QUEUE_CAP - 1u));
-        hw_dma2_kick(g_hw.dma_q[head].src, g_hw.dma_q[head].target,
-                     g_hw.dma_q[head].bytes);
+    if (g_hw.dma_owner == DMA2_FREE) {
+        g_hw.dma_owner = DMA2_LISTS;
+        dma_start_next_locked();
     }
 }
 
 static void dma_step_locked(void)
 {
-    if (g_hw.dma_head != g_hw.dma_tail) {
+    // The previous owner's interrupt can start the queue. Only a job
+    // this driver started can count as complete and leave the queue.
+    if (g_hw.dma_head_started) {
         uint8_t head = g_hw.dma_head;
+        g_hw.stats.dma_bytes += g_hw.dma_q[head].bytes;
+        ++g_hw.stats.dma_jobs;
         g_hw.dma_head = (uint8_t)((head + 1u) & (DMA_QUEUE_CAP - 1u));
-        hw_dma2_kick(g_hw.dma_q[head].src, g_hw.dma_q[head].target,
-                     g_hw.dma_q[head].bytes);
-    } else if (g_hw.dma_busy) {
+        g_hw.dma_head_started = false;
+    }
+    if (g_hw.dma_head != g_hw.dma_tail) {
+        dma_start_next_locked();
+    } else {
         g_hw.stats.dma_time = g_hw.dma_start_tcnt - hw_timer_now();
-        g_hw.dma_busy = 0u;
+        g_hw.dma_owner = DMA2_FREE;
     }
 }
 
@@ -1387,6 +1587,18 @@ static uint32_t detect_capabilities(uint32_t *span_sort_out)
     return caps;
 }
 
+// Zero bytes per pixel marks a gap in ShineHwFbFormat. Valid entries
+// supply the VRAM budget and both framebuffer register encodings.
+static const struct {
+    uint8_t bytes, write_fmt, read_depth;
+} fb_formats[] = {
+    [SHINE_HW_FB_RGB565]   = {2u, 1u, 1u},
+    [SHINE_HW_FB_RGB555]   = {2u, 0u, 0u},
+    [SHINE_HW_FB_ARGB1555] = {2u, 3u, 0u},
+    [SHINE_HW_FB_RGB888]   = {3u, 4u, 2u},
+    [SHINE_HW_FB_ARGB8888] = {4u, 6u, 3u},
+};
+
 static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
                                    uint32_t *eff_w_out, uint32_t *eff_h_out)
 {
@@ -1407,11 +1619,11 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
     if (height < 32u || height > 576u)
         return false;
 
-    uint32_t bpp_bytes = 2u;
-    if (cfg->fb_format == SHINE_HW_FB_RGB888)
-        bpp_bytes = 3u;
-    else if (cfg->fb_format == SHINE_HW_FB_ARGB8888)
-        bpp_bytes = 4u;
+    if ((unsigned)cfg->fb_format >= sizeof(fb_formats) / sizeof(fb_formats[0]))
+        return false;
+    uint32_t bpp_bytes = fb_formats[cfg->fb_format].bytes;
+    if (!bpp_bytes)
+        return false;
     uint32_t fb_bytes = align_up(width * height * bpp_bytes, 32u);
     if (fb_bytes >= VRAM_CHIP_BUDGET_32)
         return false;
@@ -1466,34 +1678,9 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     g_hw.flicker_free = flicker_free;
     g_hw.pure_interlace = pure_interlace;
 
-    uint32_t bpp_bits = 16u;
-    uint32_t write_fmt = 1u; // RGB565
-    uint32_t read_depth = 1u;
-    switch (cfg->fb_format) {
-    case SHINE_HW_FB_RGB555:
-        write_fmt = 0u;
-        read_depth = 0u;
-        break;
-    case SHINE_HW_FB_ARGB1555:
-        write_fmt = 3u;
-        read_depth = 0u;
-        break;
-    case SHINE_HW_FB_RGB888:
-        bpp_bits = 24u;
-        write_fmt = 4u;
-        read_depth = 2u;
-        break;
-    case SHINE_HW_FB_ARGB8888:
-        bpp_bits = 32u;
-        write_fmt = 6u;
-        read_depth = 3u;
-        break;
-    case SHINE_HW_FB_RGB565:
-    default:
-        write_fmt = 1u;
-        read_depth = 1u;
-        break;
-    }
+    uint32_t bpp_bits = fb_formats[cfg->fb_format].bytes * 8u;
+    uint32_t write_fmt = fb_formats[cfg->fb_format].write_fmt;
+    uint32_t read_depth = fb_formats[cfg->fb_format].read_depth;
 
     // Signal generator timing registers.
     uint32_t line_clocks, lines, hblank_start, hblank_end, hsync_w;
@@ -1682,8 +1869,10 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     pvr_verify_write(PVR_HBLANK, hblank);
     pvr_verify_write(PVR_VBLANK, vblank);
     pvr_verify_write(PVR_SYNC_WIDTH, sync_width);
-    pvr_verify_write(PVR_VIDEO_START_X, origin_x);
-    pvr_verify_write(PVR_VIDEO_START_Y, origin_y1 | (origin_y2 << 16));
+    g_hw.video_start_x = origin_x;
+    g_hw.video_start_y = origin_y1 | (origin_y2 << 16);
+    pvr_verify_write(PVR_VIDEO_START_X, g_hw.video_start_x);
+    pvr_verify_write(PVR_VIDEO_START_Y, g_hw.video_start_y);
     pvr_verify_write(PVR_HBLANK_IRQ, hblank_irq);
 
     pvr_write(PVR_FB_CLIP_X, g_hw.fb_clip_x);
@@ -1733,32 +1922,20 @@ bool shine_hw_init(const ShineHwConfig *cfg)
 
     if (g_hw.initialized)
         shine_hw_shutdown();
-    // Reinitialization clears the driver state, including the fault latch.
-    if (g_hw.dma_fault && !hw_dma2_stop())
+    // A previous owner or a failed stop may have left channel 2 busy.
+    // Stop it before programming the other registers.
+    if (!hw_dma2_stop()) {
+        g_hw.dma_owner = DMA2_STUCK;
         return false;
+    }
 
     if (cfg->enable_ocram)
         hw_enable_ocram();
 
     uint32_t sr = hw_irq_save();
-    ShineHwCallback saved_vsync_cb = g_hw.vsync_cb;
-    void *saved_vsync_arg = g_hw.vsync_arg;
-    ShineHwCallback saved_hsync_cb = g_hw.hsync_cb;
-    void *saved_hsync_arg = g_hw.hsync_arg;
-    ShineHwCallback saved_eor_cb = g_hw.eor_cb;
-    void *saved_eor_arg = g_hw.eor_arg;
-    ShineHwCallback saved_wait_cb = g_hw.wait_cb;
-    void *saved_wait_arg = g_hw.wait_arg;
-
+    Callbacks callbacks = g_hw.callbacks;
     __builtin_memset(&g_hw, 0, sizeof(g_hw));
-    g_hw.vsync_cb = saved_vsync_cb;
-    g_hw.vsync_arg = saved_vsync_arg;
-    g_hw.hsync_cb = saved_hsync_cb;
-    g_hw.hsync_arg = saved_hsync_arg;
-    g_hw.eor_cb = saved_eor_cb;
-    g_hw.eor_arg = saved_eor_arg;
-    g_hw.wait_cb = saved_wait_cb;
-    g_hw.wait_arg = saved_wait_arg;
+    g_hw.callbacks = callbacks;
     g_hw.cfg = *cfg;
     g_hw.irq_remove = cfg->host.remove_irq;
     g_hw.irq_ctx = cfg->host.ctx;
@@ -1805,6 +1982,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
         pvr_write(PVR_FEED_CONFIG, 0x00800408u);
     pvr_write(PVR_SHADOW_SCALE, 0u);
     pvr_write(PVR_CULL_VALUE, float_bits(0.01f));
+    pvr_write(PVR_PALETTE_FMT, SHINE_HW_PAL_ARGB1555);
     pvr_write(PVR_PERP_VALUE, 0u);
     pvr_write(PVR_SPAN_SORT, span_sort);
     pvr_write(PVR_FOG_DENSITY, 0xff07u);
@@ -1818,10 +1996,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     pvr_write(PVR_SHADOW_SCALE, 1u);
     pvr_write(PVR_PARAM_CONFIG,
               (core_rev == 6u) ? 0x0027df77u : 0x0007df77u);
-    for (uint32_t i = 0; i < 128u; ++i) {
-        uint32_t e = (((0xffu - i) & 0xffu) << 8) | ((0xfeu - i) & 0xffu);
-        pvr_write(PVR_FOG_TABLE + i * 4u, e);
-    }
+    shine_hw_set_fog_table(NULL);
 
     hw_dma2_init();
     shine_hw_vram_reset();
@@ -1841,21 +2016,23 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
         return shine_hw_init(cfg);
     if (!compute_effective_mode(cfg, g_hw.capabilities, NULL, NULL))
         return false;
-    if (shine_hw_scene_open() || g_hw.texture_render || g_hw.dma_fault)
+    if (shine_hw_scene_open() || g_hw.texture_render || shine_hw_dma_faulted())
         return false;
 
     // Drain any in-flight TA / CORE / Ch2 DMA work before altering scanout.
     uint32_t guard = 0;
-    while ((g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy) &&
+    while ((g_hw.stats.ta_busy || g_hw.stats.core_busy ||
+            g_hw.dma_owner != DMA2_FREE) &&
            guard++ < 500000u) {
         hw_invoke_wait_cb();
     }
-    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy)
+    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_owner != DMA2_FREE)
         return false;
 
     uint32_t sr = hw_irq_save();
-    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy ||
-        shine_hw_scene_open() || g_hw.texture_render) {
+    if (g_hw.stats.ta_busy || g_hw.stats.core_busy ||
+        !dma2_available() || shine_hw_scene_open() ||
+        g_hw.texture_render) {
         hw_irq_restore(sr);
         return false;
     }
@@ -1890,7 +2067,6 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
     g_hw.stats.lists_done = 0u;
     g_hw.dma_head = 0u;
     g_hw.dma_tail = 0u;
-    g_hw.dma_busy = 0u;
     g_hw.scene_open = false;
     g_hw.scene_submitted = false;
     g_hw.display_frame_queued = false;
@@ -1907,13 +2083,19 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
 
 bool shine_hw_dma_faulted(void)
 {
-    return g_hw.dma_fault;
+    return g_hw.dma_owner == DMA2_STUCK;
 }
 
 void shine_hw_shutdown(void)
 {
-    if (!g_hw.initialized || g_hw.shutting_down || g_hw.in_callback)
+    if (g_hw.shutting_down || g_hw.in_callback)
         return;
+    if (!g_hw.initialized) {
+        // A stop can fail during initialization or shutdown. Retry it here.
+        if (shine_hw_dma_faulted() && hw_dma2_stop())
+            g_hw.dma_owner = DMA2_FREE;
+        return;
+    }
     uint32_t sr = hw_irq_save();
     g_hw.shutting_down = true;
     g_hw.initialized = false;
@@ -1937,14 +2119,7 @@ void shine_hw_shutdown(void)
     g_hw.clock_ctx = NULL;
     __builtin_memset(&g_hw.cfg.host, 0, sizeof(g_hw.cfg.host));
 
-    g_hw.vsync_cb = NULL;
-    g_hw.vsync_arg = NULL;
-    g_hw.hsync_cb = NULL;
-    g_hw.hsync_arg = NULL;
-    g_hw.eor_cb = NULL;
-    g_hw.eor_arg = NULL;
-    g_hw.wait_cb = NULL;
-    g_hw.wait_arg = NULL;
+    g_hw.callbacks = (Callbacks){0};
 
     for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i) {
         g_hw.list_base[i] = NULL;
@@ -1959,8 +2134,8 @@ void shine_hw_shutdown(void)
     g_hw.stats.lists_done = 0u;
     g_hw.dma_head = 0u;
     g_hw.dma_tail = 0u;
-    g_hw.dma_busy = 0u;
-    g_hw.dma_fault = !dma_quiet;
+    g_hw.dma_head_started = false;
+    g_hw.dma_owner = dma_quiet ? DMA2_FREE : DMA2_STUCK;
     g_hw.ta_sealed = false;
     g_hw.scene_open = false;
     g_hw.scene_submitted = false;
@@ -2053,21 +2228,18 @@ bool shine_hw_scene_open(void)
 
 uint32_t *shine_hw_list_cursor(ShineHwList list)
 {
+    if (list == SHINE_HW_LIST_OPAQUE_POLY)
+        return shine_hw_direct_opaque() ? g_hw.list_cur[list] : NULL;
     if (!g_hw.initialized || (unsigned)list >= SHINE_HW_LIST_COUNT ||
         submission_owns_buffers())
-        return NULL;
-    if (list == SHINE_HW_LIST_OPAQUE_POLY && g_hw.opaque_closed)
         return NULL;
     return g_hw.list_cur[list];
 }
 
 uint32_t shine_hw_list_room(ShineHwList list, const void *cursor)
 {
-    if (!g_hw.initialized || (unsigned)list >= SHINE_HW_LIST_COUNT ||
-        submission_owns_buffers())
-        return 0u;
     if (list == SHINE_HW_LIST_OPAQUE_POLY) {
-        if (g_hw.opaque_closed)
+        if (!shine_hw_direct_opaque())
             return 0u;
 #ifdef __sh__
         return UINT32_MAX;
@@ -2081,6 +2253,9 @@ uint32_t shine_hw_list_room(ShineHwList list, const void *cursor)
         return (uint32_t)(base_addr + sizeof(mock_op_sink) - cur_addr);
 #endif
     }
+    if (!g_hw.initialized || (unsigned)list >= SHINE_HW_LIST_COUNT ||
+        submission_owns_buffers())
+        return 0u;
     if (list == SHINE_HW_LIST_TRANS_MOD && g_hw.tm_span_count > 0u)
         return 0u;
     if (!g_hw.list_base[list] || !cursor)
@@ -2155,7 +2330,8 @@ void shine_hw_list_commit(ShineHwList list, uint32_t *cursor)
 
 bool shine_hw_direct_opaque(void)
 {
-    return g_hw.initialized && !g_hw.opaque_closed && !submission_owns_buffers();
+    return g_hw.initialized && !g_hw.opaque_closed &&
+           !submission_owns_buffers() && hw_dma2_idle();
 }
 
 void shine_hw_mark_opaque_written(void)
@@ -2201,7 +2377,7 @@ static void emit_opaque_eol(void)
 
 void shine_hw_close_opaque(void)
 {
-    if (!g_hw.initialized || g_hw.opaque_closed || submission_owns_buffers())
+    if (!shine_hw_direct_opaque())
         return;
     if (!g_hw.scene_open)
         g_hw.scene_open = true;
@@ -2479,6 +2655,7 @@ static void submit_current_lists(void)
     }
 
     sr = hw_irq_save();
+    g_hw.stats.dma_time = 0u;
     g_hw.stats.dma_bytes = 0u;
     g_hw.stats.dma_jobs = 0u;
     for (unsigned i = 1u; i < SHINE_HW_LIST_COUNT; ++i) {
@@ -2519,9 +2696,11 @@ static void submit_current_lists(void)
 void shine_hw_end_scene(void)
 {
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
-        g_hw.dma_fault)
+        shine_hw_dma_faulted())
         return;
-    if (g_hw.scene_submitted)
+    // The opaque terminator goes straight to the TA. Only lists in RAM
+    // can wait for channel 2.
+    if (g_hw.scene_submitted || (!g_hw.opaque_closed && !dma2_available()))
         return;
     submit_current_lists();
     g_hw.scene_open = false;
@@ -2576,6 +2755,55 @@ static bool wait_for_ta_switch(uint8_t cur_bank)
     }
 }
 
+static void wait_for_core_before_ta_reset(void)
+{
+    // Defer a pending TA reset until CORE releases the previous picture.
+    uint32_t start_blank = g_hw.vblank_count;
+    uint32_t start_tmu = hw_tmu0_now();
+    uint32_t guard = 0u;
+    while (g_hw.ta_dirty && g_hw.stats.core_busy) {
+#ifndef __sh__
+        if (mock_auto_progress) {
+            shine_hw_host_fire_irq(IRQ_RENDER_END_TSP, 0u);
+            continue;
+        }
+#endif
+        hw_invoke_wait_cb();
+        if (hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
+            uint32_t sr_to = hw_irq_save();
+            if (g_hw.stats.core_busy) {
+                g_hw.stats.render_timeouts++;
+                abort_core_locked();
+                g_hw.ready_count = 0u;
+            }
+            hw_irq_restore(sr_to);
+            break;
+        }
+    }
+}
+
+bool shine_hw_discard_scene(void)
+{
+    if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
+        g_hw.opaque_closed || submission_owns_buffers())
+        return false;
+    if (!shine_hw_scene_open())
+        return true;
+    if (!hw_dma2_idle())
+        return false;
+
+    // Direct opaque packets may have reached the TA before list_commit.
+    hw_sq_retire();
+    g_hw.ta_dirty = true;
+    wait_for_core_before_ta_reset();
+    uint32_t sr = hw_irq_save();
+    rearm_active_ta_locked(g_hw.active_ta_bank);
+    hw_irq_restore(sr);
+    reset_list_cursors();
+    g_hw.scene_open = false;
+    return true;
+}
+
 void shine_hw_acquire_next_ta(void)
 {
     if (!g_hw.initialized || !g_hw.scene_submitted || g_hw.in_callback ||
@@ -2605,7 +2833,7 @@ void shine_hw_acquire_next_ta(void)
                 list_irqs |= IRQ_TRANS_MOD_END;
             if (g_hw.stats.lists_sent & (1u << SHINE_HW_LIST_PUNCH_POLY))
                 list_irqs |= IRQ_PUNCH_END;
-            if (g_hw.dma_busy)
+            if (g_hw.dma_owner == DMA2_LISTS)
                 list_irqs |= IRQ_DMA2_END;
             shine_hw_host_fire_irq(list_irqs, 0u);
             continue;
@@ -2623,7 +2851,7 @@ void shine_hw_acquire_next_ta(void)
             break;
         }
     }
-    if (g_hw.dma_fault)
+    if (shine_hw_dma_faulted())
         return;
 
     if (wait_for_ta_switch(cur_bank)) {
@@ -2666,29 +2894,7 @@ void shine_hw_acquire_next_ta(void)
         }
     }
 
-    // Rejected-scene recovery: wait for CORE idle if RESET_TA is pending.
-    start_blank = g_hw.vblank_count;
-    start_tmu = hw_tmu0_now();
-    guard = 0u;
-    while (g_hw.ta_dirty && g_hw.stats.core_busy) {
-#ifndef __sh__
-        if (mock_auto_progress) {
-            shine_hw_host_fire_irq(IRQ_RENDER_END_TSP, 0u);
-            continue;
-        }
-#endif
-        hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
-            uint32_t sr_to = hw_irq_save();
-            if (g_hw.stats.core_busy) {
-                g_hw.stats.render_timeouts++;
-                abort_core_locked();
-                g_hw.ready_count = 0u;
-            }
-            hw_irq_restore(sr_to);
-            break;
-        }
-    }
+    wait_for_core_before_ta_reset();
 
     uint32_t sr = hw_irq_save();
     rearm_active_ta_locked(acquire_bank);
@@ -2853,6 +3059,10 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     for (;;) {
         uint32_t sr_claim = hw_irq_save();
         if (!g_hw.stats.core_busy) {
+            if (!g_hw.opaque_closed && !dma2_available()) {
+                hw_irq_restore(sr_claim);
+                return false;
+            }
             g_hw.texture_render = true;
             hw_irq_restore(sr_claim);
             break;
@@ -2894,12 +3104,12 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
             g_hw.stats.ta_timeouts++;
             abort_ta_and_dma_locked(g_hw.active_ta_bank);
             g_hw.texture_render = false;
-            if (!g_hw.dma_fault) {
+            if (!shine_hw_dma_faulted()) {
                 rearm_active_ta_locked(g_hw.active_ta_bank);
                 try_start_core_locked();
             }
             hw_irq_restore(sr);
-            if (!g_hw.dma_fault) {
+            if (!shine_hw_dma_faulted()) {
                 reset_list_cursors();
                 g_hw.scene_open = false;
                 g_hw.scene_submitted = false;
@@ -2943,7 +3153,7 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     pvr_write(PVR_BG_TAG, bank->bg_tag);
     pvr_write(PVR_BG_DEPTH, bank->bg_depth & ~15u);
     sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
-    g_hw.render_start_tcnt = hw_timer_now();
+    g_hw.stats.render_start_tcnt = hw_timer_now();
     pvr_write(PVR_START_RENDER, 0xffffffffu);
     hw_irq_restore(sr);
 
@@ -2988,6 +3198,18 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     return render_ok;
 }
 
+ShineHwScanout shine_hw_scanout(void)
+{
+    if (!g_hw.initialized || g_hw.shutting_down)
+        return (ShineHwScanout){0};
+    return (ShineHwScanout){
+        .pixels = vram32_ptr(g_hw.fb_start[g_hw.display_fb]),
+        .width = g_hw.eff_width,
+        .height = g_hw.flicker_free ? g_hw.eff_height / 2u : g_hw.eff_height,
+        .format = g_hw.cfg.fb_format,
+    };
+}
+
 void shine_hw_wait_vsync(void)
 {
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down)
@@ -3025,20 +3247,65 @@ void shine_hw_blank_display(bool blank)
     }
 }
 
+void shine_hw_adjust_display(int32_t x, int32_t y)
+{
+    if (!g_hw.initialized)
+        return;
+    int32_t x0 = (int32_t)g_hw.video_start_x;
+    int32_t y0 = (int32_t)(g_hw.video_start_y & 0xffffu);
+    int32_t y1 = (int32_t)(g_hw.video_start_y >> 16);
+    int32_t last_row = (int32_t)((g_hw.fb_read_size >> 10) & 0x3ffu);
+    int32_t doubled = (g_hw.fb_read_ctrl & FB_READ_LINE_DOUBLE) ? 1 : 0;
+    uint32_t sr = hw_irq_save();
+    if (x > 10 - x0 && x <= 1023 - x0)
+        pvr_write(PVR_VIDEO_START_X, (uint32_t)(x0 + x));
+    if (y >= -y0 && y > -y1 && y <= last_row << doubled) {
+        pvr_write(PVR_VIDEO_START_Y,
+                  (uint32_t)(y0 + y) | ((uint32_t)(y1 + y) << 16));
+        // Clip at the original bottom edge on a downward shift.
+        // Drop a doubled row if either line would cross that edge.
+        uint32_t size = g_hw.fb_read_size;
+        if (y > 0)
+            size -= (uint32_t)((y + doubled) >> doubled) << 10;
+        uint32_t ctrl = pvr_read(PVR_FB_READ_CTRL);
+        pvr_write(PVR_FB_READ_CTRL, ctrl & ~FB_READ_ENABLE);
+        pvr_write(PVR_FB_READ_SIZE, size);
+        pvr_write(PVR_FB_READ_CTRL, ctrl);
+    }
+    hw_irq_restore(sr);
+}
+
 void shine_hw_set_border_color(uint32_t argb)
 {
     pvr_write(PVR_BORDER_COLOR, argb);
+}
+
+static void ensure_bg_plane(void)
+{
+    if (!g_hw.bg_depth_bits) {
+        float w = g_hw.eff_width ? (float)g_hw.eff_width : 640.0f;
+        float h = g_hw.eff_height ? (float)g_hw.eff_height : 480.0f;
+        init_default_bg_plane(w, h);
+    }
+}
+
+bool shine_hw_set_back_header(uint32_t isp, uint32_t tsp)
+{
+    if (isp & (SHINE_ISP_TEXTURE | SHINE_ISP_OFFSET))
+        return false;
+    uint32_t sr = hw_irq_save();
+    ensure_bg_plane();
+    g_hw.bg_packet[0] = isp & 0xfff00000u;
+    g_hw.bg_packet[1] = tsp;
+    hw_irq_restore(sr);
+    return true;
 }
 
 void shine_hw_set_back_color(uint32_t top_argb, uint32_t mid_argb,
                              uint32_t bot_argb)
 {
     uint32_t sr = hw_irq_save();
-    if (!g_hw.bg_packet[0]) {
-        float w = g_hw.eff_width ? (float)g_hw.eff_width : 640.0f;
-        float h = g_hw.eff_height ? (float)g_hw.eff_height : 480.0f;
-        init_default_bg_plane(w, h);
-    }
+    ensure_bg_plane();
     g_hw.bg_packet[6] = top_argb;
     g_hw.bg_packet[10] = mid_argb;
     g_hw.bg_packet[14] = bot_argb;
@@ -3055,6 +3322,129 @@ void shine_hw_set_color_clamp(uint32_t min_argb, uint32_t max_argb)
 {
     pvr_write(PVR_FOG_CLAMP_MIN, min_argb);
     pvr_write(PVR_FOG_CLAMP_MAX, max_argb);
+}
+
+void shine_hw_set_cull_value(float area)
+{
+    pvr_write(PVR_CULL_VALUE, float_bits(area) & 0x7fffffffu);
+}
+
+void shine_hw_set_palette_format(ShineHwPaletteFormat format)
+{
+    if ((unsigned)format <= SHINE_HW_PAL_ARGB8888)
+        pvr_write(PVR_PALETTE_FMT, (uint32_t)format);
+}
+
+bool shine_hw_palette_write(uint32_t first, const void *colors, uint32_t count)
+{
+    return shine_hw_palette_write_sized(first, colors, count, SIZE_MAX);
+}
+
+bool shine_hw_palette_write_sized(uint32_t first, const void *colors, uint32_t count, size_t bytes)
+{
+    if (!colors || first >= PALETTE_COLORS || count > PALETTE_COLORS - first)
+        return false;
+    const uint8_t *src = (const uint8_t *)colors;
+    bool wide = (pvr_read(PVR_PALETTE_FMT) & 3u) == SHINE_HW_PAL_ARGB8888;
+    if (bytes < count * (wide ? 4u : 2u))
+        return false;
+    // An alignment hint lets SH-4 GCC inline copies from packed byte arrays.
+    if (wide && !((uintptr_t)src & 3u)) {
+        const uint8_t *aligned = __builtin_assume_aligned(src, 4);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t color;
+            __builtin_memcpy(&color, aligned + i * 4u, 4u);
+            pvr_write(PVR_PALETTE + (first + i) * 4u, color);
+        }
+        return true;
+    }
+    if (!wide && !((uintptr_t)src & 1u)) {
+        const uint8_t *aligned = __builtin_assume_aligned(src, 2);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint16_t color;
+            __builtin_memcpy(&color, aligned + i * 2u, 2u);
+            pvr_write(PVR_PALETTE + (first + i) * 4u, color);
+        }
+        return true;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t color = 0;
+        if (wide)
+            __builtin_memcpy(&color, src + i * 4u, 4u);
+        else {
+            uint16_t packed;
+            __builtin_memcpy(&packed, src + i * 2u, 2u);
+            color = packed;
+        }
+        pvr_write(PVR_PALETTE + (first + i) * 4u, color);
+    }
+    return true;
+}
+
+bool shine_hw_palette_read(void *colors, uint32_t first, uint32_t count)
+{
+    return shine_hw_palette_read_sized(colors, first, count, SIZE_MAX);
+}
+
+bool shine_hw_palette_read_sized(void *colors, uint32_t first, uint32_t count, size_t bytes)
+{
+    if (!colors || first >= PALETTE_COLORS || count > PALETTE_COLORS - first)
+        return false;
+    uint8_t *dst = (uint8_t *)colors;
+    bool wide = (pvr_read(PVR_PALETTE_FMT) & 3u) == SHINE_HW_PAL_ARGB8888;
+    if (bytes < count * (wide ? 4u : 2u))
+        return false;
+    if (wide && !((uintptr_t)dst & 3u)) {
+        uint8_t *aligned = __builtin_assume_aligned(dst, 4);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t color = pvr_read(PVR_PALETTE + (first + i) * 4u);
+            __builtin_memcpy(aligned + i * 4u, &color, 4u);
+        }
+        return true;
+    }
+    if (!wide && !((uintptr_t)dst & 1u)) {
+        uint8_t *aligned = __builtin_assume_aligned(dst, 2);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint16_t color = (uint16_t)pvr_read(PVR_PALETTE + (first + i) * 4u);
+            __builtin_memcpy(aligned + i * 2u, &color, 2u);
+        }
+        return true;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t color = pvr_read(PVR_PALETTE + (first + i) * 4u);
+        if (wide)
+            __builtin_memcpy(dst + i * 4u, &color, 4u);
+        else {
+            uint16_t packed = (uint16_t)color;
+            __builtin_memcpy(dst + i * 2u, &packed, 2u);
+        }
+    }
+    return true;
+}
+
+void shine_hw_set_fog_table_color(uint32_t argb)
+{
+    pvr_write(PVR_FOG_TABLE_COLOR, argb);
+}
+
+void shine_hw_set_fog_density(uint16_t density)
+{
+    pvr_write(PVR_FOG_DENSITY, density);
+}
+
+void shine_hw_set_fog_table(const uint8_t samples[128])
+{
+    if (!samples) {
+        for (uint32_t i = 0; i < 128u; ++i)
+            pvr_write(PVR_FOG_TABLE + i * 4u, ((255u - i) << 8) | (254u - i));
+        return;
+    }
+    uint32_t last = samples[127];
+    for (unsigned i = 128u; i-- > 0u;) {
+        uint32_t current = samples[i];
+        pvr_write(PVR_FOG_TABLE + i * 4u, (current << 8) | last);
+        last = current;
+    }
 }
 
 void shine_hw_set_stride_width(uint32_t width)
@@ -3083,34 +3473,31 @@ void shine_hw_set_pixel_clip(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
     hw_irq_restore(sr);
 }
 
-void shine_hw_set_vsync_callback(ShineHwCallback fn, void *arg)
+static void set_callback(Callback *callback, ShineHwCallback fn, void *arg)
 {
     uint32_t sr = hw_irq_save();
-    g_hw.vsync_cb = fn;
-    g_hw.vsync_arg = arg;
+    *callback = (Callback){fn, arg};
     hw_irq_restore(sr);
+}
+
+void shine_hw_set_vsync_callback(ShineHwCallback fn, void *arg)
+{
+    set_callback(&g_hw.callbacks.vsync, fn, arg);
 }
 
 void shine_hw_set_hsync_callback(ShineHwCallback fn, void *arg)
 {
-    uint32_t sr = hw_irq_save();
-    g_hw.hsync_cb = fn;
-    g_hw.hsync_arg = arg;
-    hw_irq_restore(sr);
+    set_callback(&g_hw.callbacks.hsync, fn, arg);
 }
 
 void shine_hw_set_eor_callback(ShineHwCallback fn, void *arg)
 {
-    uint32_t sr = hw_irq_save();
-    g_hw.eor_cb = fn;
-    g_hw.eor_arg = arg;
-    hw_irq_restore(sr);
+    set_callback(&g_hw.callbacks.eor, fn, arg);
 }
 
 void shine_hw_set_wait_callback(ShineHwCallback fn, void *arg)
 {
-    g_hw.wait_cb = fn;
-    g_hw.wait_arg = arg;
+    set_callback(&g_hw.callbacks.wait, fn, arg);
 }
 
 const volatile ShineHwStats *shine_hw_stats(void)
@@ -3180,13 +3567,23 @@ static void handle_vblank_locked(void)
     try_start_core_locked();
 }
 
+static void run_callback(const Callback *callback)
+{
+    uint32_t sr = hw_irq_save();
+    if (callback->fn) {
+        g_hw.in_callback++;
+        callback->fn(callback->arg);
+        g_hw.in_callback--;
+    }
+    hw_irq_restore(sr);
+}
+
 int32_t shine_hw_isr(void)
 {
     uint32_t status = sb_read(SB_ISTNRM);
     uint32_t faults = sb_read(SB_ISTERR);
     bool run_vsync = false;
     bool run_hsync = false;
-    bool run_eor = false;
 
     // Handle TA overflow errors before list completion can start CORE.
     if (faults & (IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW)) {
@@ -3208,14 +3605,16 @@ int32_t shine_hw_isr(void)
         g_hw.stats.strip_overruns++;
     }
 
+    // Acknowledge the interrupt even when a timeout left CORE idle.
+    if (status & IRQ_RENDER_END_TSP)
+        sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
+
     // Retire RENDER_END before VBLANK_IN when both arrive together so this
     // VBlank flips the completed framebuffer immediately.
-    if (status & IRQ_RENDER_END_TSP) {
-        sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
-        uint32_t ticks = g_hw.render_start_tcnt - hw_timer_now();
+    if ((status & IRQ_RENDER_END_TSP) && g_hw.stats.core_busy) {
+        uint32_t ticks = g_hw.stats.render_start_tcnt - hw_timer_now();
         g_hw.stats.render_time = ticks;
         g_hw.stats.core_busy = 0u;
-        run_eor = true;
 
         if (!g_hw.texture_render) {
             int bank_idx = g_hw.render_ta_bank;
@@ -3230,6 +3629,9 @@ int32_t shine_hw_isr(void)
                 g_hw.stats.ready_count = g_hw.ready_count;
             }
         }
+        // VBlank, DMA or list completion below can start the next render.
+        // Let the callback update registers first.
+        run_callback(&g_hw.callbacks.eor);
     }
 
     if (status & IRQ_VBLANK_IN) {
@@ -3246,13 +3648,19 @@ int32_t shine_hw_isr(void)
     if (status & IRQ_DMA2_END) {
         hw_dma2_ack();
         sb_write(SB_ISTNRM, IRQ_DMA2_END);
-        dma_step_locked();
-        if (ta_lists_complete_locked())
-            finalize_ta_locked();
+        if (g_hw.dma_owner == DMA2_YUV) {
+            g_hw.yuv_pending_irqs &= ~IRQ_DMA2_END;
+        } else if (g_hw.dma_owner == DMA2_LISTS) {
+            dma_step_locked();
+            if (ta_lists_complete_locked())
+                finalize_ta_locked();
+        }
     }
 
-    if (status & IRQ_YUV_END)
+    if (status & IRQ_YUV_END) {
         sb_write(SB_ISTNRM, IRQ_YUV_END);
+        g_hw.yuv_pending_irqs &= ~IRQ_YUV_END;
+    }
 
     static const struct {
         uint32_t irq;
@@ -3273,27 +3681,10 @@ int32_t shine_hw_isr(void)
         }
     }
 
-    if (run_eor && g_hw.eor_cb) {
-        uint32_t cb_sr = hw_irq_save();
-        g_hw.in_callback++;
-        g_hw.eor_cb(g_hw.eor_arg);
-        g_hw.in_callback--;
-        hw_irq_restore(cb_sr);
-    }
-    if (run_vsync && g_hw.vsync_cb) {
-        uint32_t cb_sr = hw_irq_save();
-        g_hw.in_callback++;
-        g_hw.vsync_cb(g_hw.vsync_arg);
-        g_hw.in_callback--;
-        hw_irq_restore(cb_sr);
-    }
-    if (run_hsync && g_hw.hsync_cb) {
-        uint32_t cb_sr = hw_irq_save();
-        g_hw.in_callback++;
-        g_hw.hsync_cb(g_hw.hsync_arg);
-        g_hw.in_callback--;
-        hw_irq_restore(cb_sr);
-    }
+    if (run_vsync)
+        run_callback(&g_hw.callbacks.vsync);
+    if (run_hsync)
+        run_callback(&g_hw.callbacks.hsync);
 
     return 0;
 }
@@ -3590,7 +3981,6 @@ void shine_hw_vram_stats(uint32_t *total_free, uint32_t *largest_block,
         *arena_capacity = VRAM_TEX64_BYTES;
 }
 
-#ifdef __sh__
 static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
                               uint32_t bytes)
 {
@@ -3615,10 +4005,20 @@ static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
     if (bytes >= 4u) {
         volatile uint32_t *d32 = (volatile uint32_t *)vram64_ptr(off);
         uint32_t words = bytes >> 2;
-        for (uint32_t i = 0; i < words; ++i) {
-            uint32_t w;
-            __builtin_memcpy(&w, src + i * 4u, 4u);
-            d32[i] = w;
+        // The alignment hint lets SH-4 GCC load words without calling memcpy.
+        if (!((uintptr_t)src & 3u)) {
+            const uint8_t *aligned = __builtin_assume_aligned(src, 4);
+            for (uint32_t i = 0; i < words; ++i) {
+                uint32_t w;
+                __builtin_memcpy(&w, aligned + i * 4u, 4u);
+                d32[i] = w;
+            }
+        } else {
+            for (uint32_t i = 0; i < words; ++i) {
+                uint32_t w;
+                __builtin_memcpy(&w, src + i * 4u, 4u);
+                d32[i] = w;
+            }
         }
         uint32_t done = words << 2;
         off += done;
@@ -3635,7 +4035,114 @@ static void vram64_write_mmio(uint32_t offset_64, const uint8_t *src,
         *p = w;
     }
 }
+
+bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
+                            uint32_t width, uint32_t height)
+{
+    if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
+        submission_owns_buffers() || g_hw.stats.ta_busy || g_hw.compacting ||
+        !src || ((uintptr_t)src & 31u) || !width || !height ||
+        ((width | height) & 15u) || width > 1024u || height > 1024u ||
+        (offset_64 & 7u) || offset_64 < VRAM_TEX64_BASE ||
+        offset_64 > VRAM_TOTAL_BYTES - width * height * 2u)
+        return false;
+
+    uint32_t cols = width / 16u, rows = height / 16u;
+    uint32_t bytes = cols * rows * YUV420_BLOCK_BYTES;
+#ifdef __sh__
+    uintptr_t addr = (uintptr_t)src;
+    uint32_t seg = addr & 0xe0000000u;
+    if ((seg != 0u && seg != 0x80000000u && seg != 0xa0000000u) ||
+        (addr & 0x1f000000u) != 0x0c000000u ||
+        bytes > 0x01000000u - (addr & 0x00ffffffu))
+        return false;
+    if (seg != 0xa0000000u)
+        hw_cache_wb_range(src, bytes);
 #endif
+
+    // YUV shares channel 2 with the lists. Keep it out of the list
+    // queue so it contributes no bytes to the picture's list totals.
+    hw_sq_retire();
+    uint32_t sr = hw_irq_save();
+    // After an overflow the TA may stop taking data. Refuse uploads
+    // until the TA resets.
+    if (g_hw.ta_dirty || !dma2_available()) {
+        hw_irq_restore(sr);
+        return false;
+    }
+    sb_write(SB_ISTNRM, IRQ_YUV_END | IRQ_DMA2_END);
+    g_hw.dma_owner = DMA2_YUV;
+    g_hw.yuv_pending_irqs = IRQ_YUV_END | IRQ_DMA2_END;
+    // Writing the base restarts the converter. Reading the control
+    // register back waits for both posted writes.
+    pvr_write(PVR_YUV_BASE, offset_64);
+    pvr_verify_write(PVR_YUV_CONTROL, ((rows - 1u) << 8) | (cols - 1u));
+    hw_dma2_kick(src, TA_YUV_INPUT, bytes);
+    hw_irq_restore(sr);
+
+    uint32_t blank = g_hw.vblank_count, tmu = hw_tmu0_now(), guard = 0u;
+    while (g_hw.yuv_pending_irqs) {
+#ifndef __sh__
+        // Exercise both completion orders. Each device signals once,
+        // even if the handler leaves its interrupt pending.
+        if (mock_auto_progress && (mock_dma_running() || mock_yuv_partial)) {
+            bool dma = mock_dma_running() && (!mock_yuv_partial || (mock_yuv_uploads & 1u));
+            shine_hw_host_fire_irq(dma ? IRQ_DMA2_END : IRQ_YUV_END, 0u);
+            continue;
+        }
+#endif
+        if (hw_wait_expired(blank, 30u, tmu, &guard)) {
+            sr = hw_irq_save();
+            bool done = !g_hw.yuv_pending_irqs;
+            bool stopped = done || hw_dma2_stop();
+            sb_write(SB_ISTNRM, IRQ_YUV_END);
+            g_hw.yuv_pending_irqs = 0u;
+            g_hw.dma_owner = stopped ? DMA2_FREE : DMA2_STUCK;
+            hw_irq_restore(sr);
+            return done;
+        }
+    }
+    g_hw.dma_owner = DMA2_FREE;
+    return true;
+}
+
+// Restore the caller's interrupt mask after at most this many bytes.
+#define BURST_SLICE_BYTES 8192u
+
+// Lists and texture bursts share the TA input. A sealed scene releases
+// it once both DMA and binning finish, even before acquire_next_ta.
+// An overflow requires a TA reset first.
+static bool ta_input_is_free_locked(void)
+{
+    return !shine_hw_scene_open() && !g_hw.stats.ta_busy &&
+           !g_hw.texture_render && !g_hw.ta_dirty && dma2_available();
+}
+
+// The offset and byte count must be multiples of 32 bytes. The source
+// needs only 4-byte alignment.
+static void burst_locked(uint32_t offset_64, const uint32_t *wsrc,
+                         uint32_t bytes)
+{
+#ifdef __sh__
+    uint32_t old_qacr0 = SH4_QACR0;
+    uint32_t old_qacr1 = SH4_QACR1;
+    ShineSqStream stream;
+    shine_sq_bind(&stream, (void *)(uintptr_t)(TA_TEX64_INPUT + offset_64), false);
+    (void)shine_sq_emit_slots(shine_sq_prepare(&stream), wsrc, bytes >> 5);
+    shine_sq_wait();
+    SH4_QACR0 = old_qacr0;
+    SH4_QACR1 = old_qacr1;
+#else
+    // A burst during DMA can make the TA lose data. Even after DMA
+    // ends, a burst must not interrupt a YUV macroblock.
+    assert(mock_irqs_masked && !mock_dma_running() && !mock_yuv_partial);
+    __builtin_memcpy(mock_vram64 + (offset_64 >> 2), wsrc, bytes);
+    mock_burst_bytes += bytes;
+    mock_masked_burst_bytes += bytes;
+    if (mock_masked_burst_bytes > mock_longest_burst)
+        mock_longest_burst = mock_masked_burst_bytes;
+#endif
+}
 
 void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes)
 {
@@ -3643,80 +4150,25 @@ void shine_hw_vram_write(uint32_t offset_64, const void *src, uint32_t bytes)
         bytes > VRAM_TOTAL_BYTES - offset_64)
         return;
 
-#ifdef __sh__
-    // Burst 32-byte-aligned writes through 0x11000000 when TA and Ch2 DMA are idle.
     if (g_hw.initialized && !g_hw.in_callback &&
-        !((offset_64 | (uintptr_t)src) & 3u) && !(offset_64 & 31u) &&
-        bytes >= 32u) {
-        uint32_t sr = hw_irq_save();
-        if (!g_hw.scene_open && !g_hw.opaque_written && !g_hw.opaque_closed &&
-            !g_hw.scene_submitted && !g_hw.stats.ta_busy && !g_hw.dma_busy &&
-            !g_hw.texture_render) {
-            uint32_t bulk = bytes & ~31u;
-            const uint32_t *wsrc = (const uint32_t *)src;
-            uint32_t old_qacr0 = SH4_QACR0;
-            uint32_t old_qacr1 = SH4_QACR1;
-            ShineSqStream stream;
-            shine_sq_bind(&stream, (void *)(uintptr_t)(TA_TEX64_INPUT + offset_64),
-                          false);
-            uint32_t *sq = shine_sq_prepare(&stream);
-            if (!((uintptr_t)wsrc & 7u)) {
-                uint32_t blks = bulk >> 5;
-                const uint32_t *pref_src = wsrc + 8;
-                uint32_t *dst = sq - 8;
-                __asm__ volatile(
-                    "pref   @%[s]\n\t"
-                    "fschg\n"
-                    "1:\n\t"
-                    "fmov.d @%[s]+, dr0\n\t"
-                    "add    #64, %[d]\n\t"
-                    "fmov.d @%[s]+, dr2\n\t"
-                    "dt     %[n]\n\t"
-                    "fmov.d @%[s]+, dr4\n\t"
-                    "fmov.d @%[s]+, dr6\n\t"
-                    "pref   @%[p]\n\t"
-                    "add    #32, %[p]\n\t"
-                    "fmov.d dr6, @-%[d]\n\t"
-                    "fmov.d dr4, @-%[d]\n\t"
-                    "fmov.d dr2, @-%[d]\n\t"
-                    "fmov.d dr0, @-%[d]\n\t"
-                    "bf.s   1b\n\t"
-                    "pref   @%[d]\n\t"
-                    "fschg"
-                    : [d] "+&r"(dst), [s] "+&r"(wsrc),
-                      [p] "+&r"(pref_src), [n] "+&r"(blks),
-                      "=m"(*(uint8_t (*)[])sq)
-                    : "m"(*(const uint8_t (*)[])wsrc)
-                    : "t", "fr0", "fr1", "fr2", "fr3",
-                      "fr4", "fr5", "fr6", "fr7");
-            } else {
-                for (uint32_t off = 0; off < bulk; off += 32u, wsrc += 8) {
-                    if (off + 64u < bulk)
-                        SHZ_PREFETCH(wsrc + 16);
-                    sq = shine_sq_emit_words(sq, wsrc);
-                }
+        !((offset_64 | (uintptr_t)src) & 3u) && !(offset_64 & 31u)) {
+        while (bytes >= 32u) {
+            uint32_t slice =
+                bytes < BURST_SLICE_BYTES ? bytes & ~31u : BURST_SLICE_BYTES;
+            uint32_t sr = hw_irq_save();
+            // An interrupt between two slices can report an overflow.
+            if (!ta_input_is_free_locked()) {
+                hw_irq_restore(sr);
+                break;
             }
-            shine_sq_wait();
-            SH4_QACR0 = old_qacr0;
-            SH4_QACR1 = old_qacr1;
+            burst_locked(offset_64, (const uint32_t *)src, slice);
             hw_irq_restore(sr);
-
-            offset_64 += bulk;
-            src = wsrc;
-            bytes -= bulk;
-            if (!bytes)
-                return;
-        } else {
-            hw_irq_restore(sr);
+            offset_64 += slice;
+            src = (const uint8_t *)src + slice;
+            bytes -= slice;
         }
     }
     vram64_write_mmio(offset_64, (const uint8_t *)src, bytes);
-#else
-    volatile uint8_t *dst8 = vram64_ptr(offset_64);
-    const uint8_t *src8 = (const uint8_t *)src;
-    for (uint32_t i = 0; i < bytes; ++i)
-        dst8[i] = src8[i];
-#endif
 }
 
 void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes)
@@ -3726,17 +4178,24 @@ void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes)
         return;
     const volatile uint8_t *src8 = vram64_ptr(offset_64);
     uint8_t *dst8 = (uint8_t *)dst;
-#ifdef __sh__
     if (!(((uintptr_t)src8 | bytes) & 3u)) {
         const volatile uint32_t *s32 = (const volatile uint32_t *)src8;
         uint32_t n = bytes >> 2;
+        // The alignment hint lets SH-4 GCC store words without calling memcpy.
+        if (!((uintptr_t)dst8 & 3u)) {
+            uint8_t *aligned = __builtin_assume_aligned(dst8, 4);
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t w = s32[i];
+                __builtin_memcpy(aligned + i * 4u, &w, 4u);
+            }
+            return;
+        }
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t w = s32[i];
             __builtin_memcpy(dst8 + i * 4u, &w, 4u);
         }
         return;
     }
-#endif
     for (uint32_t i = 0; i < bytes; ++i)
         dst8[i] = src8[i];
 }
@@ -3787,8 +4246,9 @@ static bool is_vq_page_offset(uint32_t offset_64)
 void shine_hw_vram_compact(ShineHwVramMoveFn on_move, void *user)
 {
     if (!on_move || !g_hw.vram_ready || g_hw.compacting || g_hw.in_callback ||
-        g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_busy ||
-        g_hw.scene_open || g_hw.scene_submitted || g_hw.texture_render)
+        g_hw.stats.ta_busy || g_hw.stats.core_busy ||
+        !dma2_available() || g_hw.scene_open ||
+        g_hw.scene_submitted || g_hw.texture_render)
         return;
     g_hw.compacting = true;
 
@@ -3853,6 +4313,8 @@ void shine_hw_host_reset_mock(void)
 {
     __builtin_memset(mock_pvr, 0, sizeof(mock_pvr));
     __builtin_memset(mock_sb, 0, sizeof(mock_sb));
+    __builtin_memset(mock_dmac, 0, sizeof(mock_dmac));
+    mock_dma_stop_reads_left = 0u;
     __builtin_memset(mock_vram32, 0, sizeof(mock_vram32));
     __builtin_memset(mock_vram64, 0, sizeof(mock_vram64));
     __builtin_memset(&g_hw, 0, sizeof(g_hw));
@@ -3860,12 +4322,32 @@ void shine_hw_host_reset_mock(void)
     mock_tcnt0 = 0xffffffffu;
     mock_auto_progress = 1u;
     mock_dma_stuck = false;
+    mock_irqs_masked = false;
+    mock_burst_bytes = 0u;
+    mock_masked_burst_bytes = 0u;
+    mock_longest_burst = 0u;
+    mock_yuv_base = 0u;
+    mock_yuv_control = 0u;
+    mock_yuv_base_pending = false;
+    mock_yuv_partial = false;
+    mock_yuv_uploads = 0u;
     mock_cable = SHINE_HW_CABLE_VGA;
 }
 
 void shine_hw_host_set_dma_stuck(bool stuck)
 {
     mock_dma_stuck = stuck;
+}
+
+void shine_hw_host_start_dma(void)
+{
+    mock_sb[SB_C2DST >> 2] = 1u;
+}
+
+void shine_hw_host_finish_dma(void)
+{
+    mock_dma_end();
+    mock_sb[SB_ISTNRM >> 2] |= IRQ_DMA2_END;
 }
 
 void shine_hw_host_set_auto_progress(bool enable)
@@ -3880,12 +4362,22 @@ void shine_hw_host_set_cable(ShineHwCable cable)
 
 uint32_t shine_hw_host_read_pvr(uint32_t reg_offset)
 {
-    return pvr_read(reg_offset);
+    return mock_pvr[(reg_offset & 0x1fffu) >> 2];
 }
 
 uint32_t shine_hw_host_read_vram32(uint32_t offset_32)
 {
     return *vram32_ptr(offset_32);
+}
+
+uint32_t shine_hw_host_burst_bytes(void)
+{
+    return mock_burst_bytes;
+}
+
+uint32_t shine_hw_host_longest_burst(void)
+{
+    return mock_longest_burst;
 }
 
 uint32_t shine_hw_host_take_writes(uint32_t *regs, uint32_t *vals,
@@ -3908,6 +4400,10 @@ void shine_hw_host_fire_irq(uint32_t normal_bits, uint32_t error_bits)
          g_hw.eff_height >= 480u)) {
         mock_pvr[PVR_SYNC_STATUS >> 2] ^= SYNC_FIELD_BIT;
     }
+    if (normal_bits & IRQ_DMA2_END)
+        mock_dma_end();
+    if (normal_bits & IRQ_YUV_END)
+        mock_yuv_partial = false;
     mock_sb[SB_ISTNRM >> 2] |= normal_bits;
     mock_sb[SB_ISTERR >> 2] |= error_bits;
     shine_hw_isr();
