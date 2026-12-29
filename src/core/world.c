@@ -1,5 +1,6 @@
 // SHNW geometry stays in the input blob. The caller supplies writable
 // headers for texture binding and stamps for blocks shared between cells.
+#include "finite.h"
 #include <shine/world.h>
 #include <shine/pvr/header.h>
 #include <string.h>
@@ -26,15 +27,6 @@ static bool range_ok(uint32_t offset, uint32_t count, size_t elem, size_t total)
         return false;
     size_t avail = total - offset;
     return elem == 0 || count <= avail / elem;
-}
-
-// Check the exponent bits because -ffast-math can discard isfinite.
-// The memcpy builtin avoids a libc call per float in freestanding builds.
-static inline bool finite_word(const float *p)
-{
-    uint32_t bits;
-    __builtin_memcpy(&bits, __builtin_assume_aligned(p, 4), sizeof bits);
-    return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
 static bool valid_material(const ShineWorldMaterialDesc *m, uint32_t pcw, uint32_t isp)
@@ -144,7 +136,7 @@ bool shine_world_scene_open_sized(ShineWorldScene *scene, const void *blob, size
         const uint8_t *cp = base + b->corner_offset;
         unsigned length = 0;
         for (unsigned j = 0; j < 3; ++j)
-            if (!finite_word(&b->low[j]) || !finite_word(&b->high[j]) ||
+            if (!finite_float(&b->low[j]) || !finite_float(&b->high[j]) ||
                 b->low[j] > b->high[j])
                 return false;
         if (b->corner_mode & SHINE_BLOCK_EXTENTS) {
@@ -153,25 +145,25 @@ bool shine_world_scene_open_sized(ShineWorldScene *scene, const void *blob, size
             for (unsigned j = 0; j < 3; ++j) {
                 // The SH-4 adds the two bounds before halving the sum.
                 float sum = b->low[j] + b->high[j];
-                if (!finite_word(&sum))
+                if (!finite_result(sum))
                     return false;
                 float center = 0.5f * sum;
                 float a = b->high[j] - center, c = center - b->low[j];
                 float extent = a >= c ? a : c;
-                if (!finite_word(&b->axis[j]) ||
+                if (!finite_float(&b->axis[j]) ||
                     b->axis[j] < extent * (1.0f + 0x1p-21f))
                     return false;
             }
         } else if (b->flags & SHINE_WFLAG_HAS_CONE) {
-            if (!finite_word(&b->tan_sq) || !finite_word(&b->r_over_cos) ||
+            if (!finite_float(&b->tan_sq) || !finite_float(&b->r_over_cos) ||
                 b->tan_sq < 0 || b->r_over_cos < 0 ||
-                !finite_word(&b->axis[0]) || !finite_word(&b->axis[1]) ||
-                !finite_word(&b->axis[2]))
+                !finite_float(&b->axis[0]) || !finite_float(&b->axis[1]) ||
+                !finite_float(&b->axis[2]))
                 return false;
         }
         const ShineWorldPos *pos = (const void *)(base + b->pos_offset);
         for (unsigned j = 0; j < b->pos_count; ++j, ++pos)
-            if (!finite_word(&pos->x) || !finite_word(&pos->y) || !finite_word(&pos->z) ||
+            if (!finite_float(&pos->x) || !finite_float(&pos->y) || !finite_float(&pos->z) ||
                 pos->x < b->low[0] || pos->x > b->high[0] ||
                 pos->y < b->low[1] || pos->y > b->high[1] ||
                 pos->z < b->low[2] || pos->z > b->high[2])

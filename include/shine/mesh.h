@@ -23,9 +23,8 @@ typedef struct {
     uint32_t argb;
 } ShineVertex;
 
-// Two vertices per cache line. Position and UV decode as origin + scale * q.
-// Normals are signed unit vectors scaled by 127. RGB565 keeps five red and
-// blue bits and six green bits. Alpha retains all eight bits.
+// Two vertices per cache line. A position or UV is origin + scale * its value,
+// from ShineGrid. A normal is a unit vector times 127.
 typedef struct {
     int16_t x, y, z;
     int8_t nx, ny, nz;
@@ -52,30 +51,30 @@ typedef struct {
     float reserved[6]; // Zero padding to two SHN1 cache lines.
 } ShineGrid;
 
-// A live vertex buffer and immutable strip indices. Skinning can update
-// the vertices between frames without rebuilding any topology.
+// Borrowed vertices and strips. The vertices may change between frames, but
+// not the strips.
 typedef struct {
     const ShineVertex *vertices;
     const uint8_t *strips;
     unsigned vertex_count, strip_bytes;
 } ShineDynamicMesh;
 
-// Each strip is one count byte followed by that many byte indices.
-// Check the stream once. Both arrays remain owned by the caller.
+// Each strip is a count byte, then that many index bytes. This checks them
+// once. mesh borrows both arrays.
 bool shine_dynamic_mesh_init(ShineDynamicMesh *mesh, const ShineVertex *vertices,
                              size_t count, const uint8_t *strips,
                              size_t strip_bytes);
 
-// Bounds stay together in the directory. Rejecting a block touches neither
-// its vertices nor its strips. Offsets are bytes from the file start.
-// Optional maps use 32-byte lines relative to vertex_offset.
+// Offsets are bytes from the start of the file. position_line and normal_line
+// count 32-byte lines from vertex_offset, and 0 means no map.
 typedef struct {
     float low[3], high[3];
     uint32_t vertex_offset, strip_offset;
     uint16_t strip_bytes, vertex_count, material;
     uint8_t position_line, normal_line;
-    // Geometric face normals lie within spread of axis. Plane distances
-    // use the box center as origin. Negative spread_squared disables culling.
+    // The normal cone: every face normal lies within spread of axis. plane_min
+    // and plane_max are measured from the box center. A negative
+    // spread_squared means no cone.
     float axis[3], spread_squared, plane_min, plane_max;
 } ShineBlock;
 
@@ -88,8 +87,10 @@ typedef struct {
 } ShineMesh;
 
 // Open a complete little-endian SHN1 file in place. Keep data aligned to
-// four bytes (ideally 32), disjoint from mesh, and unchanged while drawing.
-// Failure leaves mesh untouched. Unassigned primitives get a trailing slot.
+// four bytes (ideally 32), disjoint from mesh, and unchanged while mesh is in
+// use. Drawing doesn't check it again.
+// Failure leaves mesh untouched. Primitives without a material use one extra
+// material, the last.
 bool shine_mesh_open(ShineMesh *mesh, const void *data, size_t size);
 
 static inline const ShineVertex *shine_vertices(const ShineMesh *mesh,
@@ -105,10 +106,10 @@ static inline const ShinePackedVertex *shine_packed_vertices(const ShineMesh *me
                       : NULL;
 }
 
-// Each byte names the first vertex with a bit-identical position or normal.
-// Compute entries that name themselves and reuse earlier results for the rest.
-// NULL means to compute every entry. Reuse lighting only when the normal
-// alone determines it.
+// map[i] is i, or an earlier vertex j with the same position (or normal) for
+// which map[j] is j. Where map[i] is i, compute the result. Elsewhere reuse
+// that of map[i]. NULL means to compute every vertex. Reuse lighting only
+// where the normal alone decides it.
 static inline const uint8_t *shine_position_map(const ShineMesh *mesh,
                                                 const ShineBlock *block)
 {
@@ -127,8 +128,7 @@ static inline const uint8_t *shine_normal_map(const ShineMesh *mesh,
         : NULL;
 }
 
-// Each strip starts with a byte count followed by that many local vertex
-// indices. Advance by count + 1 until all strip_bytes have been consumed.
+// block->strip_bytes of strips, as in shine_dynamic_mesh_init.
 static inline const uint8_t *shine_strips(const ShineMesh *mesh,
                                           const ShineBlock *block)
 {

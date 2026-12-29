@@ -4,8 +4,8 @@
 #include <shine/geometry.h>
 #include <shine/project.h>
 
-// A closed side reaches the viewport edge. Objects extending past that
-// side stay hidden because the viewport clips the excess.
+// Sides where the wall reaches the edge of the screen. Nothing shows past
+// them.
 enum {
     SHINE_PVR_WALL_EDGE_LEFT   = 1u << 0,
     SHINE_PVR_WALL_EDGE_RIGHT  = 1u << 1,
@@ -21,15 +21,14 @@ enum {
 #define SHINE_PVR_WALL_DEPTH_FACTOR  1.04f
 #define SHINE_PVR_WALL_DEPTH_MARGIN  1.0f
 
-// Largest opaque screen rectangle offered in this view. Clear area = 0 on
-// view or target change. depth is conservative view-space Z (not 1/Z).
+// The largest opaque rectangle offered so far in this view. Set area to 0 for
+// a new view or target. depth is a view Z behind all of it.
 typedef struct {
     float area, depth;
     float left, right, top, bottom;
     uint32_t closed_edges;
 } ShinePvrWall;
 
-// True for binary32 screen X, Y in (-8192, 8192) and 1/Z in [2^-14, 1).
 static inline bool shine_pvr_wall_vertex_in_range(shz_vec3_t p)
 {
     return SHZ_CONVERT(uint32_t, shz_fabsf(p.x)) < SHZ_CONVERT(uint32_t, SHINE_PVR_WALL_COORD_MAX) &&
@@ -38,8 +37,8 @@ static inline bool shine_pvr_wall_vertex_in_range(shz_vec3_t p)
            SHZ_CONVERT(uint32_t, p.z) < SHZ_CONVERT(uint32_t, SHINE_PVR_WALL_INV_Z_MAX);
 }
 
-// Offer a guaranteed opaque quad strip (X/Y/inv_z) for a positive viewport.
-// Rejection leaves *wall unchanged.
+// Take the quad strip a, b, c, d as the wall if it hides more than the one so
+// far. It must be opaque. Points are x, y and 1/z.
 static inline void shine_pvr_wall_offer(ShinePvrWall *wall,
     shz_vec3_t a, shz_vec3_t b, shz_vec3_t c, shz_vec3_t d,
     float width, float height)
@@ -98,8 +97,8 @@ static inline void shine_pvr_wall_offer(ShinePvrWall *wall,
                          (u >= height ? SHINE_PVR_WALL_EDGE_BOTTOM : 0u);
 }
 
-// Test finite ordered model-space [low, high] using active affine XMTRX and
-// matching projection. True certifies occlusion; false means not proven.
+// True only if the wall certainly hides the model-space box. XMTRX takes it to
+// view space, and screen to pixels.
 static inline bool shine_pvr_wall_hides(const ShinePvrWall *wall,
     const float low[3], const float high[3], const ShineProjection *screen)
 {

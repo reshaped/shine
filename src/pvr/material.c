@@ -32,21 +32,25 @@ ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
                                SHINE_UNLIT | SHINE_CLAMP_U | SHINE_CLAMP_V |
                                SHINE_NO_DEPTH_WRITE | SHINE_RECEIVE_SHADOW |
                                SHINE_FLIP_U | SHINE_FLIP_V |
-                               SHINE_SUPERSAMPLE | SHINE_OFFSET_COLOR;
+                               SHINE_SUPERSAMPLE | SHINE_OFFSET_COLOR | SHINE_FLAT;
     if ((unsigned)blend > SHINE_ADD || (flags & ~supported) ||
         mip_bias < -3 || mip_bias > 3 ||
         ((flags & SHINE_RECEIVE_SHADOW) && blend == SHINE_CUTOUT) ||
         ((flags & SHINE_OFFSET_COLOR) && !texture))
         return (ShineMaterial){0};
 
-    uint32_t command = SHINE_PCW_POLY | GROUP | STRIP_6 | SHINE_PCW_GOURAUD;
-    uint32_t depth = DEPTH_GREATER | SHINE_ISP_GOURAUD;
+    uint32_t command = SHINE_PCW_POLY | GROUP | STRIP_6;
+    uint32_t depth = DEPTH_GREATER;
     uint32_t sampler = SOURCE_ONE;
     uint32_t storage = 0;
     if (blend != SHINE_OPAQUE) {
         command |= blend == SHINE_CUTOUT ? PUNCH_THROUGH : TRANSLUCENT;
         sampler = USE_ALPHA | SOURCE_ALPHA |
                   (blend == SHINE_ADD ? DEST_ONE : DEST_INVERSE_ALPHA);
+    }
+    if (!(flags & SHINE_FLAT)) {
+        command |= SHINE_PCW_GOURAUD;
+        depth |= SHINE_ISP_GOURAUD;
     }
     if (flags & SHINE_RECEIVE_SHADOW)
         command |= SHINE_PCW_SHADOW;

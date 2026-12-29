@@ -67,7 +67,7 @@ typedef struct ShineTickState {
 
 #ifdef __sh__
 _Static_assert(sizeof(Record) == LINE, "a record fills a cache line");
-_Static_assert(sizeof(State) <= 512, "shine_tick_init's 640 bytes leave 128 for rounding");
+_Static_assert(sizeof(State) <= 16 * LINE, "tick state fits in 16 cache lines");
 #endif
 
 static size_t whole_lines(size_t bytes)
@@ -732,18 +732,21 @@ static uint32_t *send_points(const Record *r, uint32_t *sq, float near_z, Body *
 {
     if (!r->is_linked)
         *body = CLEAR;
+    if (*body == STOPPED || (*body == CUT && !r->may_be_near)) {
+        *body = STOPPED;
+        return sq;
+    }
     if (r->count && shine_points_project(r->points, r->stride, r->shades, r->count, r->places,
                                          near_z)) {
+        if (!r->may_be_near) {
+            *body = STOPPED;
+            return sq;
+        }
         shine_points_project_near(r->points, r->stride, r->count, r->places, near_z);
-        if (*body == CLEAR)
-            *body = CUT;
+        *body = CUT;
     }
     if (*body == CLEAR)
         return shine_points_send(r->runs, sq, r->places);
-    if (!r->may_be_near)
-        *body = STOPPED;
-    if (*body == STOPPED)
-        return sq;
     return shine_points_send_near(r->runs, sq, r->places, near_z);
 }
 

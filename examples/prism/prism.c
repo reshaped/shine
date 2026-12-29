@@ -1,5 +1,6 @@
-// Rotating ring of crystals and additive glints driven directly on KallistiOS.
-#include <kos.h>
+// A self-contained Dreamcast program. The startup code masks interrupts,
+// so service the video driver in its wait loop.
+#include <shine/dc_hw.h>
 #include <shine.h>
 #include <sh4zam/shz_trig.h>
 
@@ -31,27 +32,10 @@ static const uint8_t strips[] = {
     4, 0, 5, 4, 1, 4, 0, 2, 5, 1
 };
 
-static bool open_list(ShineList list)
+static void poll_video(void *arg)
 {
-    static const pvr_list_t lists[SHINE_BLENDED + 1] = {
-        [SHINE_SOLID]   = PVR_LIST_OP_POLY,
-        [SHINE_SHADOWS] = PVR_LIST_OP_MOD,
-        [SHINE_PUNCH]   = PVR_LIST_PT_POLY,
-        [SHINE_BLENDED] = PVR_LIST_TR_POLY
-    };
-    return (unsigned)list <= SHINE_BLENDED && pvr_list_begin(lists[list]) == 0;
-}
-
-static bool close_list(void)
-{
-    return pvr_list_finish() == 0;
-}
-
-static bool quit(void)
-{
-    maple_device_t *pad = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
-    cont_state_t *state = pad ? maple_dev_status(pad) : NULL;
-    return state && (state->buttons & CONT_START);
+    (void)arg;
+    shine_hw_isr();
 }
 
 static float wrap_angle(float angle)
@@ -65,12 +49,11 @@ int main(void)
 {
     ShineDynamicMesh mesh;
     const size_t crystal_verts = sizeof crystal / sizeof crystal[0];
-    pvr_init_params_t params = pvr_default_params;
+    ShineHwConfig video = shine_hw_default_config();
     if (!shine_dynamic_mesh_init(&mesh, crystal, crystal_verts, strips, sizeof strips) ||
-        pvr_init(&params) < 0)
+        !shine_hw_init(&video))
         return 1;
 
-    pvr_set_bg_color(0.025f, 0.01f, 0.08f);
     ShineMaterial glass = shine_material(NULL, SHINE_OPAQUE, 0);
     ShineMaterial glow = shine_material(NULL, SHINE_ADD, SHINE_NO_DEPTH_WRITE);
     ShineView view = shine_view(shz_vec3_init(0, 3, 10), shz_vec3_init(0, 0, 0),
@@ -81,30 +64,15 @@ int main(void)
     view.lights[1] = (ShineLight){shz_vec3_normalize(shz_vec3_init(-1, 0, 1)),
                                   shz_vec3_init(0.3f, 0.8f, 1)};
     view.light_count = 2;
-    // KOS owns the scene. Share its store queue cursor so both writers
-    // agree on which queue to use next.
-    ShineOutput output = {&pvr_dr_addr, open_list, close_list};
-
-    bool ok = true;
-    uint64_t prev_ms = timer_ms_gettime64();
+    shine_hw_set_wait_callback(poll_video, NULL);
     float spin = 0.0f, orbit = 0.0f;
-    while (ok && !quit()) {
-        uint64_t now_ms = timer_ms_gettime64();
-        float dt = (float)(now_ms - prev_ms) * 0.001f;
-        prev_ms = now_ms;
-        spin = wrap_angle(spin + dt);
-        orbit = wrap_angle(orbit + dt * ORBIT_SPEED);
+    for (;;) {
+        spin = wrap_angle(spin + 1.0f / 60.0f);
+        orbit = wrap_angle(orbit + ORBIT_SPEED / 60.0f);
 
-        if (pvr_wait_ready() < 0) {
-            ok = false;
+        shine_hw_begin_scene();
+        if (!shine_begin(&view, shine_hw_output()))
             break;
-        }
-        pvr_scene_begin();
-        if (!shine_begin(&view, &output)) {
-            pvr_scene_finish();
-            ok = false;
-            break;
-        }
         bool drawn = true;
         for (int i = 0; i < CRYSTAL_COUNT && drawn; ++i) {
             float phase = orbit + (float)i * (TWO_PI / CRYSTAL_COUNT);
@@ -129,12 +97,12 @@ int main(void)
             spark.height = GLINT_LONG;
             drawn = drawn && shine_draw_sprite(&glow, spark);
         }
-        // Even a rejected draw leaves the frame and KOS scene open.
         bool ended = shine_end();
-        bool finished = pvr_scene_finish() == 0;
-        ok = ended && finished && drawn;
+        shine_hw_end_scene();
+        shine_hw_flip(NULL, NULL, NULL);
+        if (!ended || !drawn || shine_hw_dma_faulted())
+            break;
     }
-    pvr_wait_render_done();
-    pvr_shutdown();
-    return ok ? 0 : 1;
+    shine_hw_shutdown();
+    return 1;
 }

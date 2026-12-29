@@ -7,27 +7,29 @@
 // Triangle strips with indexed points. Corners that use the same point
 // share its projection.
 //
-// A body is a sequence of linked meshes. A corner can use a point from
-// its own mesh or an earlier one in the body. Store the projected points
-// in mesh order in one 32-byte-aligned array. Leave one place unused
-// after an odd count to keep the next mesh aligned.
+// A body is a sequence of linked meshes. A corner can use a point from its own
+// mesh or an earlier one in the body. Store the projected points in mesh order
+// in one 32-byte-aligned array. Skip one place after a mesh with an odd count,
+// so that the next starts on 32 bytes.
 //
 // Recompute a mesh's shades when the mesh or its lighting changes.
-// Project and send the mesh once per picture. Cull the body's bounding
-// sphere before projection. Use the header's cull mode to hide back faces.
+// shine_tick_points in tick.h records a mesh, and shine_tick_send projects and
+// sends it once per picture. The shine_draw_ calls don't take these. Cull the
+// body's bounding sphere before projection. Use the header's cull mode to hide
+// back faces.
 //
 // The loops may prefetch up to 96 bytes past the data. Keep DMA writes
 // out of that range, as in stream.h.
 
-// Align corners to 8 bytes. In the high 16 bits of control, 0xf000 ends
-// a strip and 0xe000 continues it. The low 16 bits hold a signed byte
-// offset from this mesh's first ShinePointsPlace. Divide by 16 for the
-// relative index (-2048 to 2047). Negative indices reach earlier meshes.
-// Count the padding between meshes.
+// Align corners to 8 bytes. control is 0xf0000000 for the last corner of a
+// strip and 0xe0000000 for the others, with the point's index times 16 in its
+// low 16 bits. The index counts places from this mesh's first, skipped ones
+// included, and runs from -2048 to 2047. A negative one is a point of an
+// earlier mesh.
 //
-// Runs use the headers from stream.h with any cull mode. A corner run
-// contains at least one ShinePointsCorner. If a point in the body may be
-// too near, each run must contain whole strips.
+// Runs use the headers from stream.h with any cull mode. A corner run contains
+// at least one ShinePointsCorner. With may_be_near set, each run must hold
+// whole strips.
 typedef struct {
     alignas(8) uint32_t uv; // shine_uv16_pack
     uint32_t control;

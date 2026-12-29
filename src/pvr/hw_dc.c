@@ -3,6 +3,7 @@
 // TA bank-switch ordering in arm_ta_bank() and render-start handoff in
 // try_start_core_locked() derive from KallistiOS (pvr_buffers.c, pvr_irq.c,
 // pvr_misc.c; BSD 3-clause KOS License; see THIRD_PARTY_NOTICES).
+#include <shine.h>
 #include <shine/dc_hw.h>
 #include <shine/pvr/header.h>
 #include <shine/pvr/sq.h>
@@ -111,8 +112,8 @@
 #define IRQ_RENDER_END_ISP   0x000002u
 #define IRQ_RENDER_END_TSP   0x000004u
 #define IRQ_RENDER_END_ALL   0x000007u
-#define IRQ_VBLANK_IN        0x000008u
-#define IRQ_HBLANK_IN        0x000020u
+#define IRQ_VBLANK_IN        SHINE_HW_IRQ_VBLANK
+#define IRQ_HBLANK_IN        SHINE_HW_IRQ_HBLANK
 #define IRQ_YUV_END          0x000040u
 #define IRQ_OPAQUE_END       0x000080u
 #define IRQ_OPAQUE_MOD_END   0x000100u
@@ -172,7 +173,8 @@ _Static_assert(VRAM_TEX64_BYTES > 0u && VRAM_TEX64_BYTES < VRAM_TOTAL_BYTES &&
                "The texture arena must leave two 128-byte-aligned TA + FB banks");
 #define VRAM_ALIGN           32u
 #define ISP_SPARE_BYTES      256u
-#define BG_PACKET_WORDS      15u
+#define BG_DEPTH             0.00001f // 1/W
+#define BG_PACKET_WORDS      (sizeof(BgPlane) / 4u)
 #define BG_COPY_WORDS        48u
 // Three deferred lists need one DMA job each. Translucent modifiers
 // can add a header, up to TM_MAX_SPANS bodies and a terminator.
@@ -182,12 +184,19 @@ _Static_assert(VRAM_TEX64_BYTES > 0u && VRAM_TEX64_BYTES < VRAM_TOTAL_BYTES &&
 #define TM_MASK_ROWS         15u
 #define TM_MASK_ROW_ALL      0x000fffffu
 
+// The TA's tile clip has room for 480 lines. An extended PAL picture is those
+// lines, stretched by CORE's scaler.
+#define TA_MAX_TILE_ROWS     15u
+
 // No single scene render takes this many vertical blanks; one that has is hung.
 #define RENDER_HANG_BLANKS   10u
 
+// Blanks are at most a PAL field apart: 20 ms, or 4 million cycles at 200 MHz.
+// A poll takes more than 4 cycles, so this many polls see a blank unless blanks
+// have stopped or their interrupt is masked.
+#define BLANK_STALL_POLLS    1000000u
+
 enum {
-    CAP_ISP_CURRENT = 0x01u,
-    CAP_SYNC_STATUS = 0x02u,
     CAP_RESET_BEFORE_RENDER = 0x10u,
     CAP_TWO_ENTRIES = 0x20u,
     CAP_DUMMY_REGION = 0x80u
@@ -229,10 +238,23 @@ typedef struct {
     uint32_t isp_limit;
     uint32_t next_opb_init;
     uint32_t bg_tag;
-    uint32_t bg_depth;
     uint32_t applied_tm_rows[TM_MASK_ROWS];
     uint32_t pending_tm_rows[TM_MASK_ROWS];
 } TaBank;
+
+typedef struct {
+    float x, y, z;
+    uint32_t argb;
+} BgCorner;
+
+// The background packet, laid out as CORE reads it from VRAM.
+typedef struct {
+    uint32_t isp;
+    uint32_t tsp;
+    uint32_t tcw;
+    BgCorner top_left, top_right, bottom_left;
+} BgPlane;
+_Static_assert(sizeof(BgPlane) == 60u, "CORE reads 15 words without padding");
 
 typedef struct {
     const uint32_t *src;
@@ -256,7 +278,7 @@ typedef struct VramBlock {
     uint32_t size;
     int16_t next;
     uint8_t used;
-    uint8_t in_pool;
+    uint8_t listed;
 } VramBlock;
 
 typedef struct {
@@ -547,6 +569,7 @@ static uint32_t mock_vram32[VRAM_TOTAL_BYTES / 4u];
 static uint32_t mock_vram64[VRAM_TOTAL_BYTES / 4u];
 static uint32_t mock_op_sink[MOCK_OP_SINK_WORDS] __attribute__((aligned(32)));
 static uint32_t mock_tcnt0 = 0xffffffffu;
+static uint32_t mock_tcnt0_step = 64u; // Each read lowers mock_tcnt0 by this.
 static uint32_t mock_auto_progress = 1u;
 static bool mock_dma_stuck;
 static bool mock_irqs_masked;
@@ -852,8 +875,7 @@ static struct {
     volatile uint8_t display_fb;
     uint8_t next_fb_hint;
     volatile int8_t render_fb;
-    volatile uint8_t ready_q[2];
-    volatile uint8_t ready_count;
+    volatile uint8_t ready_q[2]; // stats.ready_count framebuffers, oldest first
 
     // Elastic VSync counters.
     volatile uint32_t vblank_count;
@@ -870,6 +892,8 @@ static struct {
     uint8_t list_used_mask;
     bool opaque_written;
     bool opaque_closed;
+    bool direct_frame;
+    ShineHwList direct_list;
     bool scene_open;
     bool scene_submitted;
     bool display_frame_queued;
@@ -890,15 +914,13 @@ static struct {
     bool scene_tm_mask_set;
     uint32_t scene_tm_rows[TM_MASK_ROWS];
 
-    // Background plane (3 Gouraud vertices).
-    uint32_t bg_packet[BG_PACKET_WORDS];
-    uint32_t bg_depth_bits;
+    BgPlane bg;
 
     // Timing & telemetry.
     volatile uint32_t ta_start_tcnt;
     volatile uint32_t ta_done;
     volatile uint32_t dma_start_tcnt;
-    volatile bool ta_dirty; // an overflow left the TA needing a reset
+    volatile bool ta_dirty; // reset the TA once CORE is idle, before its next scene
     volatile uint32_t render_start_blank; // vblank_count as CORE started
     volatile uint8_t scene_bank; // TA bank of the scene submitted last
     volatile uint32_t submitted_serial;
@@ -925,38 +947,34 @@ static inline uint32_t hw_timer_now(void)
 #ifdef __sh__
     return SH4_TCNT0;
 #else
-    mock_tcnt0 -= 64u;
+    mock_tcnt0 -= mock_tcnt0_step;
     return mock_tcnt0;
 #endif
 }
 
-static inline uint32_t hw_tmu0_now(void)
+// The limit on a wait with IRQs enabled.
+typedef struct {
+    uint32_t end;   // vblank_count that ends the wait
+    uint32_t blank; // vblank_count at the last poll
+    uint32_t polls; // polls since vblank_count last moved
+} HwWait;
+
+static inline HwWait hw_wait_begin(uint32_t blanks)
 {
-#ifdef __sh__
-    return SH4_TCNT0;
-#else
-    mock_tcnt0 -= 64u;
-    return mock_tcnt0;
-#endif
+    uint32_t now = g_hw.vblank_count;
+    return (HwWait){.end = now + blanks, .blank = now};
 }
 
-// Bound waits by VBlanks, SH-4 TMU0 ticks, or an iteration cap.
-static inline bool hw_wait_expired(uint32_t start_blank, uint32_t max_blanks,
-                                   uint32_t start_tmu, uint32_t *guard)
+// Call once per poll until it returns true. The wait also expires if blanks
+// stop arriving.
+static bool hw_wait_expired(HwWait *wait)
 {
-    if (g_hw.vblank_count - start_blank > max_blanks)
-        return true;
-#ifdef __sh__
-    if ((uint32_t)(start_tmu - SH4_TCNT0) > max_blanks * 26000u)
-        return true;
-    if (++(*guard) > 2000000u)
-        return true;
-#else
-    (void)start_tmu;
-    if (++(*guard) > 2000000u)
-        return true;
-#endif
-    return false;
+    uint32_t now = g_hw.vblank_count;
+    if (now == wait->blank)
+        return ++wait->polls >= BLANK_STALL_POLLS;
+    wait->blank = now;
+    wait->polls = 0u;
+    return (int32_t)(now - wait->end) >= 0;
 }
 
 static inline void hw_invoke_wait_cb(void)
@@ -974,46 +992,28 @@ static inline void hw_invoke_wait_cb(void)
     g_hw.in_callback--;
 }
 
-static bool hw_wait_scanline_zero(bool has_sync_status)
+// This poll and the next run with IRQs masked, while vblank_count stands
+// still. Both return without their event if the raster has stopped.
+static void hw_wait_scanline_zero(void)
 {
-#ifdef __sh__
-    if (!has_sync_status)
-        return true;
-    // Bound each phase to ~40 ms on SH-4 TMU0 (781.25 kHz).
-    uint32_t t0 = hw_tmu0_now();
-    uint32_t guard = 0u;
-    while (!(pvr_read(PVR_SYNC_STATUS) & SYNC_LINE_MASK)) {
-        if ((uint32_t)(t0 - hw_tmu0_now()) > 31250u || ++guard > 1000000u)
-            return false;
-    }
-    t0 = hw_tmu0_now();
-    guard = 0u;
-    while (pvr_read(PVR_SYNC_STATUS) & SYNC_LINE_MASK) {
-        if ((uint32_t)(t0 - hw_tmu0_now()) > 31250u || ++guard > 1000000u)
-            return false;
-    }
-    return true;
-#else
-    (void)has_sync_status;
-    return true;
-#endif
+    uint32_t polls = 0u;
+    while (!(pvr_read(PVR_SYNC_STATUS) & SYNC_LINE_MASK) &&
+           ++polls < BLANK_STALL_POLLS)
+        ;
+    polls = 0u;
+    while ((pvr_read(PVR_SYNC_STATUS) & SYNC_LINE_MASK) &&
+           ++polls < BLANK_STALL_POLLS)
+        ;
 }
 
-static bool hw_wait_vblank_in(void)
+static void hw_wait_vblank_in(void)
 {
-#ifdef __sh__
     sb_write(SB_ISTNRM, IRQ_VBLANK_IN);
-    uint32_t t0 = hw_tmu0_now();
-    uint32_t guard = 0u;
-    while (!(sb_read(SB_ISTNRM) & IRQ_VBLANK_IN)) {
-        if ((uint32_t)(t0 - hw_tmu0_now()) > 31250u || ++guard > 1000000u)
-            return false;
-    }
+    uint32_t polls = 0u;
+    while (!(sb_read(SB_ISTNRM) & IRQ_VBLANK_IN) &&
+           ++polls < BLANK_STALL_POLLS)
+        ;
     sb_write(SB_ISTNRM, IRQ_VBLANK_IN);
-    return true;
-#else
-    return true;
-#endif
 }
 
 static void hw_install_level6_isr(void)
@@ -1248,26 +1248,6 @@ static void rearm_active_ta_locked(uint8_t bank_idx)
     arm_ta_bank(bank_idx);
 }
 
-static void init_default_bg_plane(float w, float h)
-{
-    g_hw.bg_packet[0] = 0x80800000u; // KM_GREATER | Gouraud
-    g_hw.bg_packet[1] = 0x20800000u; // SRC_ONE | DST_ZERO
-    g_hw.bg_packet[2] = 0x00000000u;
-    g_hw.bg_packet[3] = float_bits(0.0f);
-    g_hw.bg_packet[4] = float_bits(0.0f);
-    g_hw.bg_packet[5] = 0x3727c5acu; // 0.00001f
-    g_hw.bg_packet[6] = 0xff000000u;
-    g_hw.bg_packet[7] = float_bits(w);
-    g_hw.bg_packet[8] = float_bits(0.0f);
-    g_hw.bg_packet[9] = 0x3727c5acu;
-    g_hw.bg_packet[10] = 0xff000000u;
-    g_hw.bg_packet[11] = float_bits(0.0f);
-    g_hw.bg_packet[12] = float_bits(h);
-    g_hw.bg_packet[13] = 0x3727c5acu;
-    g_hw.bg_packet[14] = 0xff000000u;
-    g_hw.bg_depth_bits = 0x3727c5acu;
-}
-
 static void reset_list_cursors(void)
 {
     for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i) {
@@ -1277,6 +1257,7 @@ static void reset_list_cursors(void)
     g_hw.list_used_mask = 0u;
     g_hw.opaque_written = false;
     g_hw.opaque_closed = false;
+    g_hw.direct_frame = false;
     g_hw.ta_sealed = false;
     g_hw.scene_rejected = false;
     g_hw.tm_span_count = 0u;
@@ -1309,8 +1290,7 @@ static void abort_ta_and_dma_locked(uint8_t bank)
         g_hw.inflight_ta_bank = -1;
         return;
     }
-    pvr_write(PVR_SOFT_RESET, RESET_TA);
-    pvr_write(PVR_SOFT_RESET, 0u);
+    g_hw.ta_dirty = true;
     sb_write(SB_ISTNRM, IRQ_DMA2_END | IRQ_OPAQUE_END | IRQ_OPAQUE_MOD_END |
                             IRQ_TRANS_END | IRQ_TRANS_MOD_END | IRQ_PUNCH_END);
     g_hw.stats.ta_busy = 0u;
@@ -1346,7 +1326,7 @@ static int pick_free_fb(void)
         if ((int)fb == g_hw.render_fb)
             continue;
         bool queued = false;
-        for (uint32_t q = 0; q < g_hw.ready_count; ++q) {
+        for (uint32_t q = 0; q < g_hw.stats.ready_count; ++q) {
             if (g_hw.ready_q[q] == fb) {
                 queued = true;
                 break;
@@ -1364,7 +1344,7 @@ static int pick_free_fb(void)
 // only other framebuffer, even when the render core is already idle.
 static void try_start_core_locked(void)
 {
-    if (g_hw.stats.core_busy || g_hw.texture_render || g_hw.ready_count > 0u)
+    if (g_hw.stats.core_busy || g_hw.texture_render || g_hw.stats.ready_count > 0u)
         return;
 
     int ready_bank = -1;
@@ -1402,7 +1382,7 @@ static void try_start_core_locked(void)
     pvr_write(PVR_PARAM_BASE, bank->isp_base);
     pvr_write(PVR_FB_WRITE_START1, g_hw.fb_start[fb]);
     pvr_write(PVR_BG_TAG, bank->bg_tag);
-    pvr_write(PVR_BG_DEPTH, bank->bg_depth & ~15u);
+    pvr_write(PVR_BG_DEPTH, float_bits(BG_DEPTH) & ~15u);
     pvr_write(PVR_FB_CLIP_X, g_hw.fb_clip_x);
     pvr_write(PVR_FB_CLIP_Y, g_hw.fb_clip_y);
     pvr_write(PVR_FB_WRITE_STRIDE, g_hw.fb_write_stride);
@@ -1438,8 +1418,61 @@ static void try_start_core_locked(void)
     }
 }
 
+static void grow_ta_limits_locked(bool grow_isp)
+{
+    const uint32_t gap = BG_COPY_WORDS * 4u;
+    for (unsigned b = 0; b < 2u; ++b) {
+        TaBank *bank = &g_hw.ta_bank[b];
+        if (grow_isp) {
+            if (bank->isp_limit + 0x2000u + 0x4000u <= bank->ol_base) {
+                bank->isp_limit += 0x2000u;
+                bank->ol_limit = bank->isp_limit + gap;
+            }
+        } else {
+            if (bank->ol_limit > bank->isp_base + 0x2800u) {
+                bank->ol_limit -= 0x800u;
+                bank->isp_limit = bank->ol_limit - gap;
+            }
+        }
+    }
+}
+
+static void handle_errors_locked(uint32_t faults)
+{
+    // Handle TA overflow errors before list completion can start CORE.
+    if (faults & (IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW)) {
+        if (faults & IRQ_ERR_ISP_OVERFLOW) {
+            g_hw.stats.isp_overflows++;
+            grow_ta_limits_locked(true);
+        }
+        if (faults & IRQ_ERR_OL_OVERFLOW) {
+            g_hw.stats.ol_overflows++;
+            grow_ta_limits_locked(false);
+        }
+        g_hw.scene_rejected = true;
+        g_hw.ta_dirty = true;
+    }
+    if (faults & IRQ_ERR_STRIP_OVERRUN)
+        g_hw.stats.strip_overruns++;
+}
+
+static uint32_t take_errors(void)
+{
+    uint32_t faults = sb_read(SB_ISTERR) & IRQ_LEVEL6_ERROR;
+    if (faults)
+        sb_write(SB_ISTERR, faults);
+    return faults;
+}
+
 static void finalize_ta_locked(void)
 {
+    // Some dispatchers deliver all normal events before sampling ISTERR.
+    // Don't start CORE or re-arm the TA over a pending overflow.
+    if (g_hw.cfg.host.shared_irq) {
+        uint32_t faults = take_errors();
+        if (faults)
+            handle_errors_locked(faults);
+    }
     int bank_idx = g_hw.inflight_ta_bank;
     uint32_t end = hw_timer_now();
     g_hw.ta_done = ~end;
@@ -1452,20 +1485,24 @@ static void finalize_ta_locked(void)
         return;
 
     TaBank *bank = &g_hw.ta_bank[bank_idx];
-    uint32_t isp_dst = (g_hw.capabilities & CAP_ISP_CURRENT)
-                           ? pvr_read(PVR_TA_ISP_CURRENT)
-                           : bank->isp_limit;
+    uint32_t isp_dst = pvr_read(PVR_TA_ISP_CURRENT);
     if (isp_dst < bank->isp_base ||
         isp_dst + BG_COPY_WORDS * 4u > bank->ol_base)
         isp_dst = bank->isp_limit;
 
+    g_hw.stats.vertex_bytes = isp_dst - bank->isp_base;
+    uint32_t opb = pvr_read(PVR_TA_NEXT_OPB);
+    if (opb >= bank->ol_limit && opb < bank->ol_base &&
+        bank->ol_base - opb > g_hw.stats.opb_overflow_bytes)
+        g_hw.stats.opb_overflow_bytes = bank->ol_base - opb;
+
     // SKIP = 1 word past x,y,z (packed ARGB).
     bank->bg_tag = (1u << 24) | (((isp_dst - bank->isp_base) << 1) & 0x00fffff8u);
-    bank->bg_depth = g_hw.bg_depth_bits;
 
+    const shz_alias_uint32_t *src = (const shz_alias_uint32_t *)&g_hw.bg;
     volatile uint32_t *dst = vram32_ptr(isp_dst);
     for (uint32_t i = 0; i < BG_PACKET_WORDS; ++i)
-        dst[i] = g_hw.bg_packet[i];
+        dst[i] = src[i];
     for (uint32_t i = BG_PACKET_WORDS; i < BG_COPY_WORDS; ++i)
         dst[i] = 0u;
 
@@ -1545,25 +1582,6 @@ static void dma_step_locked(void)
     }
 }
 
-static void grow_ta_limits_locked(bool grow_isp)
-{
-    const uint32_t gap = BG_COPY_WORDS * 4u;
-    for (unsigned b = 0; b < 2u; ++b) {
-        TaBank *bank = &g_hw.ta_bank[b];
-        if (grow_isp) {
-            if (bank->isp_limit + 0x2000u + 0x4000u <= bank->ol_base) {
-                bank->isp_limit += 0x2000u;
-                bank->ol_limit = bank->isp_limit + gap;
-            }
-        } else {
-            if (bank->ol_limit > bank->isp_base + 0x2800u) {
-                bank->ol_limit -= 0x800u;
-                bank->isp_limit = bank->ol_limit - gap;
-            }
-        }
-    }
-}
-
 static uint32_t detect_capabilities(uint32_t *span_sort_out)
 {
 #ifdef __sh__
@@ -1574,13 +1592,12 @@ static uint32_t detect_capabilities(uint32_t *span_sort_out)
     uint32_t span_sort = 0x101u;
     uint32_t caps;
     if (bus_rev >= 4u && bus_rev <= 6u) {
-        caps = CAP_ISP_CURRENT | CAP_SYNC_STATUS |
-               CAP_RESET_BEFORE_RENDER | CAP_TWO_ENTRIES;
+        caps = CAP_RESET_BEFORE_RENDER | CAP_TWO_ENTRIES;
         span_sort = 0x10101u;
     } else if (bus_rev == 8u) {
-        caps = CAP_ISP_CURRENT | CAP_SYNC_STATUS | CAP_RESET_BEFORE_RENDER;
+        caps = CAP_RESET_BEFORE_RENDER;
     } else {
-        caps = CAP_ISP_CURRENT | CAP_SYNC_STATUS | CAP_DUMMY_REGION;
+        caps = CAP_DUMMY_REGION;
     }
     if (span_sort_out)
         *span_sort_out = span_sort;
@@ -1604,11 +1621,15 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
 {
     if (!cfg)
         return false;
-    if (cfg->width && cfg->width != 320u && cfg->width != 640u)
+    if (cfg->width && cfg->width != 320u && cfg->width != 640u && cfg->width != 832u)
         return false;
-    uint32_t width = (cfg->width == 320u) ? 320u : 640u;
+    uint32_t width = cfg->width ? cfg->width : 640u;
     uint32_t height = cfg->height ? cfg->height : 480u;
     if (height < 32u || height > 576u)
+        return false;
+    if (width == 832u && (cfg->video != SHINE_HW_VIDEO_VGA || height != 480u))
+        return false;
+    if (cfg->extended_blanking && width != 832u)
         return false;
     bool is_pal = (cfg->video == SHINE_HW_VIDEO_PAL);
     static const uint16_t pal_heights[5] = {496u, 512u, 528u, 544u, 560u};
@@ -1632,8 +1653,8 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
     uint32_t width_scale = cfg->anti_alias ? 2u : 1u;
     uint32_t tiles_x = (width / 32u) * width_scale;
     uint32_t tiles_y = (height + 31u) / 32u;
-    if (tiles_y > 18u)
-        tiles_y = 18u;
+    if (tiles_y > TA_MAX_TILE_ROWS)
+        tiles_y = TA_MAX_TILE_ROWS;
     uint32_t tiles = tiles_x * tiles_y;
     uint32_t opb_area = 5u * 16u * 4u * tiles;
     uint32_t entries_per_tile = (caps & CAP_TWO_ENTRIES) ? 2u : 1u;
@@ -1652,7 +1673,7 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
 
 static void configure_video_and_fbs(const ShineHwConfig *cfg)
 {
-    uint32_t width = (cfg->width == 320u) ? 320u : 640u;
+    uint32_t width = cfg->width ? cfg->width : 640u;
     uint32_t height = cfg->height ? cfg->height : 480u;
     bool is_vga = (cfg->video == SHINE_HW_VIDEO_VGA);
     bool is_pal = (cfg->video == SHINE_HW_VIDEO_PAL);
@@ -1670,6 +1691,10 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
                                                   0x70fu, 0x6dbu};
     static const uint8_t pal_top[5] = {42u, 38u, 34u, 30u, 26u};
     uint8_t ratio = (cfg->pal_ext_ratio <= 4u) ? cfg->pal_ext_ratio : 1u;
+    // The background covers what CORE renders, before its scaler changes the size.
+    uint32_t width_scale = cfg->anti_alias ? 2u : 1u;
+    g_hw.bg.top_right.x = (float)(width * width_scale);
+    g_hw.bg.bottom_left.y = (float)height;
     if (is_pal && cfg->pal_ext)
         height = (height >= 480u) ? pal_heights[ratio]
                                   : (uint32_t)(pal_heights[ratio] / 2u);
@@ -1704,6 +1729,21 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
         origin_x = 168u;
         origin_y1 = 40u;
         origin_y2 = 40u;
+        if (width == 832u) {
+            hsync_w = 13u;
+            broad_w = 843u;
+            eq_w = 3u;
+            origin_x = 20u;
+            if (cfg->extended_blanking) {
+                line_clocks = 908u;
+                lines = 494u;
+                origin_x = 69u;
+                origin_y1 = origin_y2 = vblank_end = vblank_out = 14u;
+                vblank_start = vblank_in = 494u;
+            }
+            hblank_end = origin_x;
+            hblank_start = origin_x + width;
+        }
     } else if (is_pal) {
         line_clocks = 863u;
         lines = two_fields ? 624u : 312u;
@@ -1762,9 +1802,8 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
 
     uint32_t read_lines =
         (!is_vga && height >= 480u) ? (height / 2u) : height;
-    uint32_t modulus = (!is_vga && height >= 480u && !flicker_free)
-                           ? ((width * bpp_bits / 32u) + 1u)
-                           : 1u;
+    bool alternate_rows = !is_vga && height >= 480u && !flicker_free;
+    uint32_t modulus = alternate_rows ? (width * bpp_bits / 32u) + 1u : 1u;
     read_lines -= 1u;
 
     uint32_t vscale = SCALER_UNITY;
@@ -1789,7 +1828,7 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     uint32_t line_longs = (width * bpp_bits / 32u) - 1u;
     uint32_t clip_h = flicker_free ? (height / 2u) : height;
     g_hw.field_offset[0] = 0u;
-    g_hw.field_offset[1] = flicker_free ? 0u : (width * (bpp_bits / 8u));
+    g_hw.field_offset[1] = alternate_rows ? width * (bpp_bits / 8u) : 0u;
     g_hw.fb_clip_x = ((width - 1u) & 0x7ffu) << 16;
     g_hw.fb_clip_y = ((clip_h - 1u) & 0x7ffu) << 16;
     g_hw.fb_read_size = (line_longs & 0x3ffu) | ((read_lines & 0x3ffu) << 10) |
@@ -1803,11 +1842,10 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
                         ((read_depth & 3u) << 2) |
                         (is_vga ? FB_READ_FULL_CLOCK : 0u);
 
-    uint32_t width_scale = cfg->anti_alias ? 2u : 1u;
     g_hw.tiles_x = (width / 32u) * width_scale;
     g_hw.tiles_y = (height + 31u) / 32u;
-    if (g_hw.tiles_y > 18u)
-        g_hw.tiles_y = 18u;
+    if (g_hw.tiles_y > TA_MAX_TILE_ROWS)
+        g_hw.tiles_y = TA_MAX_TILE_ROWS;
 
     // Chip 0 (0x000000) holds TA1 + FB0; Chip 1 (0x400000) holds TA0 + FB1.
     // CORE renders TA[k] into FB[k^1] on one chip while TA and video use the other.
@@ -1858,7 +1896,7 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
             p[w] = 0u;
     }
 
-    (void)hw_wait_scanline_zero((g_hw.capabilities & CAP_SYNC_STATUS) != 0u);
+    hw_wait_scanline_zero();
     pvr_verify_write(PVR_VIDEO_CTRL, g_hw.video_ctrl | VIDEO_BLANK_BIT);
     pvr_verify_write(PVR_FB_READ_CTRL,
                      line_double | (is_vga ? FB_READ_FULL_CLOCK : 0u));
@@ -1886,17 +1924,14 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     g_hw.display_fb = 0u;
     g_hw.next_fb_hint = 1u;
     g_hw.render_fb = -1;
-    g_hw.ready_count = 0u;
     pvr_write(PVR_FB_READ_START1, g_hw.fb_start[0] + g_hw.field_offset[0]);
     pvr_write(PVR_FB_READ_START2, g_hw.fb_start[0] + g_hw.field_offset[1]);
 
-    g_hw.blanked = false;
     g_hw.display_dirty = 1u;
 #ifndef __sh__
     mock_pvr[PVR_SYNC_STATUS >> 2] = 0u;
 #endif
 
-    init_default_bg_plane((float)width, (float)height);
     write_region_array(0u);
     write_region_array(1u);
 
@@ -1910,6 +1945,16 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     g_hw.stats.ready_count = 0u;
     arm_ta_bank(0u);
 }
+
+// Opaque black. configure_video_and_fbs fills in the width and height.
+static const BgPlane default_bg = {
+    .isp = ((uint32_t)SHINE_ISP_DEPTH_GT << SHINE_ISP_DEPTH_SHIFT) |
+           SHINE_ISP_GOURAUD,
+    .tsp = 0x20800000u, // source ONE, destination ZERO, no fog
+    .top_left = {.z = BG_DEPTH, .argb = 0xff000000u},
+    .top_right = {.z = BG_DEPTH, .argb = 0xff000000u},
+    .bottom_left = {.z = BG_DEPTH, .argb = 0xff000000u},
+};
 
 bool shine_hw_init(const ShineHwConfig *cfg)
 {
@@ -1937,7 +1982,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     __builtin_memset(&g_hw, 0, sizeof(g_hw));
     g_hw.callbacks = callbacks;
     g_hw.cfg = *cfg;
-    g_hw.irq_remove = cfg->host.remove_irq;
+    g_hw.irq_remove = cfg->host.shared_irq ? NULL : cfg->host.remove_irq;
     g_hw.irq_ctx = cfg->host.ctx;
     g_hw.clock_read_ticks = cfg->host.read_ticks;
     g_hw.clock_ctx = cfg->host.ctx;
@@ -1946,16 +1991,17 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     g_hw.inflight_ta_bank = -1;
     g_hw.render_ta_bank = -1;
     g_hw.render_fb = -1;
+    g_hw.bg = default_bg;
 
     // Sync to scanline 0 before switching AICA video mode.
     // Then blank CLX2 scanout and wait for VBlank before resetting TA/CORE.
-    (void)hw_wait_scanline_zero((caps & CAP_SYNC_STATUS) != 0u);
+    hw_wait_scanline_zero();
     if (!hw_set_aica_cable(cfg->cable)) {
         hw_irq_restore(sr);
         return false;
     }
     pvr_write(PVR_VIDEO_CTRL, pvr_read(PVR_VIDEO_CTRL) | VIDEO_BLANK_BIT);
-    (void)hw_wait_vblank_in();
+    hw_wait_vblank_in();
 
     // Sample CLX2 chip ID/revision before resetting TA & CORE.
     uint8_t core_rev = 6u;
@@ -1991,7 +2037,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     pvr_write(PVR_FOG_CLAMP_MIN, 0x00000000u);
     pvr_write(PVR_FOG_CLAMP_MAX, 0xffffffffu);
     pvr_write(PVR_HALF_OFFSET, 7u);
-    pvr_write(PVR_BG_DEPTH, 0x3727c5a0u);
+    pvr_write(PVR_BG_DEPTH, float_bits(BG_DEPTH) & ~15u);
     pvr_write(PVR_BG_TAG, 0x01203000u);
     pvr_write(PVR_SHADOW_SCALE, 1u);
     pvr_write(PVR_PARAM_CONFIG,
@@ -2001,11 +2047,20 @@ bool shine_hw_init(const ShineHwConfig *cfg)
     hw_dma2_init();
     shine_hw_vram_reset();
     configure_video_and_fbs(cfg);
-    hw_install_level6_isr();
+    if (!cfg->host.shared_irq)
+        hw_install_level6_isr();
 
     g_hw.initialized = true;
     hw_irq_restore(sr);
     return true;
+}
+
+// Test the states in the order a scene passes through them. An interrupt between
+// two reads then can't hide the scene.
+static bool scene_unfinished(void)
+{
+    return g_hw.stats.ta_busy || g_hw.ta_bank_state[0] == TA_BANK_READY ||
+           g_hw.ta_bank_state[1] == TA_BANK_READY || g_hw.stats.core_busy;
 }
 
 bool shine_hw_reconfigure(const ShineHwConfig *cfg)
@@ -2020,36 +2075,32 @@ bool shine_hw_reconfigure(const ShineHwConfig *cfg)
         return false;
 
     // Drain any in-flight TA / CORE / Ch2 DMA work before altering scanout.
-    uint32_t guard = 0;
-    while ((g_hw.stats.ta_busy || g_hw.stats.core_busy ||
-            g_hw.dma_owner != DMA2_FREE) &&
-           guard++ < 500000u) {
+    HwWait wait = hw_wait_begin(60u);
+    while ((g_hw.dma_owner != DMA2_FREE || scene_unfinished()) &&
+           !hw_wait_expired(&wait))
         hw_invoke_wait_cb();
-    }
-    if (g_hw.stats.ta_busy || g_hw.stats.core_busy || g_hw.dma_owner != DMA2_FREE)
-        return false;
 
     uint32_t sr = hw_irq_save();
-    if (g_hw.stats.ta_busy || g_hw.stats.core_busy ||
-        !dma2_available() || shine_hw_scene_open() ||
+    if (scene_unfinished() || !dma2_available() || shine_hw_scene_open() ||
         g_hw.texture_render) {
         hw_irq_restore(sr);
         return false;
     }
-    (void)hw_wait_scanline_zero((g_hw.capabilities & CAP_SYNC_STATUS) != 0u);
+    hw_wait_scanline_zero();
     if (!hw_set_aica_cable(cfg->cable)) {
         hw_irq_restore(sr);
         return false;
     }
     pvr_write(PVR_FB_READ_CTRL, g_hw.fb_read_ctrl & ~FB_READ_ENABLE);
     pvr_write(PVR_VIDEO_CTRL, g_hw.video_ctrl | VIDEO_BLANK_BIT);
-    (void)hw_wait_vblank_in();
+    hw_wait_vblank_in();
     pvr_write(PVR_SOFT_RESET, RESET_TA | RESET_RENDERER);
     pvr_write(PVR_SOFT_RESET, 0u);
 
     ShineHwHost saved_host = g_hw.cfg.host;
     g_hw.cfg = *cfg;
     // Keep the installed Level-6 IRQ binding separate from clock updates.
+    g_hw.cfg.host.shared_irq = saved_host.shared_irq;
     g_hw.cfg.host.install_irq = saved_host.install_irq;
     g_hw.cfg.host.remove_irq = saved_host.remove_irq;
     if (cfg->host.read_ticks) {
@@ -2090,19 +2141,24 @@ void shine_hw_shutdown(void)
 {
     if (g_hw.shutting_down || g_hw.in_callback)
         return;
+    uint32_t sr = hw_irq_save();
+    g_hw.callbacks = (Callbacks){0};
     if (!g_hw.initialized) {
         // A stop can fail during initialization or shutdown. Retry it here.
         if (shine_hw_dma_faulted() && hw_dma2_stop())
             g_hw.dma_owner = DMA2_FREE;
+        hw_irq_restore(sr);
         return;
     }
-    uint32_t sr = hw_irq_save();
     g_hw.shutting_down = true;
     g_hw.initialized = false;
 
-    sb_write(SB_IML6NRM, 0u);
-    sb_write(SB_IML6EXT, 0u);
-    sb_write(SB_IML6ERR, 0u);
+    bool shared_irq = g_hw.cfg.host.shared_irq;
+    if (!shared_irq) {
+        sb_write(SB_IML6NRM, 0u);
+        sb_write(SB_IML6EXT, 0u);
+        sb_write(SB_IML6ERR, 0u);
+    }
     bool dma_quiet = hw_dma2_stop();
     pvr_write(PVR_FB_READ_CTRL, 0u);
     pvr_write(PVR_VIDEO_CTRL, g_hw.video_ctrl | VIDEO_BLANK_BIT);
@@ -2118,8 +2174,6 @@ void shine_hw_shutdown(void)
     g_hw.clock_read_ticks = NULL;
     g_hw.clock_ctx = NULL;
     __builtin_memset(&g_hw.cfg.host, 0, sizeof(g_hw.cfg.host));
-
-    g_hw.callbacks = (Callbacks){0};
 
     for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i) {
         g_hw.list_base[i] = NULL;
@@ -2144,9 +2198,11 @@ void shine_hw_shutdown(void)
 
     if (remove_fn)
         remove_fn(remove_ctx);
-    sb_write(SB_IML6NRM, g_hw.saved_iml6nrm);
-    sb_write(SB_IML6EXT, g_hw.saved_iml6ext);
-    sb_write(SB_IML6ERR, g_hw.saved_iml6err);
+    if (!shared_irq) {
+        sb_write(SB_IML6NRM, g_hw.saved_iml6nrm);
+        sb_write(SB_IML6EXT, g_hw.saved_iml6ext);
+        sb_write(SB_IML6ERR, g_hw.saved_iml6err);
+    }
     g_hw.shutting_down = false;
     hw_irq_restore(sr);
 }
@@ -2368,7 +2424,7 @@ static void emit_empty_opaque_header(void)
     emit_ta_packet(empty_op);
 }
 
-static void emit_opaque_eol(void)
+static void emit_list_eol(void)
 {
     static const uint32_t eol[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     emit_ta_packet(eol);
@@ -2399,7 +2455,7 @@ void shine_hw_close_opaque(void)
     g_hw.ta_start_tcnt = hw_timer_now();
     hw_irq_restore(sr);
 
-    emit_opaque_eol();
+    emit_list_eol();
     g_hw.opaque_closed = true;
 }
 
@@ -2490,6 +2546,88 @@ static const uint32_t blank_lists[SHINE_HW_LIST_COUNT - 1u][16]
     };
 #undef BLANK_LIST
 
+// In frame order each list is contiguous, so all five can share the TA
+// cursor. No deferred packet buffers or channel 2 transfers are needed.
+static ShineWriter direct_writer = {SHINE_WRITE_RAM, NULL, 0};
+
+static bool open_direct_list(ShineList list)
+{
+    static const ShineHwList lists[] = {
+        [SHINE_SOLID] = SHINE_HW_LIST_OPAQUE_POLY,
+        [SHINE_SHADOWS] = SHINE_HW_LIST_OPAQUE_MOD,
+        [SHINE_PUNCH] = SHINE_HW_LIST_PUNCH_POLY,
+        [SHINE_BLENDED] = SHINE_HW_LIST_TRANS_POLY,
+    };
+    if (!g_hw.scene_open || !dma2_available())
+        return false;
+    if (list == SHINE_SOLID) {
+        if (g_hw.opaque_closed || g_hw.list_used_mask || g_hw.direct_frame)
+            return false;
+        g_hw.direct_frame = true;
+#ifdef __sh__
+        g_hw.list_cur[0] = (uint32_t *)TA_POLYGON_INPUT;
+#else
+        g_hw.list_cur[0] = mock_op_sink;
+#endif
+    }
+    g_hw.direct_list = lists[list];
+    direct_writer = shine_writer_ta(g_hw.list_cur[0]);
+#ifndef __sh__
+    direct_writer.max_packets = (size_t)(mock_op_sink + MOCK_OP_SINK_WORDS - g_hw.list_cur[0]) / 8u;
+#endif
+    return true;
+}
+
+static bool close_direct_list(void)
+{
+    ShineHwList list = g_hw.direct_list;
+    uintptr_t start = (uintptr_t)g_hw.list_cur[0];
+    uint32_t bytes = (uint32_t)((uintptr_t)direct_writer.dest - start) & SHINE_SQ_TA_CURSOR_MASK;
+    g_hw.list_cur[0] = direct_writer.dest;
+    g_hw.stats.list_bytes[list] = bytes;
+    if (bytes > g_hw.stats.list_max_bytes[list])
+        g_hw.stats.list_max_bytes[list] = bytes;
+
+    if (list == SHINE_HW_LIST_OPAQUE_POLY) {
+        g_hw.opaque_written = bytes != 0u;
+        shine_hw_close_opaque();
+        return g_hw.opaque_closed;
+    }
+    if (bytes) {
+        g_hw.stats.lists_sent |= (uint8_t)(1u << list);
+        emit_list_eol();
+    }
+    return true;
+}
+
+const ShineOutput *shine_hw_output(void)
+{
+    static const ShineOutput output = {&direct_writer, open_direct_list, close_direct_list};
+    return &output;
+}
+
+static void seal_direct_frame(void)
+{
+    // Even a culled list needs a header and terminator. Completions may
+    // already have arrived, but cannot start CORE until ta_sealed is set.
+    for (unsigned i = 1u; i < SHINE_HW_LIST_COUNT; ++i) {
+        if (!(g_hw.stats.lists_sent & (1u << i))) {
+            g_hw.stats.list_bytes[i] = 0u;
+            emit_ta_packet(blank_lists[i - 1u]);
+            emit_list_eol();
+        }
+    }
+    g_hw.stats.dma_time = 0u;
+    g_hw.stats.dma_bytes = 0u;
+    g_hw.stats.dma_jobs = 0u;
+    uint32_t sr = hw_irq_save();
+    g_hw.stats.lists_sent = (1u << SHINE_HW_LIST_COUNT) - 1u;
+    g_hw.ta_sealed = true;
+    if (ta_lists_complete_locked())
+        finalize_ta_locked();
+    hw_irq_restore(sr);
+}
+
 static void submit_current_lists(void)
 {
     // Drain any Store-Queue bursts into P2 deferred lists before closing.
@@ -2542,6 +2680,11 @@ static void submit_current_lists(void)
     bool skip_all_tm_dma = use_tm_mask && active_tm_tiles == 0u;
     g_hw.stats.skipped_tm_tiles = 0u;
     g_hw.stats.saved_tm_bytes = 0u;
+
+    if (g_hw.direct_frame) {
+        seal_direct_frame();
+        return;
+    }
 
     // Close deferred lists in memory and flush D-cache (if P1) for Ch2 DMA.
     uint8_t send_mask = (uint8_t)(1u << SHINE_HW_LIST_OPAQUE_POLY);
@@ -2650,7 +2793,7 @@ static void submit_current_lists(void)
     hw_irq_restore(sr);
 
     if (!g_hw.opaque_closed) {
-        emit_opaque_eol();
+        emit_list_eol();
         g_hw.opaque_closed = true;
     }
 
@@ -2712,9 +2855,7 @@ void shine_hw_end_scene(void)
 // Returns false if cur_bank was discarded or held for chip re-phasing.
 static bool wait_for_ta_switch(uint8_t cur_bank)
 {
-    uint32_t start_blank = g_hw.vblank_count;
-    uint32_t start_tmu = hw_tmu0_now();
-    uint32_t guard = 0u;
+    HwWait wait = hw_wait_begin(60u);
     for (;;) {
         uint32_t sr = hw_irq_save();
         bool moved = g_hw.active_ta_bank != cur_bank;
@@ -2723,19 +2864,17 @@ static bool wait_for_ta_switch(uint8_t cur_bank)
             g_hw.stats.lists_done = 0u;
         }
         bool done = moved || g_hw.ta_bank_state[cur_bank] == TA_BANK_FREE;
-        if (!done && hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
+        if (!done && hw_wait_expired(&wait)) {
             // The scene never started. Stop whatever holds CORE and try once
             // more; failing that, release the scene.
             g_hw.stats.render_timeouts++;
             if (g_hw.stats.core_busy)
                 abort_core_locked();
-            g_hw.ready_count = 0u;
+            g_hw.stats.ready_count = 0u;
             try_start_core_locked();
             if (g_hw.ta_bank_state[cur_bank] == TA_BANK_READY)
                 g_hw.ta_bank_state[cur_bank] = TA_BANK_FREE;
-            start_blank = g_hw.vblank_count;
-            start_tmu = hw_tmu0_now();
-            guard = 0u;
+            wait = hw_wait_begin(60u);
             hw_irq_restore(sr);
             continue;
         }
@@ -2758,9 +2897,7 @@ static bool wait_for_ta_switch(uint8_t cur_bank)
 static void wait_for_core_before_ta_reset(void)
 {
     // Defer a pending TA reset until CORE releases the previous picture.
-    uint32_t start_blank = g_hw.vblank_count;
-    uint32_t start_tmu = hw_tmu0_now();
-    uint32_t guard = 0u;
+    HwWait wait = hw_wait_begin(60u);
     while (g_hw.ta_dirty && g_hw.stats.core_busy) {
 #ifndef __sh__
         if (mock_auto_progress) {
@@ -2769,12 +2906,12 @@ static void wait_for_core_before_ta_reset(void)
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
+        if (hw_wait_expired(&wait)) {
             uint32_t sr_to = hw_irq_save();
             if (g_hw.stats.core_busy) {
                 g_hw.stats.render_timeouts++;
                 abort_core_locked();
-                g_hw.ready_count = 0u;
+                g_hw.stats.ready_count = 0u;
             }
             hw_irq_restore(sr_to);
             break;
@@ -2816,9 +2953,7 @@ void shine_hw_acquire_next_ta(void)
     uint8_t next_bank = (uint8_t)(cur_bank ^ 1u);
 
     // Wait for cur_bank binning to consume deferred lists before switching TA banks.
-    uint32_t start_blank = g_hw.vblank_count;
-    uint32_t start_tmu = hw_tmu0_now();
-    uint32_t guard = 0u;
+    HwWait wait = hw_wait_begin(30u);
     while (g_hw.stats.ta_busy) {
 #ifndef __sh__
         if (mock_auto_progress) {
@@ -2840,7 +2975,7 @@ void shine_hw_acquire_next_ta(void)
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 30u, start_tmu, &guard)) {
+        if (hw_wait_expired(&wait)) {
             uint32_t sr = hw_irq_save();
             if (g_hw.stats.ta_busy &&
                 g_hw.inflight_ta_bank == (int8_t)cur_bank) {
@@ -2865,9 +3000,7 @@ void shine_hw_acquire_next_ta(void)
     bool reuse_cur_bank = (g_hw.ta_bank_state[cur_bank] == TA_BANK_FREE);
     uint8_t acquire_bank = reuse_cur_bank ? cur_bank : next_bank;
 
-    start_blank = g_hw.vblank_count;
-    start_tmu = hw_tmu0_now();
-    guard = 0u;
+    wait = hw_wait_begin(60u);
     while (g_hw.ta_bank_state[acquire_bank] != TA_BANK_FREE) {
 #ifndef __sh__
         if (mock_auto_progress) {
@@ -2879,7 +3012,7 @@ void shine_hw_acquire_next_ta(void)
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 60u, start_tmu, &guard)) {
+        if (hw_wait_expired(&wait)) {
             uint32_t sr = hw_irq_save();
             if (g_hw.ta_bank_state[acquire_bank] != TA_BANK_FREE) {
                 g_hw.stats.render_timeouts++;
@@ -2887,7 +3020,7 @@ void shine_hw_acquire_next_ta(void)
                     g_hw.render_ta_bank == (int8_t)acquire_bank)
                     abort_core_locked();
                 g_hw.ta_bank_state[acquire_bank] = TA_BANK_FREE;
-                g_hw.ready_count = 0u;
+                g_hw.stats.ready_count = 0u;
             }
             hw_irq_restore(sr);
             break;
@@ -2918,7 +3051,10 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
         return;
     }
 
+    // Read shown after t_in, and the last flip before t_out, so that a release
+    // lies between them.
     uint32_t t_in = ~hw_timer_now();
+    uint32_t shown = g_hw.stats.shown;
     g_hw.stats.ta_wait = 0u;
     if (wait_in_out)
         *wait_in_out = t_in;
@@ -2926,23 +3062,23 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
     if (!g_hw.display_frame_queued && g_hw.scene_open && !g_hw.scene_submitted)
         shine_hw_end_scene();
 
+    // Allow at least 30 flip boundaries. Pure interlace reaches one only at
+    // every second blank.
     uint32_t target_vblank = g_hw.last_flip_vblank + g_hw.vsync_interval;
+    uint32_t max_blanks = 2u * (g_hw.vsync_interval > 30u ? g_hw.vsync_interval : 30u);
 
     if (!g_hw.display_frame_queued) {
         // No scene was submitted. Drain pending renders and wait one VSync
         // interval without overwriting display_fb.
-        uint32_t drain_start = g_hw.vblank_count;
-        uint32_t start_tmu = hw_tmu0_now();
-        uint32_t guard = 0u;
-        while (g_hw.stats.ta_busy || g_hw.stats.core_busy ||
-               g_hw.ready_count > 0u ||
+        HwWait wait = hw_wait_begin(max_blanks);
+        while (scene_unfinished() || g_hw.stats.ready_count > 0u ||
                (int32_t)(g_hw.flip_vblank_count - target_vblank) < 0) {
 #ifndef __sh__
             if (mock_auto_progress) {
                 uint32_t irqs = 0u;
                 if (g_hw.stats.core_busy)
                     irqs |= IRQ_RENDER_END_TSP;
-                if (g_hw.ready_count > 0u ||
+                if (g_hw.stats.ready_count > 0u ||
                     (int32_t)(g_hw.flip_vblank_count - target_vblank) < 0)
                     irqs |= IRQ_VBLANK_IN;
                 if (irqs) {
@@ -2952,7 +3088,7 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
             }
 #endif
             hw_invoke_wait_cb();
-            if (hw_wait_expired(drain_start, 60u, start_tmu, &guard))
+            if (hw_wait_expired(&wait))
                 break;
         }
         g_hw.last_flip_vblank = g_hw.flip_vblank_count;
@@ -2967,11 +3103,7 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
     g_hw.stats.flip_pending = 1u;
     shine_hw_acquire_next_ta();
 
-    // Pace to target_vblank with a bounded fallback if VBlanks stall.
-    uint32_t pace_start = g_hw.vblank_count;
-    uint32_t start_tmu = hw_tmu0_now();
-    uint32_t guard = 0u;
-    uint32_t pace_budget = (g_hw.vsync_interval > 30u ? g_hw.vsync_interval : 30u) * 2u;
+    HwWait wait = hw_wait_begin(max_blanks);
     while ((int32_t)(g_hw.flip_vblank_count - target_vblank) < 0) {
 #ifndef __sh__
         if (mock_auto_progress) {
@@ -2983,26 +3115,23 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(pace_start, pace_budget, start_tmu, &guard))
+        if (hw_wait_expired(&wait))
             break;
     }
 
-    // After a full missed interval, pace the next picture from this blank.
-    // Keeping the old target would let subsequent flips run back to back.
+    // Pace the next picture from this blank after a full missed interval, or if
+    // the wait gave up before the target. Keeping the target would let flips run
+    // back to back in the first case, and wait too long in the second.
     uint32_t now_flip_vb = g_hw.flip_vblank_count;
-    if ((int32_t)(now_flip_vb - target_vblank) >= (int32_t)g_hw.vsync_interval)
-        g_hw.last_flip_vblank = now_flip_vb;
-    else
-        g_hw.last_flip_vblank = target_vblank;
+    bool on_time = now_flip_vb - target_vblank < g_hw.vsync_interval;
+    g_hw.last_flip_vblank = on_time ? target_vblank : now_flip_vb;
 
     g_hw.stats.flip_pending = 0u;
     g_hw.display_frame_queued = false;
 
+    ShineHwFlip last = shine_hw_last_flip();
     uint32_t t_out = ~hw_timer_now();
-    uint32_t flip_when = g_hw.last_flip.when;
-    uint32_t t_rel =
-        ((uint32_t)(flip_when - t_in) <= (uint32_t)(t_out - t_in)) ? flip_when
-                                                                   : t_out;
+    uint32_t t_rel = last.shown != shown ? last.when : t_out;
     // A mid-frame OP close starts TA timing while the CPU is still
     // drawing. Attribute only [flip entry, min(TA complete, release)] to
     // this picture's wait. Unsigned subtraction also handles timer wrap.
@@ -3022,7 +3151,8 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
 {
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
         !width || !height || width > g_hw.eff_width ||
-        height > g_hw.eff_height || (offset_64 & 7u) ||
+        height > g_hw.eff_height || height > 32u * g_hw.tiles_y ||
+        (offset_64 & 7u) ||
         submission_owns_buffers())
         return false;
 
@@ -3053,9 +3183,7 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
         return false;
 
     // Atomically claim an idle CORE for RTT under the IRQ mask.
-    uint32_t start_blank = g_hw.vblank_count;
-    uint32_t start_tmu = hw_tmu0_now();
-    uint32_t guard = 0u;
+    HwWait wait = hw_wait_begin(30u);
     for (;;) {
         uint32_t sr_claim = hw_irq_save();
         if (!g_hw.stats.core_busy) {
@@ -3075,15 +3203,13 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 30u, start_tmu, &guard))
+        if (hw_wait_expired(&wait))
             return false;
     }
 
     submit_current_lists();
 
-    start_blank = g_hw.vblank_count;
-    start_tmu = hw_tmu0_now();
-    guard = 0u;
+    wait = hw_wait_begin(30u);
     while (g_hw.stats.ta_busy) {
 #ifndef __sh__
         if (mock_auto_progress) {
@@ -3095,7 +3221,7 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 30u, start_tmu, &guard)) {
+        if (hw_wait_expired(&wait)) {
             uint32_t sr = hw_irq_save();
             if (!g_hw.stats.ta_busy) {
                 hw_irq_restore(sr);
@@ -3151,16 +3277,14 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     pvr_write(PVR_FB_CLIP_Y, (clip_h & 0x7ffu) << 16);
     pvr_write(PVR_SCALER_CTRL, SCALER_UNITY);
     pvr_write(PVR_BG_TAG, bank->bg_tag);
-    pvr_write(PVR_BG_DEPTH, bank->bg_depth & ~15u);
+    pvr_write(PVR_BG_DEPTH, float_bits(BG_DEPTH) & ~15u);
     sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
     g_hw.stats.render_start_tcnt = hw_timer_now();
     pvr_write(PVR_START_RENDER, 0xffffffffu);
     hw_irq_restore(sr);
 
     bool render_ok = true;
-    start_blank = g_hw.vblank_count;
-    start_tmu = hw_tmu0_now();
-    guard = 0u;
+    wait = hw_wait_begin(30u);
     while (g_hw.stats.core_busy) {
 #ifndef __sh__
         if (mock_auto_progress) {
@@ -3169,7 +3293,7 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
         }
 #endif
         hw_invoke_wait_cb();
-        if (hw_wait_expired(start_blank, 30u, start_tmu, &guard)) {
+        if (hw_wait_expired(&wait)) {
             uint32_t sr_abort = hw_irq_save();
             if (g_hw.stats.core_busy) {
                 g_hw.stats.render_timeouts++;
@@ -3220,8 +3344,8 @@ void shine_hw_wait_vsync(void)
         return;
     }
 #endif
-    uint32_t vb = g_hw.vblank_count;
-    while (g_hw.vblank_count == vb)
+    HwWait wait = hw_wait_begin(1u);
+    while (!hw_wait_expired(&wait))
         hw_invoke_wait_cb();
 }
 
@@ -3235,9 +3359,12 @@ void shine_hw_set_vsync_count(uint32_t count)
 
 void shine_hw_blank_display(bool blank)
 {
-    g_hw.blanked = blank;
     if (!g_hw.initialized)
         return;
+    // A callback that calls this between two writes would leave blanked and the
+    // registers apart.
+    uint32_t sr = hw_irq_save();
+    g_hw.blanked = blank;
     pvr_write(PVR_FB_READ_CTRL, g_hw.fb_read_ctrl & ~FB_READ_ENABLE);
     if (blank) {
         pvr_write(PVR_VIDEO_CTRL, g_hw.video_ctrl | VIDEO_BLANK_BIT);
@@ -3245,6 +3372,7 @@ void shine_hw_blank_display(bool blank)
         pvr_write(PVR_VIDEO_CTRL, g_hw.video_ctrl);
         pvr_write(PVR_FB_READ_CTRL, g_hw.fb_read_ctrl);
     }
+    hw_irq_restore(sr);
 }
 
 void shine_hw_adjust_display(int32_t x, int32_t y)
@@ -3280,35 +3408,24 @@ void shine_hw_set_border_color(uint32_t argb)
     pvr_write(PVR_BORDER_COLOR, argb);
 }
 
-static void ensure_bg_plane(void)
-{
-    if (!g_hw.bg_depth_bits) {
-        float w = g_hw.eff_width ? (float)g_hw.eff_width : 640.0f;
-        float h = g_hw.eff_height ? (float)g_hw.eff_height : 480.0f;
-        init_default_bg_plane(w, h);
-    }
-}
-
 bool shine_hw_set_back_header(uint32_t isp, uint32_t tsp)
 {
     if (isp & (SHINE_ISP_TEXTURE | SHINE_ISP_OFFSET))
         return false;
     uint32_t sr = hw_irq_save();
-    ensure_bg_plane();
-    g_hw.bg_packet[0] = isp & 0xfff00000u;
-    g_hw.bg_packet[1] = tsp;
+    g_hw.bg.isp = isp & 0xfff00000u;
+    g_hw.bg.tsp = tsp;
     hw_irq_restore(sr);
     return true;
 }
 
-void shine_hw_set_back_color(uint32_t top_argb, uint32_t mid_argb,
-                             uint32_t bot_argb)
+void shine_hw_set_back_color(uint32_t top_left_argb, uint32_t top_right_argb,
+                             uint32_t bottom_left_argb)
 {
     uint32_t sr = hw_irq_save();
-    ensure_bg_plane();
-    g_hw.bg_packet[6] = top_argb;
-    g_hw.bg_packet[10] = mid_argb;
-    g_hw.bg_packet[14] = bot_argb;
+    g_hw.bg.top_left.argb = top_left_argb;
+    g_hw.bg.top_right.argb = top_right_argb;
+    g_hw.bg.bottom_left.argb = bottom_left_argb;
     hw_irq_restore(sr);
 }
 
@@ -3515,10 +3632,7 @@ ShineHwFlip shine_hw_last_flip(void)
 
 static void handle_vblank_locked(void)
 {
-    if (g_hw.capabilities & CAP_SYNC_STATUS)
-        g_hw.field_toggle = (pvr_read(PVR_SYNC_STATUS) & SYNC_FIELD_BIT) >> 10;
-    else
-        g_hw.field_toggle ^= 1u;
+    g_hw.field_toggle = (pvr_read(PVR_SYNC_STATUS) & SYNC_FIELD_BIT) >> 10;
 
     g_hw.vblank_count++;
     g_hw.stats.blanks = g_hw.vblank_count;
@@ -3534,13 +3648,12 @@ static void handle_vblank_locked(void)
         abort_core_locked();
     }
 
-    if (g_hw.ready_count > 0u && flip_boundary) {
+    if (g_hw.stats.ready_count > 0u && flip_boundary) {
         uint8_t next_fb = g_hw.ready_q[0];
         g_hw.ready_q[0] = g_hw.ready_q[1];
-        g_hw.ready_count--;
+        g_hw.stats.ready_count--;
         g_hw.display_fb = next_fb;
         g_hw.stats.display_fb = next_fb;
-        g_hw.stats.ready_count = g_hw.ready_count;
         g_hw.stats.shown++;
         g_hw.stats.shown_render_time = g_hw.fb_render_ticks[next_fb];
 
@@ -3578,36 +3691,25 @@ static void run_callback(const Callback *callback)
     hw_irq_restore(sr);
 }
 
+_Static_assert(SHINE_HW_IRQ_NORMAL == IRQ_LEVEL6_NORMAL, "normal interrupt mask");
+_Static_assert(SHINE_HW_IRQ_ERROR == IRQ_LEVEL6_ERROR, "error interrupt mask");
+
 int32_t shine_hw_isr(void)
 {
-    uint32_t status = sb_read(SB_ISTNRM);
-    uint32_t faults = sb_read(SB_ISTERR);
-    bool run_vsync = false;
-    bool run_hsync = false;
+    uint32_t status = sb_read(SB_ISTNRM) & IRQ_LEVEL6_NORMAL;
+    uint32_t faults = take_errors();
+    if (status)
+        sb_write(SB_ISTNRM, status | ((status & IRQ_RENDER_END_TSP) ? IRQ_RENDER_END_ALL : 0u));
+    shine_hw_events(status, faults);
+    return 0;
+}
 
-    // Handle TA overflow errors before list completion can start CORE.
-    if (faults & (IRQ_ERR_ISP_OVERFLOW | IRQ_ERR_OL_OVERFLOW)) {
-        if (faults & IRQ_ERR_ISP_OVERFLOW) {
-            sb_write(SB_ISTERR, IRQ_ERR_ISP_OVERFLOW);
-            g_hw.stats.isp_overflows++;
-            grow_ta_limits_locked(true);
-        }
-        if (faults & IRQ_ERR_OL_OVERFLOW) {
-            sb_write(SB_ISTERR, IRQ_ERR_OL_OVERFLOW);
-            g_hw.stats.ol_overflows++;
-            grow_ta_limits_locked(false);
-        }
-        g_hw.scene_rejected = true;
-        g_hw.ta_dirty = true;
-    }
-    if (faults & IRQ_ERR_STRIP_OVERRUN) {
-        sb_write(SB_ISTERR, IRQ_ERR_STRIP_OVERRUN);
-        g_hw.stats.strip_overruns++;
-    }
-
-    // Acknowledge the interrupt even when a timeout left CORE idle.
-    if (status & IRQ_RENDER_END_TSP)
-        sb_write(SB_ISTNRM, IRQ_RENDER_END_ALL);
+void shine_hw_events(uint32_t status, uint32_t faults)
+{
+    if (!g_hw.initialized)
+        return;
+    if (faults)
+        handle_errors_locked(faults);
 
     // Retire RENDER_END before VBLANK_IN when both arrive together so this
     // VBlank flips the completed framebuffer immediately.
@@ -3623,10 +3725,9 @@ int32_t shine_hw_isr(void)
             g_hw.render_fb = -1;
             if (bank_idx >= 0)
                 g_hw.ta_bank_state[bank_idx] = TA_BANK_FREE;
-            if (fb >= 0 && g_hw.ready_count < 2u) {
+            if (fb >= 0 && g_hw.stats.ready_count < 2u) {
                 g_hw.fb_render_ticks[fb] = ticks;
-                g_hw.ready_q[g_hw.ready_count++] = (uint8_t)fb;
-                g_hw.stats.ready_count = g_hw.ready_count;
+                g_hw.ready_q[g_hw.stats.ready_count++] = (uint8_t)fb;
             }
         }
         // VBlank, DMA or list completion below can start the next render.
@@ -3634,20 +3735,11 @@ int32_t shine_hw_isr(void)
         run_callback(&g_hw.callbacks.eor);
     }
 
-    if (status & IRQ_VBLANK_IN) {
-        sb_write(SB_ISTNRM, IRQ_VBLANK_IN);
+    if (status & IRQ_VBLANK_IN)
         handle_vblank_locked();
-        run_vsync = true;
-    }
-
-    if (status & IRQ_HBLANK_IN) {
-        sb_write(SB_ISTNRM, IRQ_HBLANK_IN);
-        run_hsync = true;
-    }
 
     if (status & IRQ_DMA2_END) {
         hw_dma2_ack();
-        sb_write(SB_ISTNRM, IRQ_DMA2_END);
         if (g_hw.dma_owner == DMA2_YUV) {
             g_hw.yuv_pending_irqs &= ~IRQ_DMA2_END;
         } else if (g_hw.dma_owner == DMA2_LISTS) {
@@ -3657,10 +3749,8 @@ int32_t shine_hw_isr(void)
         }
     }
 
-    if (status & IRQ_YUV_END) {
-        sb_write(SB_ISTNRM, IRQ_YUV_END);
+    if (status & IRQ_YUV_END)
         g_hw.yuv_pending_irqs &= ~IRQ_YUV_END;
-    }
 
     static const struct {
         uint32_t irq;
@@ -3674,19 +3764,16 @@ int32_t shine_hw_isr(void)
     };
     for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i) {
         if (status & list_irqs[i].irq) {
-            sb_write(SB_ISTNRM, list_irqs[i].irq);
             g_hw.stats.lists_done |= list_irqs[i].bit;
             if (ta_lists_complete_locked())
                 finalize_ta_locked();
         }
     }
 
-    if (run_vsync)
+    if (status & IRQ_VBLANK_IN)
         run_callback(&g_hw.callbacks.vsync);
-    if (run_hsync)
+    if (status & IRQ_HBLANK_IN)
         run_callback(&g_hw.callbacks.hsync);
-
-    return 0;
 }
 
 // 64-bit Texture VRAM allocator and Small-VQ shared codebook page manager.
@@ -3694,14 +3781,37 @@ int32_t shine_hw_isr(void)
 static int16_t alloc_block_node(void)
 {
     for (uint32_t i = 0; i < VRAM_MAX_BLOCKS; ++i) {
-        if (!g_hw.blocks[i].in_pool) {
-            g_hw.blocks[i].in_pool = 1u;
+        if (!g_hw.blocks[i].listed) {
+            g_hw.blocks[i].listed = 1u;
             g_hw.blocks[i].used = 0u;
             g_hw.blocks[i].next = -1;
             return (int16_t)i;
         }
     }
     return -1;
+}
+
+// Shorten a free block to bytes, less than its size, and list the rest as a
+// free block after it. Without a spare node, returns false and changes nothing.
+static bool split_block(VramBlock *b, uint32_t bytes)
+{
+    int16_t rest = alloc_block_node();
+    if (rest < 0)
+        return false;
+    g_hw.blocks[rest].offset = b->offset + bytes;
+    g_hw.blocks[rest].size = b->size - bytes;
+    g_hw.blocks[rest].next = b->next;
+    b->size = bytes;
+    b->next = rest;
+    return true;
+}
+
+static void merge_next_block(VramBlock *b)
+{
+    VramBlock *next = &g_hw.blocks[b->next];
+    b->size += next->size;
+    b->next = next->next;
+    next->listed = 0u;
 }
 
 void shine_hw_vram_reset(void)
@@ -3748,17 +3858,8 @@ uint32_t shine_hw_vram_alloc(uint32_t bytes)
         return UINT32_MAX;
 
     VramBlock *b = &g_hw.blocks[best];
-    if (b->size > bytes) {
-        int16_t rem = alloc_block_node();
-        if (rem < 0)
-            return UINT32_MAX;
-        g_hw.blocks[rem].offset = b->offset + bytes;
-        g_hw.blocks[rem].size = b->size - bytes;
-        g_hw.blocks[rem].used = 0u;
-        g_hw.blocks[rem].next = b->next;
-        b->size = bytes;
-        b->next = rem;
-    }
+    if (b->size > bytes && !split_block(b, bytes))
+        return UINT32_MAX;
     b->used = 1u;
     return b->offset;
 }
@@ -3781,21 +3882,10 @@ bool shine_hw_vram_free(uint32_t offset_64)
 
     VramBlock *b = &g_hw.blocks[cur];
     b->used = 0u;
-
-    // Coalesce with next free neighbor.
-    if (b->next >= 0 && !g_hw.blocks[b->next].used) {
-        int16_t nxt = b->next;
-        b->size += g_hw.blocks[nxt].size;
-        b->next = g_hw.blocks[nxt].next;
-        g_hw.blocks[nxt].in_pool = 0u;
-    }
-    // Coalesce with previous free neighbor.
-    if (prev >= 0 && !g_hw.blocks[prev].used) {
-        VramBlock *p = &g_hw.blocks[prev];
-        p->size += b->size;
-        p->next = b->next;
-        b->in_pool = 0u;
-    }
+    if (b->next >= 0 && !g_hw.blocks[b->next].used)
+        merge_next_block(b);
+    if (prev >= 0 && !g_hw.blocks[prev].used)
+        merge_next_block(&g_hw.blocks[prev]);
     return true;
 }
 
@@ -3882,37 +3972,18 @@ uint32_t shine_hw_vram_alloc_small_vq(uint32_t width, bool mipmapped)
         return UINT32_MAX;
 
     VramBlock *b = &g_hw.blocks[target_idx];
+    VramBlock *prefix = NULL;
+    if (aligned_off > b->offset) {
+        prefix = b;
+        if (!split_block(prefix, aligned_off - prefix->offset))
+            return UINT32_MAX;
+        b = &g_hw.blocks[prefix->next];
+    }
     uint32_t alloc_bytes = align_up(shape.page_bytes, VRAM_ALIGN);
-    bool need_prefix = aligned_off > b->offset;
-    uint32_t after_prefix = b->size - (aligned_off - b->offset);
-    bool need_suffix = after_prefix > alloc_bytes;
-    int16_t mid = need_prefix ? alloc_block_node() : -1;
-    if (need_prefix && mid < 0)
+    if (b->size > alloc_bytes && !split_block(b, alloc_bytes)) {
+        if (prefix)
+            merge_next_block(prefix);
         return UINT32_MAX;
-    int16_t rem = need_suffix ? alloc_block_node() : -1;
-    if (need_suffix && rem < 0) {
-        if (mid >= 0)
-            g_hw.blocks[mid].in_pool = 0u;
-        return UINT32_MAX;
-    }
-
-    if (need_prefix) {
-        uint32_t prefix = aligned_off - b->offset;
-        g_hw.blocks[mid].offset = aligned_off;
-        g_hw.blocks[mid].size = after_prefix;
-        g_hw.blocks[mid].used = 0u;
-        g_hw.blocks[mid].next = b->next;
-        b->size = prefix;
-        b->next = mid;
-        b = &g_hw.blocks[mid];
-    }
-    if (need_suffix) {
-        g_hw.blocks[rem].offset = b->offset + alloc_bytes;
-        g_hw.blocks[rem].size = b->size - alloc_bytes;
-        g_hw.blocks[rem].used = 0u;
-        g_hw.blocks[rem].next = b->next;
-        b->size = alloc_bytes;
-        b->next = rem;
     }
     b->used = 1u;
 
@@ -4080,7 +4151,7 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     hw_dma2_kick(src, TA_YUV_INPUT, bytes);
     hw_irq_restore(sr);
 
-    uint32_t blank = g_hw.vblank_count, tmu = hw_tmu0_now(), guard = 0u;
+    HwWait wait = hw_wait_begin(30u);
     while (g_hw.yuv_pending_irqs) {
 #ifndef __sh__
         // Exercise both completion orders. Each device signals once,
@@ -4091,7 +4162,7 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
             continue;
         }
 #endif
-        if (hw_wait_expired(blank, 30u, tmu, &guard)) {
+        if (hw_wait_expired(&wait)) {
             sr = hw_irq_save();
             bool done = !g_hw.yuv_pending_irqs;
             bool stopped = done || hw_dma2_stop();
@@ -4252,58 +4323,38 @@ void shine_hw_vram_compact(ShineHwVramMoveFn on_move, void *user)
         return;
     g_hw.compacting = true;
 
-    // Each live Small-VQ slot refers to its own offset inside a page.
-    // The move callback can relocate only whole allocations, so pin those pages.
-    typedef struct {
-        uint32_t offset;
-        uint32_t size;
-        uint8_t used;
-    } Span;
-    static Span spans[VRAM_MAX_BLOCKS];
-    uint32_t nspans = 0u;
-    uint32_t cursor = VRAM_TEX64_BASE;
-
-    for (int16_t idx = g_hw.head_block; idx >= 0;
-         idx = g_hw.blocks[idx].next) {
-        VramBlock *b = &g_hw.blocks[idx];
-        if (!b->used)
+    // A free block trades places with each movable block above it, which slides
+    // that block down. It absorbs the free blocks it meets, and stops at a
+    // pinned page.
+    int16_t *link = &g_hw.head_block;
+    while (*link >= 0) {
+        int16_t gap_idx = *link;
+        VramBlock *gap = &g_hw.blocks[gap_idx];
+        if (gap->used || gap->next < 0) {
+            link = &gap->next;
             continue;
-        if (is_vq_page_offset(b->offset)) {
-            if (b->offset > cursor)
-                spans[nspans++] = (Span){cursor, b->offset - cursor, 0u};
-            spans[nspans++] = (Span){b->offset, b->size, 1u};
-            cursor = b->offset + b->size;
-        } else {
-            if (b->offset != cursor) {
-                uint32_t old_off = b->offset;
-                shine_hw_vram_move(cursor, old_off, b->size);
-                if (on_move)
-                    on_move(old_off, cursor, user);
-            }
-            spans[nspans++] = (Span){cursor, b->size, 1u};
-            cursor += b->size;
         }
-    }
-    uint32_t end_vram = VRAM_TEX64_BASE + VRAM_TEX64_BYTES;
-    if (cursor < end_vram)
-        spans[nspans++] = (Span){cursor, end_vram - cursor, 0u};
+        VramBlock *b = &g_hw.blocks[gap->next];
+        if (!b->used) {
+            merge_next_block(gap);
+            continue;
+        }
+        // Each live Small-VQ slot refers to its own offset inside a page.
+        // The move callback can relocate only whole allocations, so pin those pages.
+        if (is_vq_page_offset(b->offset)) {
+            link = &b->next;
+            continue;
+        }
 
-    __builtin_memset(g_hw.blocks, 0, sizeof(g_hw.blocks));
-    int16_t prev = -1;
-    g_hw.head_block = -1;
-    for (uint32_t i = 0; i < nspans; ++i) {
-        int16_t node = alloc_block_node();
-        if (node < 0)
-            break;
-        g_hw.blocks[node].offset = spans[i].offset;
-        g_hw.blocks[node].size = spans[i].size;
-        g_hw.blocks[node].used = spans[i].used;
-        g_hw.blocks[node].next = -1;
-        if (prev < 0)
-            g_hw.head_block = node;
-        else
-            g_hw.blocks[prev].next = node;
-        prev = node;
+        uint32_t old_off = b->offset;
+        b->offset = gap->offset;
+        gap->offset += b->size;
+        *link = gap->next;
+        gap->next = b->next;
+        b->next = gap_idx;
+        link = &b->next;
+        shine_hw_vram_move(b->offset, old_off, b->size);
+        on_move(old_off, b->offset, user);
     }
     g_hw.compacting = false;
 }
@@ -4320,6 +4371,7 @@ void shine_hw_host_reset_mock(void)
     __builtin_memset(&g_hw, 0, sizeof(g_hw));
     mock_write_count = 0u;
     mock_tcnt0 = 0xffffffffu;
+    mock_tcnt0_step = 64u;
     mock_auto_progress = 1u;
     mock_dma_stuck = false;
     mock_irqs_masked = false;
@@ -4353,6 +4405,12 @@ void shine_hw_host_finish_dma(void)
 void shine_hw_host_set_auto_progress(bool enable)
 {
     mock_auto_progress = enable ? 1u : 0u;
+}
+
+void shine_hw_host_set_timer(uint32_t count)
+{
+    mock_tcnt0 = count;
+    mock_tcnt0_step = 0u;
 }
 
 void shine_hw_host_set_cable(ShineHwCable cable)

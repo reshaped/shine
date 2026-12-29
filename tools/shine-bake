@@ -15,6 +15,7 @@ import world
 
 def _has_stage_options(args):
     return (args.double_sided or args.no_simplify or args.lod or
+            args.fog or args.receive_shadows or
             any(value is not None for value in
                 (args.sun, args.cell_size, args.intensity, args.ambient,
                  args.index, args.subdivide_diagonals)))
@@ -45,7 +46,7 @@ def main():
     parser.add_argument("--report", action="store_true",
                         help="print geometry work or texture memory")
     parser.add_argument("--depfile", type=Path,
-                        help="write Make dependency file listing input assets and external buffers")
+                        help="write Make dependency file listing the source, its buffers and the atlas")
     world.add_options(parser)
     args = parser.parse_args()
     suffix = args.source.suffix.lower()
@@ -93,13 +94,13 @@ def main():
         if pal_out is None and palette_entries is not None:
             pal_out = output.with_suffix(".shp")
 
-        atlas_text = None
+        atlas = None
         if args.atlas and suffix == ".png":
             width, height, _, _, _ = texture.read_header(data)
             meta = texture.compile_atlas_meta(
                 width, height, args.atlas if args.atlas.exists() else None
             )
-            atlas_text = json.dumps(meta, indent=2) + "\n"
+            atlas = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
 
         pal_blob = (texture.encode_palette_blob(palette_entries)
                     if pal_out is not None and palette_entries is not None else None)
@@ -107,14 +108,19 @@ def main():
         extra_outputs = [p for p in (pal_out, args.atlas, args.depfile) if p is not None]
         world.check_paths([args.source, *ext_inputs], [output, *extra_outputs])
 
-        # Publish sidecars before the primary output so Make sees a consistent set.
+        files = {}
         if pal_blob is not None:
-            world.write_atomic(pal_out, pal_blob)
-        if atlas_text is not None:
-            world.write_atomic(args.atlas, atlas_text.encode("utf-8"))
+            files[pal_out] = pal_blob
+        if atlas is not None:
+            # The next bake reads the atlas. Leave one that is already right
+            # alone, or Ninja takes it for an input that changed during the bake.
+            ext_inputs.append(args.atlas)
+            if not args.atlas.exists() or args.atlas.read_bytes() != atlas:
+                files[args.atlas] = atlas
         if args.depfile is not None:
-            world.write_depfile(args.depfile, output, [args.source, *ext_inputs])
-        world.write_atomic(output, data)
+            files[args.depfile] = world.make_rules(output, [args.source, *ext_inputs])
+        files[output] = data
+        world.replace_files(files)
 
         if args.report:
             if extension == ".shn":

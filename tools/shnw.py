@@ -12,6 +12,8 @@ MAX_CORNERS = 65535
 MAX_U32 = 0xffffffff
 MIN_STRIP_CORNERS = 3
 
+# Textured blocks draw fastest with CORNER_INDEXED or CORNER_UV32, which have
+# assembly loops.
 CORNER_UV32 = 0
 CORNER_UV16 = 1
 CORNER_COMPACT = 2
@@ -56,9 +58,9 @@ def half_extent(low, high):
     lo, hi = _f32(low), _f32(high)
     if not math.isfinite(lo) or not math.isfinite(hi) or lo > hi:
         raise ValueError('invalid SHNW bounds')
-    # Rounding the center can move it closer to one endpoint.
-    # Measure both distances from the center the SH-4 will actually use.
-    center = _f32((lo + hi) * .5)
+    # The SH-4 adds the two bounds, then halves the sum. Rounding can move
+    # that center closer to one endpoint, so measure both distances from it.
+    center = _f32(_f32(lo + hi) * .5)
     extent = _f32(max(hi - center, center - lo))
     return _f32(extent * (1.0 + 2**-21))
 
@@ -134,10 +136,12 @@ def encode(blocks, materials, cells, pack_uv16):
         if (raw_mode & ~(CORNER_MODE_MASK | hints)) or mode > CORNER_INDEXED:
             raise ValueError('invalid corner mode or flags')
         axis = b['axis']
+        # Check every block: the runtime refuses bounds whose sum overflows.
+        extents = tuple(map(half_extent, b['low'], b['high']))
         if raw_mode & BLOCK_EXTENTS:
             if b['flags'] & WFLAG_HAS_CONE:
                 raise ValueError('SHNW extents and normal cone share the same fields')
-            axis = tuple(map(half_extent, b['low'], b['high']))
+            axis = extents
         corner_list = b['corners']
         if not MIN_STRIP_CORNERS <= len(corner_list) <= MAX_CORNERS:
             raise ValueError('block corner count out of range')

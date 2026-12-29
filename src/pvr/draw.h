@@ -40,25 +40,17 @@ SHZ_FORCE_INLINE bool renderer_reserve(Renderer *r, size_t packets)
     if (__builtin_expect(r->cursor != NULL, 1))
         return true;
     ShineWriter *w = r->writer;
-    if (!w || (w->mode != SHINE_WRITE_RAM && w->mode != SHINE_WRITE_TA) ||
+    if ((w->mode != SHINE_WRITE_RAM && w->mode != SHINE_WRITE_TA) ||
         !w->dest || ((uintptr_t)w->dest & SHINE_PACKET_ALIGN_MASK) ||
         w->max_packets < packets) {
         ++r->stats.rejected;
         return false;
     }
 #ifdef __sh__
-    if (w->mode == SHINE_WRITE_TA) {
-        if ((uintptr_t)w->dest - SHINE_SQ_TA_BASE >= SHINE_SQ_TA_WINDOW) {
-            ++r->stats.rejected;
-            return false;
-        }
-    } else if (((uintptr_t)w->dest & SHINE_SQ_SEG_MASK) == SHINE_SQ_P2_SEG) {
-        size_t area_rem = ((SHINE_SQ_MASK + SHINE_PACKET_ALIGN) -
-                           ((uintptr_t)w->dest & SHINE_SQ_MASK)) >> 5;
-        if (packets > area_rem) {
-            ++r->stats.rejected;
-            return false;
-        }
+    if (w->mode == SHINE_WRITE_TA &&
+        (uintptr_t)w->dest - SHINE_SQ_TA_BASE >= SHINE_SQ_TA_WINDOW) {
+        ++r->stats.rejected;
+        return false;
     }
 #endif
     return true;
@@ -214,6 +206,9 @@ SHZ_FORCE_INLINE void batch_projected(PacketBatch *b, const ShineProjected *p, u
 extern ShineWorkspace shine_ocram_work;
 #endif
 
+// The most faces an index array can hold. Their packet count fits in a size_t.
+#define SHINE_SHADOW_MAX_FACES (SIZE_MAX / (3 * sizeof(uint16_t)))
+
 // Single sprites use the same UV precision test and quad fallback as batches.
 void shine_emit_sprite(Renderer *renderer, const ShineMaterial *material, ShineSprite sprite);
 // Shared workspace is exclusive from projection through the last strip emit.
@@ -222,14 +217,28 @@ void shine_emit_sprite(Renderer *renderer, const ShineMaterial *material, ShineS
 ShineWorkspace *shine_active_workspace(void);
 void shine_emit_workspace_strips(Renderer *renderer, const ShineMaterial *material,
                                  const uint8_t *strips, unsigned bytes);
+
+// The cells that one stage draw selects.
+typedef struct {
+    const uint16_t *cells;
+    unsigned count;
+    unsigned lists; // 1 << ShineWorldList for each list the cells use
+} StageSlice;
+
+// Select the given cells, or those in view when explicit_cells is false.
+// A camera that sees nothing succeeds with no lists. An invalid view or cell
+// list fails and leaves *slice, the stamp and the statistics alone.
+// slice->cells stays valid until the next preparation. It is the caller's own
+// array if that is longer than the stage's cell count.
 // Nonzero frame_id reuses the cached view and stamp within one unchanged picture.
-// Returned cell slices remain valid until the next stage preparation.
-unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
-                                   uint32_t frame_id, const uint16_t *cells,
-                                   size_t cell_count, bool explicit_cells,
-                                   const uint16_t **out_cells, unsigned *out_count);
+// A failure there keeps the preparation that the picture's queued draws need.
+// Success there leaves nothing for shine_emit_stage_prepared, because the caller
+// can reuse its array as soon as the frame has copied it.
+bool shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
+                               uint32_t frame_id, const uint16_t *cells,
+                               size_t cell_count, bool explicit_cells,
+                               StageSlice *slice);
 void shine_emit_stage_slice(ShinePvr *pvr, ShineStage *stage,
-                            const uint16_t *cells, unsigned count,
-                            unsigned active_lists, ShineList list);
+                            const StageSlice *slice, ShineList list);
 
 #endif

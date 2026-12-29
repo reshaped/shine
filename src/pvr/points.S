@@ -1,8 +1,4 @@
 #ifdef __sh__
-#if !defined(__SH4_SINGLE_ONLY__) || !defined(__LITTLE_ENDIAN__)
-#error "Build Shine and all that calls it with -ml -m4-single-only"
-#endif
-
 ! size_t shine_points_project(points, stride, shades, count, places, near_z)
 !
 ! On entry, @r15 holds places and FR4 holds near_z.

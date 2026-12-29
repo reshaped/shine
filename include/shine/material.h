@@ -9,18 +9,20 @@ extern "C" {
 #endif
 
 typedef struct {
+    // Its address in the 64-bit VRAM view, or an offset from
+    // shine_hw_vram_alloc. A multiple of 32, and never zero.
     void *vram;
     ShineTextureFormat format;
     uint16_t width, height;
-    uint8_t levels;
+    uint8_t levels;       // Mipmap levels, counting the full-size image.
     bool vq;
-    bool target;          // Render targets use linear rows. Uploaded images are twiddled.
+    bool target;          // The PowerVR renders to it. Its rows are linear, not twiddled.
     uint8_t palette_bank; // 0..63 for SHINE_PAL4, 0..3 for SHINE_PAL8.
 } ShineTexture;
 
 typedef enum {
     SHINE_OPAQUE,
-    SHINE_CUTOUT, // Punch through at the current alpha reference.
+    SHINE_CUTOUT, // Punch-through list. Pixels below the PowerVR's alpha reference are dropped.
     SHINE_ALPHA,  // Straight alpha.
     SHINE_ADD     // Add the source color scaled by its alpha.
 } ShineBlend;
@@ -33,28 +35,31 @@ enum {
     SHINE_CLAMP_U        = 1u << 4,
     SHINE_CLAMP_V        = 1u << 5,
     SHINE_NO_DEPTH_WRITE = 1u << 6,
-    SHINE_RECEIVE_SHADOW = 1u << 7,  // Cheap modifier shadows on opaque or blended surfaces.
-    SHINE_FLIP_U         = 1u << 8,  // Mirror every odd U tile repeat.
-    SHINE_FLIP_V         = 1u << 9,  // Mirror every odd V tile repeat.
-    SHINE_SUPERSAMPLE    = 1u << 10, // Hardware anisotropic / supersampled filtering.
-    SHINE_OFFSET_COLOR   = 1u << 11  // Enable additive oargb offset / rim / bump word.
+    SHINE_RECEIVE_SHADOW = 1u << 7,  // Darken inside shadow volumes. Not for SHINE_CUTOUT.
+    SHINE_FLIP_U         = 1u << 8,  // Mirror every second repeat of U.
+    SHINE_FLIP_V         = 1u << 9,  // Mirror every second repeat of V.
+    SHINE_SUPERSAMPLE    = 1u << 10, // Slower, and sharper on slanted surfaces.
+    SHINE_OFFSET_COLOR   = 1u << 11, // Add a second color after texturing, for packets of your own.
+    SHINE_FLAT           = 1u << 12  // Color each triangle by its last corner in the strip.
 };
 
-// Preserve the header's 32-byte alignment when allocating material arrays.
-// The header stores a VRAM address. Rebuild it if the texture moves.
+// Allocate materials on 32-byte boundaries. A header holds the texture's VRAM
+// address, so make a new material if the texture moves.
 typedef struct {
     alignas(32) uint32_t header[4];
     ShineBlend blend;
     unsigned flags;
 } ShineMaterial;
 
-// Pass NULL for vertex color alone. Defaults are glTF front faces,
-// bilinear filtering, wrapping UVs, and depth writes. Invalid inputs,
-// cutout shadows, untextured offsets, or VRAM overflow return header[0] == 0.
+// Pass NULL for vertex color alone. With no flags: counterclockwise front
+// faces, bilinear filtering, repeating UVs and depth writes. header[0] is 0 if
+// an argument is invalid, a cutout asks for shadows, an untextured material
+// asks for an offset color, or the texture runs past VRAM.
 ShineMaterial shine_material(const ShineTexture *texture, ShineBlend blend,
                              unsigned flags);
 
-// Optional mipmap D-bias adjustment in quarter-LOD steps (-3..+3, 0 = default 1.0).
+// As shine_material, with the distance that picks a mipmap scaled by 1 +
+// mip_bias / 4. mip_bias runs from -3 (sharper) to 3 (blurrier).
 ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
                                 unsigned flags, int mip_bias);
 

@@ -3,8 +3,8 @@
 
 Performs coplanar wall simplification (without T-junctions), optional diagonal
 ribbon subdivision for PowerVR2 32x32 tile locality, multi-seed stripification,
-optional coarse LOD cell generation, normal-cone computation, and 8-byte
-compact/indexed corner packing.
+optional coarse LOD cell generation, normal-cone computation, palette-indexed
+corner packing, and block hints for the renderer's short paths.
 
 Example:
     python3 tools/world.py level.obj -o build/level.shnw --cell-size 128 --report
@@ -13,18 +13,20 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 import json
 import math
-import os
 from pathlib import Path
+import re
 import struct
 import tempfile
 
 import mesh as gltf_mesh
-from shnw import (CORNER_COMPACT, CORNER_EOL, CORNER_INDEXED, CORNER_POS_SHIFT,
-                  CORNER_UV16, CORNER_UV32, MAX_POS, WFLAG_DOUBLE_SIDED,
-                  WFLAG_HAS_CONE, WFLAG_NO_FOG, WFLAG_PLAIN, WFLAG_TEXTURED,
-                  WFLAG_UV16, WORLD_NO_TEX, encode)
+from shnw import (BLOCK_EXTENTS, BLOCK_LINEAR, BLOCK_NO_GROUND, BLOCK_NO_WALL,
+                  CORNER_EOL, CORNER_INDEXED, CORNER_POS_SHIFT, CORNER_UV32,
+                  MAX_POS, WFLAG_DOUBLE_SIDED, WFLAG_HAS_CONE, WFLAG_NO_FOG,
+                  WFLAG_PLAIN, WFLAG_RECEIVE_SHADOW, WFLAG_TEXTURED, WFLAG_UV16,
+                  WORLD_NO_TEX, encode)
 
 WLIST_OPAQUE = 0
 WLIST_PUNCH = 1
@@ -41,6 +43,7 @@ PCW_LIST_PUNCH = 4 << 24
 PCW_GOURAUD = 1 << 1
 PCW_UV16 = 1 << 0
 PCW_TEXTURE = 1 << 3
+PCW_SHADOW = 1 << 7
 PCW_GROUP_STRIP_6 = (1 << 23) | (3 << 18)
 ISP_DEPTH_GE = 6 << 29
 ISP_CULL_SMALL = 1 << 27
@@ -876,20 +879,22 @@ def check_paths(inputs, outputs):
                 raise ValueError('choose distinct input, output and index paths')
 
 
-def write_atomic(path: Path, data: bytes):
-    """Write data to a sibling temp file and atomically replace path."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
-    try:
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(data)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+def replace_files(files):
+    """Replace each path in files with a new file holding its data. A failed
+    write leaves every path as it was. List the main output last, so that Make
+    and Ninja find it no older than the rest."""
+    with ExitStack() as folders:
+        written = []
+        for path, data in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Take only a folder from tempfile. The files it makes have mode
+            # 0600, and a rename would keep that.
+            folder = tempfile.TemporaryDirectory(dir=path.parent, prefix=f'.{path.name}.')
+            new = Path(folders.enter_context(folder), path.name)
+            new.write_bytes(data)
+            written.append((new, path))
+        for new, path in written:
+            new.replace(path)
 
 
 def _emit_cell_blocks(tris, mid, mat_info, all_blocks, cell_bounds_ci, cell_list_refs):
@@ -938,34 +943,38 @@ def _emit_cell_blocks(tris, mid, mat_info, all_blocks, cell_bounds_ci, cell_list
                 all(uv16_close(v[3], v[4]) for st in strips for v in st)
                 if textured else True
             )
-            has_alpha = any((v[5] >> 24) != 255 for st in strips for v in st)
-            unique_colors = {v[5] for st in strips for v in st}
-            # RGB565 drops alpha. Indexing a small ARGB palette keeps
-            # all four channels while each corner still costs eight bytes.
-            if not use_uv16:
-                corner_mode = CORNER_UV32
-            elif has_alpha:
-                corner_mode = CORNER_INDEXED if len(unique_colors) <= 32 else CORNER_UV16
-            else:
-                corner_mode = CORNER_COMPACT
-
-            flags = (WFLAG_TEXTURED if textured else WFLAG_PLAIN) | WFLAG_NO_FOG
+            flags = WFLAG_TEXTURED if textured else WFLAG_PLAIN
             if use_uv16:
                 flags |= WFLAG_UV16
             if double_sided:
                 flags |= WFLAG_DOUBLE_SIDED
+            if mat_info['receives_shadows']:
+                flags |= WFLAG_RECEIVE_SHADOW
+            if not mat_info['fog']:
+                flags |= WFLAG_NO_FOG
             if has_cone:
                 flags |= WFLAG_HAS_CONE
+            # Keep positions in strip order, so a block that repeats none is linear.
+            positions = {}
             corners = []
             for st in strips:
                 for i, v in enumerate(st):
-                    pidx = cur_map[v[:3]]
+                    pidx = positions.setdefault(v[:3], len(positions))
                     corners.append((pidx << CORNER_POS_SHIFT,
                                     CORNER_EOL if i == len(st) - 1 else 0,
                                     v[3], v[4], v[5]))
+            # The renderer's assembly takes only these two corner forms.
+            corner_mode = CORNER_INDEXED if use_uv16 else CORNER_UV32
+            if len(positions) == len(corners):
+                corner_mode |= BLOCK_LINEAR
+            if not has_cone:
+                corner_mode |= BLOCK_EXTENTS
+            # The renderer takes occluders only from two-sided opaque surfaces.
+            if wlist != WLIST_OPAQUE or not double_sided:
+                corner_mode |= BLOCK_NO_WALL | BLOCK_NO_GROUND
             bi = len(all_blocks)
             all_blocks.append({
-                'low': low, 'high': high, 'positions': list(cur_pos),
+                'low': low, 'high': high, 'positions': list(positions),
                 'corners': corners, 'mat_id': mid, 'flags': flags,
                 'corner_mode': corner_mode, 'list': wlist,
                 'axis': axis, 'tan_sq': tan_sq, 'r_over_cos': r_over_cos,
@@ -990,23 +999,24 @@ def _emit_cell_blocks(tris, mid, mat_info, all_blocks, cell_bounds_ci, cell_list
         flush()
 
 
-def write_depfile(depfile: Path, output: Path, inputs):
+def make_rules(output: Path, inputs) -> bytes:
+    """Return output's rule for Make. Each input also gets an empty rule, so
+    that make bakes again when one is gone instead of stopping."""
     def esc(p: Path) -> str:
-        text = str(p)
-        return (text.replace('\\', '\\\\')
-                    .replace(' ', '\\ ')
-                    .replace('#', '\\#')
-                    .replace('$', '$$'))
-    unique_inputs = list(dict.fromkeys(inputs))
-    deps = ' '.join(esc(p) for p in unique_inputs)
-    write_atomic(depfile, f'{esc(output)}: {deps}\n'.encode('utf-8'))
+        # Make halves the backslashes before a space, a # or the end of a name.
+        name = re.sub(r'(\\+)(?=[ #]|$)', r'\1\1', p.as_posix())
+        return re.sub(r'([ #])', r'\\\1', name).replace('$', '$$')
+    names = list(dict.fromkeys(map(esc, inputs)))
+    rules = [f'{esc(output)}: {" ".join(names)}', *(f'{name}:' for name in names)]
+    return ('\n'.join(rules) + '\n').encode('utf-8')
 
 
 def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                   ambient: float, cell_size: float, double_sided: bool,
                   report: bool, index_path: Path | None = None,
                   simplify: bool = True, max_diagonal: float = 0.0,
-                  build_lod: bool = False, depfile: Path | None = None):
+                  build_lod: bool = False, depfile: Path | None = None,
+                  fog: bool = False, receive_shadows: bool = False):
     outputs = [out_path] + ([index_path] if index_path else []) + ([depfile] if depfile else [])
     check_paths([source_path], outputs)
     if not math.isfinite(cell_size) or cell_size <= 0:
@@ -1059,6 +1069,11 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                     out_v.append(_light_vertex(p, n, u, v, 0xFFFFFFFF,
                                                lx, ly, lz, ambient, intensity, False))
                 lit_by_mat[mid].append(tuple(out_v))
+
+    for info in mat_infos:
+        info['fog'] = fog
+        # shine_material refuses shadows on cutouts too.
+        info['receives_shadows'] = receive_shadows and info['list'] != WLIST_PUNCH
 
     input_tri_count = sum(len(t) for t in lit_by_mat.values())
     if not input_tri_count:
@@ -1168,13 +1183,11 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                 mx = struct.unpack('<f', struct.pack('<f', sum(v[0] for v in vs) * inv_n))[0]
                 my = struct.unpack('<f', struct.pack('<f', sum(v[1] for v in vs) * inv_n))[0]
                 mz = struct.unpack('<f', struct.pack('<f', sum(v[2] for v in vs) * inv_n))[0]
-                mu = struct.unpack('<f', struct.pack('<f', sum(v[3] for v in vs) * inv_n))[0]
-                mv = struct.unpack('<f', struct.pack('<f', sum(v[4] for v in vs) * inv_n))[0]
                 ma = int(round(sum((v[5] >> 24) & 255 for v in vs) * inv_n)) & 255
                 mr = int(round(sum((v[5] >> 16) & 255 for v in vs) * inv_n)) & 255
                 mg = int(round(sum((v[5] >> 8) & 255 for v in vs) * inv_n)) & 255
                 mb = int(round(sum(v[5] & 255 for v in vs) * inv_n)) & 255
-                cluster_rep[gk] = (mx, my, mz, mu, mv, (ma << 24) | (mr << 16) | (mg << 8) | mb)
+                cluster_rep[gk] = (mx, my, mz, (ma << 24) | (mr << 16) | (mg << 8) | mb)
 
             coarse_by_mid = defaultdict(list)
             kept = 0
@@ -1194,7 +1207,7 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                             rep = cluster_rep[gk]
                             # Keep each corner's UVs across texture seams,
                             # even when its position and color now match the cluster.
-                            mapped.append((rep[0], rep[1], rep[2], v[3], v[4], rep[5]))
+                            mapped.append((rep[0], rep[1], rep[2], v[3], v[4], rep[3]))
                     p0, p1, p2 = mapped[0][:3], mapped[1][:3], mapped[2][:3]
                     if p0 == p1 or p1 == p2 or p2 == p0:
                         continue
@@ -1240,13 +1253,15 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
         key = (mid, short, wlist, dbl)
         if key not in by_format:
             pcw = (PCW_POLY | pcw_lists[wlist] | PCW_GROUP_STRIP_6 |
-                   PCW_GOURAUD | (PCW_TEXTURE if tex else 0))
+                   PCW_GOURAUD | (PCW_TEXTURE if tex else 0) |
+                   (PCW_SHADOW if info['receives_shadows'] else 0))
             isp = (ISP_DEPTH_GE |
                    (ISP_CULL_SMALL if dbl else ISP_CULL_CW) |
                    ISP_GOURAUD | (ISP_TEXTURE if tex else 0))
             blend_tsp = TSP_OP_BLEND if wlist == WLIST_OPAQUE else TSP_ALPHA_BLEND
             shade_tsp = TSP_MODULATE if wlist == WLIST_OPAQUE else TSP_MODULATE_ALPHA
-            tsp = blend_tsp | TSP_NO_FOG | (TSP_BILINEAR | shade_tsp if tex else 0)
+            tsp = (blend_tsp | (0 if info['fog'] else TSP_NO_FOG) |
+                   (TSP_BILINEAR | shade_tsp if tex else 0))
             by_format[key] = len(materials)
             materials.append((pcw | (PCW_UV16 if short else 0),
                               isp | (ISP_UV16 if short else 0),
@@ -1263,6 +1278,7 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
         )
 
     blob = encode(all_blocks, materials, cells, pack_uv16)
+    files = {}
     mat_names = [m['name'] for m in mat_infos]
     if index_path is not None:
         index = dict(materials=mat_names, header_count=len(materials),
@@ -1270,10 +1286,11 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                      lod_cells=lod_cells_built,
                      cells=[dict(grid=key, low=lo, high=hi)
                             for key, (lo, hi) in zip(cell_keys, cell_bounds)])
-        write_atomic(index_path, (json.dumps(index, indent=2) + '\n').encode('utf-8'))
+        files[index_path] = (json.dumps(index, indent=2) + '\n').encode('utf-8')
     if depfile is not None:
-        write_depfile(depfile, out_path, [source_path, *ext_inputs])
-    write_atomic(out_path, blob)
+        files[depfile] = make_rules(out_path, [source_path, *ext_inputs])
+    files[out_path] = blob
+    replace_files(files)
     total_size = len(blob)
 
     if report:
@@ -1286,6 +1303,10 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
               f'blocks={len(all_blocks)} (cones={cones}) materials={len(materials)} '
               f'cells={len(cell_keys)} (+{lod_cells_built} lod) '
               f'positions={total_pos:,} corners={total_cor:,} ta_input={ta_bytes:,} B')
+        cutouts = sorted({mat_infos[mid]['name'] for _, mid in cell_mat_tris
+                          if mat_infos[mid]['list'] == WLIST_PUNCH})
+        if receive_shadows and cutouts:
+            print(f'  cutouts without shadows: {", ".join(cutouts)}')
 
 
 def add_options(parser):
@@ -1301,6 +1322,11 @@ def add_options(parser):
                        help='split thin diagonal triangles spanning > SPAN on two axes')
     group.add_argument('--lod', action='store_true',
                        help='bake coarse LOD substitute cells for distant stage views')
+    group.add_argument('--fog', action='store_true',
+                       help='apply the PowerVR fog table to every surface')
+    group.add_argument('--receive-shadows', action='store_true',
+                       help='let shadow volumes darken opaque and blended surfaces, never '
+                            'cutouts; shine_draw_shadow alone darkens only opaque ones')
     group.add_argument('--index', type=Path,
                        help='write cell bounds and texture slot names as JSON')
 
@@ -1316,7 +1342,8 @@ def bake(args, source, output):
                   max_diagonal=0.0 if getattr(args, 'subdivide_diagonals', None) is None
                                else args.subdivide_diagonals,
                   build_lod=getattr(args, 'lod', False),
-                  depfile=getattr(args, 'depfile', None))
+                  depfile=getattr(args, 'depfile', None),
+                  fog=args.fog, receive_shadows=args.receive_shadows)
 
 
 def main():

@@ -2,6 +2,7 @@
 #define SHINE_VIEW_H
 
 #include <sh4zam/shz_matrix.h>
+#include <shine/floats.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,11 +24,11 @@ typedef struct {
     ShineLight lights[SHINE_MAX_LIGHTS];
 } ShineView;
 
-// Build a +Y up camera for positive width, height, and vertical FOV in (0, 180)
-// degrees. Coincident eye and target select world -Z.
-// Defaults to near_z = 0.1 and unit white ambient.
+// Build a +Y up camera for positive width, height, and vertical FOV in (0,
+// 180) degrees. If eye equals target, it looks down world -Z. near_z starts at
+// 0.1 and ambient at (1, 1, 1).
 ShineView shine_view(shz_vec3_t eye, shz_vec3_t target, float vertical_fov,
-                     float width, float height);
+                     float width, float height) SHINE_TAKES_FLOATS(shine_view);
 
 #ifdef __cplusplus
 }

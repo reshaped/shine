@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sh4zam/shz_matrix.h>
+#include <shine/floats.h>
 #include <shine/project.h>
 #include <shine/pvr/occluder.h>
 #include <shine/pvr/sq.h>
@@ -14,17 +15,18 @@
 extern "C" {
 #endif
 
-// SHNW stores static positions in world space. Each block shares up to
-// 128 positions across strips, with color and UVs per corner. Visible cells
-// select blocks by polygon list. A picture stamp deduplicates shared blocks.
-// Files use native little-endian binary32 floats and byte offsets from start.
+// An SHNW file is a static level in world space. Cells list the blocks to
+// draw, for each polygon list. Cells can share a block, and a stamp keeps it
+// from being drawn twice in a picture. A block's strips share up to 128
+// positions. Values are little-endian. Offsets are bytes from the start of the
+// file.
 
 #define SHINE_WORLD_MAGIC   0x574e4853u // "SHNW" little-endian
 #define SHINE_WORLD_VERSION 1u
 
 enum {
     SHINE_WORLD_MAX_POS = 128,
-    SHINE_WORLD_LISTS   = 3 // 0 = OP (SOLID), 1 = PT (PUNCH), 2 = TR (BLENDED)
+    SHINE_WORLD_LISTS   = 3 // one per ShineWorldList
 };
 
 typedef enum {
@@ -45,11 +47,10 @@ enum {
     SHINE_WFLAG_PLAIN          = 1u << 7  // Untextured (ignores UVs)
 };
 
-// Extended corner encoding (stored in ShineWorldBlock.corner_mode low byte;
-// optional block hints occupy bit 8+). SHINE_CORNER_UV32 with SHINE_WFLAG_UV16
-// selects 12-byte ShineWorldCorner16. Nonzero modes require SHINE_WFLAG_UV16.
+// The corner type, in the low byte of corner_mode. Every mode but the first
+// needs SHINE_WFLAG_UV16.
 typedef enum {
-    SHINE_CORNER_UV32   = 0, // 16-byte ShineWorldCorner32, or Corner16 with WFLAG_UV16
+    SHINE_CORNER_UV32   = 0, // ShineWorldCorner32, or ShineWorldCorner16 with SHINE_WFLAG_UV16
     SHINE_CORNER_UV16   = 1, // 12-byte ShineWorldCorner16 (ARGB8888 + packed UV16)
     SHINE_CORNER_COMPACT = 2, // ShineWorldCorner8 with RGB565
     SHINE_CORNER_INDEXED = 3  // ShineWorldCorner8 with palette index in rgb565.
@@ -58,23 +59,23 @@ typedef enum {
 
 enum {
     SHINE_CORNER_MODE_MASK = 0xffu,
-    SHINE_BLOCK_NO_WALL    = 0x100u, // Block has no tall opaque 4-corner occluder quad
-    SHINE_BLOCK_EXTENTS    = 0x200u, // axis holds conservative half-extents instead of a cone
+    SHINE_BLOCK_NO_WALL    = 0x100u, // no quad for shine_world_frame_set_wall to use
+    SHINE_BLOCK_EXTENTS    = 0x200u, // axis is half the box's size, rounded up, not a cone
     SHINE_BLOCK_LINEAR     = 0x400u, // corner i reads position i, no repeated indices
-    SHINE_BLOCK_NO_GROUND  = 0x800u, // Skip search for extrusion occluders
-    // The high halfword selects the depth at which an on-screen center
-    // suffices for a whole-block submission. Zero uses all side planes.
+    SHINE_BLOCK_NO_GROUND  = 0x800u, // nothing for shine_world_frame_collect_occluders
+    // Past a depth set by the high 16 bits, a block whose center is on screen
+    // is sent whole, without a test of its sides. Zero always tests them.
     SHINE_BLOCK_WHOLE      = 1u << 16,
     SHINE_BLOCK_WHOLE_FAR  = 2u << 16
 };
 
 // Corner flag and packed position-offset bits
 enum {
-    SHINE_CORNER_POS_MASK  = 0x07f0u, // bits 4..10 = pos_index * 16 (0..127)
+    SHINE_CORNER_POS_MASK  = 0x07f0u, // the position's index times 16, its byte offset in ShineScreenPos[]
     SHINE_CORNER_POS_SHIFT = 4u,
     SHINE_CORNER_EOL       = 0x1000u, // cmd = 0xe0000000u | ((uint32_t)flags << 16)
-    SHINE_CORNER_NO_GROUND = 0x2000u, // Skip triangle ending here in receiver search
-    SHINE_WORLD_NO_TEX     = 0xffffu  // Sentinel for untextured group or fallback slot
+    SHINE_CORNER_NO_GROUND = 0x2000u, // the triangle that ends here is no occluder
+    SHINE_WORLD_NO_TEX     = 0xffffu  // tex_group: no texture. tex_slot: use tex_index.
 };
 
 // Unique world-space position (12 bytes).
@@ -83,7 +84,6 @@ typedef struct {
 } ShineWorldPos;
 
 // Compact pre-lit RGB565 + UV16 strip corner (8 bytes, four per SH-4 cache line).
-// Bits 4..10 hold the position index. Bit 12 ends the strip and bit 13 marks NO_GROUND.
 typedef struct {
     uint16_t pos_flags;
     uint16_t rgb565;
@@ -91,9 +91,8 @@ typedef struct {
 } ShineWorldCorner8;
 
 // Pre-lit, shadow-baked UV16 strip corner (12 bytes).
-// pos_offset is pos_index * 16 (pre-scaled byte offset into ShineScreenPos).
 typedef struct {
-    uint16_t pos_offset;
+    uint16_t pos_offset; // as SHINE_CORNER_POS_MASK
     uint16_t flags;
     uint32_t uv16;
     uint32_t argb;
@@ -101,35 +100,32 @@ typedef struct {
 
 // Pre-lit, shadow-baked float-UV strip corner (16 bytes, 2 per cache line).
 typedef struct {
-    uint16_t pos_offset;
+    uint16_t pos_offset; // as SHINE_CORNER_POS_MASK
     uint16_t flags;
     float u, v;
     uint32_t argb;
 } ShineWorldCorner32;
 
-// Compiled 32-byte material template. Texture binding fills TSP UV-size bits
-// and TCW. Standalone callers can build headers with shine_material().
+// A material as baked. Binding a texture adds its size to TSP and sets TCW.
 typedef struct {
     uint32_t pcw;       // Complete PCW word including list, UV16, shadow, and gouraud
     uint32_t isp;       // Complete ISP word (incl. depth, cull, UV16, texture)
     uint32_t tsp_base;  // TSP word with blend/clamp/flip/filter/fog (UV size masked out)
-    uint32_t tcw_init;  // Initial TCW (0 for game-bound textures, or baked TCW)
-    uint16_t tex_group; // Game texture group ID (SHINE_WORLD_NO_TEX = untextured)
-    uint16_t tex_slot;  // Texture slot ID (SHINE_WORLD_NO_TEX falls back to tex_index)
+    uint32_t tcw_init;  // 0 until a texture is bound, unless baked
+    uint16_t tex_group; // your own texture group, or SHINE_WORLD_NO_TEX
+    uint16_t tex_slot;  // your own texture slot, or SHINE_WORLD_NO_TEX to use tex_index
     uint16_t tex_index; // Texture ordinal inside the slot
     uint8_t  list;      // ShineWorldList
     uint8_t  flags;     // SHINE_WFLAG_*
     uint32_t reserved[2];   // Pad the SHNW material record to one cache line.
 } ShineWorldMaterialDesc;
 
-// Live resolved 4-word PVR2 header (16 bytes -> 2 per cache line).
+// A material's polygon header with its texture bound.
 typedef struct {
     uint32_t pcw, isp, tsp, tcw;
 } ShinePvrHeader;
 
-// Spatial world block (64 bytes = 2 cache lines).
-// First cache line holds bounds + counts + material for fast rejection.
-// Second cache line holds normal cone + stream offsets.
+// Strips with one material, in two cache lines.
 typedef struct {
     float low[3], high[3];
     uint16_t pos_count, corner_count;
@@ -144,12 +140,12 @@ typedef struct {
     uint32_t corner_mode;   // ShineCornerMode plus optional high-bit hints
 } ShineWorldBlock;
 
-// Per-cell ordered block reference spans for each PVR2 list (24 bytes).
+// Where a cell's blocks start in refs, and how many there are, for each list.
 typedef struct {
     uint32_t first[SHINE_WORLD_LISTS];
     uint16_t count[SHINE_WORLD_LISTS];
     uint16_t variant;       // 0 = primary cell, nonzero = alternate or LOD cell
-    uint32_t reserved;      // A fine cell can store SHINE_STAGE_LOD_TAG | coarse_id.
+    uint32_t reserved;      // SHINE_STAGE_LOD_TAG | its coarse cell in a fine cell, otherwise yours
 } ShineWorldCell;
 
 // SHNW binary file header (64 bytes = 2 cache lines).
@@ -170,7 +166,7 @@ typedef struct {
     uint32_t reserved[3];   // Pad the SHNW header to two cache lines.
 } ShineWorldHeader;
 
-// Per-draw statistics for profiling and host verification.
+// Draws add to these.
 typedef struct {
     unsigned blocks_tested;
     unsigned blocks_deduped;
@@ -181,10 +177,10 @@ typedef struct {
     unsigned corners_emitted;
     unsigned triangles_clipped;
     unsigned headers_emitted;
-    unsigned lists_full; // Incomplete calls. Committed blocks remain stamped.
+    unsigned lists_full; // draws that ran out of room
 } ShineWorldStats;
 
-// Runtime handle for an open SHNW world scene. All buffers are caller-owned.
+// An open file. It borrows blob, headers and stamps.
 typedef struct {
     const uint8_t *blob;
     const ShineWorldBlock *blocks;
@@ -195,26 +191,26 @@ typedef struct {
     uint32_t material_count;
     uint32_t cell_count;
     uint32_t ref_count;
-    ShinePvrHeader *headers; // Caller-owned array[material_count] of live PVR headers
-    uint16_t *stamps;        // Caller-owned array[block_count] for per-picture dedup
+    ShinePvrHeader *headers; // one per material
+    uint16_t *stamps;        // one per block
     uint16_t frame_stamp;
 } ShineWorldScene;
 
-// Projection parameters for the active camera. Choose world units so
-// each projected depth, including near_z, squares to a normal float.
-// The SH-4 uses FSRRA(z*z) for positive depths. Keep projected coordinates
-// within the PowerVR's input range, including corners outside the viewport.
-// The renderer clips individual edges only at the near plane.
+// Projection parameters for the active camera. Keep depths, near_z included,
+// where z * z is a normal float, because the SH-4 divides with FSRRA(z * z).
+// Keep projected coordinates within the PowerVR's input range, including
+// corners outside the viewport. The renderer clips individual edges only at
+// the near plane.
 typedef struct {
     float scale_x, scale_y;
     float cx, cy;
     float near_z;
     float width, height;
-    // World-space eye position for normal-cone culling.
-    // When has_eye is false, view_mtx must be rigid (-R^T * t).
+    // World-space eye position for normal-cone culling. With has_eye false, it
+    // comes from view_mtx, which must then be rigid.
     float eye_x, eye_y, eye_z;
     bool  has_eye;
-    // Active clip plane check: reject blocks entirely past max_depth (> near_z).
+    // Skip blocks wholly past this depth, if it is more than near_z.
     float max_depth;
 } ShineWorldView;
 
@@ -224,13 +220,14 @@ typedef struct {
     uint8_t nx, ny, nz, pad1;
 } ShineWorldPlane;
 
-// A world can change its lighting without rewriting the corners.
-// The corner supplies alpha. Only the low 24 bits of rgb are used.
-// Textured blocks add offset after texturing. Plain blocks ignore it.
+// Colors that corners can select instead of their own. See
+// shine_world_frame_set_shades. Only the low 24 bits of rgb are used. offset
+// is added after the texture, so untextured blocks ignore it.
 typedef struct {
     uint32_t rgb, offset;
 } ShineWorldShade;
 
+// One view, prepared for drawing by shine_world_frame_prepare.
 typedef struct __attribute__((aligned(8))) {
     shz_mat4x4_t scaled_mtx;
     ShineWorldPlane planes[6];
@@ -255,8 +252,8 @@ typedef struct __attribute__((aligned(8))) {
     unsigned shade_count;
 } ShineWorldFrame;
 
-// Prepare frustum planes, eye, and scaled XMTRX once per camera view.
-// Prepared draws reload XMTRX from frame->scaled_mtx on entry.
+// Prepare a view for shine_world_scene_draw_prepared and
+// shine_world_scene_draw_ex, which set XMTRX themselves.
 bool shine_world_frame_prepare(ShineWorldFrame *frame, const shz_mat4x4_t *view_mtx,
                                const ShineWorldView *view);
 
@@ -270,19 +267,22 @@ bool shine_world_frame_prepare(ShineWorldFrame *frame, const shz_mat4x4_t *view_
 void shine_world_frame_set_shades(ShineWorldFrame *frame,
                                   const ShineWorldShade *shades, unsigned count);
 
-// Record selected two-sided opaque surfaces crossing exit_y to trim
-// shadow extrusions.
+// Have draws record the opaque surfaces that cross screen row exit_y, for
+// shine_pvr_trim_extrusion. Only two-sided ones count. Draws append them at
+// *count, so set it to zero first. The frame borrows occluders and count
+// through the last draw.
 void shine_world_frame_collect_occluders(ShineWorldFrame *frame,
                                          ShineOccluder *occluders,
                                          unsigned *count, unsigned capacity,
-                                         float exit_y);
+                                         float exit_y)
+    SHINE_TAKES_FLOATS(shine_world_frame_collect_occluders);
 
 // Cull blocks hidden behind wall. Two-sided opaque quads can extend the
 // wall if they write depth and have no user clip.
 void shine_world_frame_set_wall(ShineWorldFrame *frame, ShinePvrWall *wall);
 
-// Draw a prepared frame without cross-call header deduplication.
-// Follows the shared draw, budget, stamp, and scratch contract on _ex.
+// shine_world_scene_draw_ex without an active_header, so each call sends its
+// first header again.
 void *shine_world_scene_draw_prepared(ShineWorldScene *scene, const ShineWorldFrame *frame,
                                       const uint16_t *cell_ids, unsigned cell_count,
                                       ShineWorldList list, void *dest, bool direct_ta,
@@ -292,21 +292,25 @@ void *shine_world_scene_draw_prepared(ShineWorldScene *scene, const ShineWorldFr
 // Call shine_world_scene_begin before the first list. dest must be 32-byte
 // aligned. On SH-4 this reloads XMTRX and binds QACR0/1.
 //
-// active_header must be NULL, zeroed for a fresh list, or the last header
-// on that list. Reset it when switching lists.
-// max_packets is a hard limit including headers. Pass UINT32_MAX for TA.
-// Incomplete draws increment stats->lists_full and roll back the first
-// skipped block's stamp. Retry with a zeroed or valid active_header.
-// A stamp covers one view, binding set, and set of destinations. Calls
-// share projection scratch and must not overlap. Returns shine_sq_cursor.
+// active_header must be NULL, zeroed for a fresh list, or the last header on
+// that list. Reset it when switching lists.
+//
+// max_packets counts headers too. Pass UINT32_MAX for the TA. A draw that runs
+// out of room adds one to stats->lists_full, and calling it again continues
+// where it stopped. Before a new view, new textures or a second copy of the
+// picture, call shine_world_scene_begin again. Calls share scratch space, so
+// finish one before the next. Draws add to *stats, so clear it first, or pass
+// NULL. Returns where the next packet goes.
 void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *frame,
                                 const uint16_t *cell_ids, unsigned cell_count,
                                 ShineWorldList list, void *dest, bool direct_ta,
                                 unsigned max_packets, ShinePvrHeader *active_header,
                                 ShineWorldStats *stats);
 
-// Callback to resolve one material descriptor into a live 4-word PVR2 header.
-// Return false if the texture is not currently resident (block will be skipped).
+// Write the header for desc to *out. Return false while its texture isn't
+// loaded, and draws skip its blocks until the next bind. Keep the culling of
+// desc->isp. A block baked with a normal cone is skipped from behind even if
+// its header is two-sided.
 typedef bool (*ShineResolveMaterial)(void *ctx, const ShineWorldMaterialDesc *desc,
                                      ShinePvrHeader *out);
 
@@ -317,8 +321,8 @@ bool shine_world_scene_open_sized(ShineWorldScene *scene, const void *blob, size
                                   ShinePvrHeader *headers, size_t header_count,
                                   uint16_t *stamps, size_t stamp_count);
 
-// For callers that have already checked the header against their directory.
-// Provide at least material_count headers and block_count stamps.
+// As above, but it doesn't check the arrays' sizes. Give it the file's
+// material_count headers and block_count stamps.
 bool shine_world_scene_open(ShineWorldScene *scene, const void *blob, size_t size,
                             ShinePvrHeader *headers, uint16_t *stamps);
 
@@ -332,8 +336,8 @@ unsigned shine_world_scene_bind(ShineWorldScene *scene,
 // The stamp array clears only when the 16-bit counter wraps.
 void shine_world_scene_begin(ShineWorldScene *scene);
 
-// Prepare view_mtx and call shine_world_scene_draw_prepared.
-// view_mtx is the +Z-forward world->view matrix. See draw_ex for contract.
+// shine_world_frame_prepare and shine_world_scene_draw_prepared in one call.
+// view_mtx takes the world to view space, +Z ahead.
 void *shine_world_scene_draw(ShineWorldScene *scene,
                              const shz_mat4x4_t *view_mtx,
                              const ShineWorldView *view,

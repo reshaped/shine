@@ -9,17 +9,12 @@
 extern "C" {
 #endif
 
-// PowerVR2 CLX2 16-bit UV encoding (top 16 bits of IEEE binary32).
-// Requires float and uint32_t to share standard 32-bit binary32 layout.
+// A 16-bit UV is the top half of a float.
 #ifdef __cplusplus
 static_assert(sizeof(float) == sizeof(uint32_t), "UV16 requires 32-bit float");
 #else
 _Static_assert(sizeof(float) == sizeof(uint32_t), "UV16 requires 32-bit float");
 #endif
-
-// Both PCW and ISP must set their UV16 flag for hardware decoding.
-#define SHINE_PCW_UV16 (UINT32_C(1) << 0)
-#define SHINE_ISP_UV16 (UINT32_C(1) << 22)
 
 enum {
     SHINE_UV16_EXP_MASK      = 0x7f800000u,
@@ -31,8 +26,7 @@ enum {
     SHINE_UV16_QNAN_BIT      = 0x0040u
 };
 
-// The freestanding target disables ordinary memcpy recognition. These
-// bit copies must not call a library for each clipped texture coordinate.
+// With -ffreestanding, memcpy is a library call. The builtin isn't.
 #if defined(__GNUC__) || defined(__clang__)
 #define SHINE_UV_COPY __builtin_memcpy
 #else
@@ -56,7 +50,7 @@ static inline float shine_bits_f32(uint32_t bits)
 #undef SHINE_UV_COPY
 
 // Encode one binary32 coordinate to its top 16 bits (nearest, ties to even).
-// Preserves infinities and ensures NaNs keep a nonzero mantissa bit.
+// Infinities and NaNs stay what they are.
 static inline uint16_t shine_uv16_half(float v)
 {
     uint32_t b = shine_f32_bits(v);
@@ -76,14 +70,13 @@ static inline uint32_t shine_uv16_pack(float u, float v)
     return ((uint32_t)shine_uv16_half(u) << 16) | (uint32_t)shine_uv16_half(v);
 }
 
-// Unpack U and V with zero-filled low bits into distinct non-null outputs.
 static inline void shine_uv16_unpack(uint32_t packed, float *u, float *v)
 {
     *u = shine_bits_f32(packed & SHINE_UV16_HIGH_MASK);
     *v = shine_bits_f32(packed << 16);
 }
 
-// True when truncating both coordinates to the upper 16 bits is exact.
+// Whether both fit in 16 bits exactly.
 static inline bool shine_uv16_lossless(float u, float v)
 {
     return ((shine_f32_bits(u) | shine_f32_bits(v)) & SHINE_UV16_LOW_MASK) == 0u;

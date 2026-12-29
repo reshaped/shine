@@ -1,6 +1,8 @@
 // Cull a modifier volume as a unit. Dropping an individual face can
 // change which pixels count as inside the volume.
 #include "draw.h"
+#include "../core/finite.h"
+#include <limits.h>
 #include <string.h>
 
 // A modifier triangle spans two store queues. Its third point straddles
@@ -12,17 +14,8 @@ typedef struct {
 } FaceHead;
 
 enum {
-    SHADOW_TILE_SHIFT   = 5,
-    SHADOW_TILE_PIXELS  = 1 << SHADOW_TILE_SHIFT,
-    SHADOW_SCREEN_W     = 640,
-    SHADOW_SCREEN_H     = 480,
-    SHADOW_TILES_X      = SHADOW_SCREEN_W / SHADOW_TILE_PIXELS,
-    SHADOW_TILES_Y      = SHADOW_SCREEN_H / SHADOW_TILE_PIXELS,
-    SHADOW_TILE_PAD_PX  = 2,
-    SHADOW_COORD_CLAMP  = 4096,
-    SHADOW_INIT_MIN     = SHADOW_COORD_CLAMP + SHADOW_TILE_PAD_PX + 1,
-    SHADOW_INIT_MAX     = -SHADOW_INIT_MIN,
     SHADOW_CHUNK_FACES  = 1024u,
+    SHADOW_LOOKS        = 8u,
     SHADOW_MOD_BODY_PCW = 0x81000000u,
     SHADOW_MOD_LAST_PCW = 0x81000040u,
     SHADOW_MOD_LAST_ISP = 1u << 29
@@ -34,132 +27,82 @@ _Static_assert(offsetof(ShineShadowPoint, x) == 0 &&
                offsetof(ShineShadowPoint, inv_z) == 8 &&
                sizeof(ShineShadowPoint) == 12,
                "ShineShadowPoint layout must match TA modifier offsets");
-_Static_assert(SHADOW_TILES_Y == sizeof(((ShinePvrTiles *)0)->rows) /
-                                sizeof(((ShinePvrTiles *)0)->rows[0]),
-               "Shadow tile grid must match ShinePvrTiles rows");
 
-static inline bool finite_float(const float *x)
-{
-    uint32_t bits;
-    memcpy(&bits, x, sizeof bits);
-    return (bits & 0x7f800000u) != 0x7f800000u;
-}
+// Tile indices, right and bottom included.
+typedef struct {
+    int left, top, right, bottom;
+} TileRect;
 
-static inline int clamp_coord(float x)
+// Find the first and last tile under three coordinates and their padding, on
+// an axis of size pixels. Return false if those miss it or one isn't finite.
+static inline bool axis_tiles(int *first, int *last, const float *a, const float *b,
+                              const float *c, float size)
 {
-    if (x < (float)-SHADOW_COORD_CLAMP)
-        return -SHADOW_COORD_CLAMP;
-    if (x > (float)SHADOW_COORD_CLAMP)
-        return SHADOW_COORD_CLAMP;
-    return (int)x;
-}
-
-static bool clamp_tile_rect(int l, int t, int r, int b,
-                            unsigned *x0, unsigned *y0,
-                            unsigned *x1, unsigned *y1)
-{
-    if (r < 0 || b < 0 || l >= SHADOW_SCREEN_W || t >= SHADOW_SCREEN_H ||
-        l > r || t > b)
+    if (!finite_float(a) || !finite_float(b) || !finite_float(c))
         return false;
-    *x0 = l < 0 ? 0u : (unsigned)l >> SHADOW_TILE_SHIFT;
-    *x1 = r >= SHADOW_SCREEN_W ? (unsigned)(SHADOW_TILES_X - 1)
-                               : (unsigned)r >> SHADOW_TILE_SHIFT;
-    *y0 = t < 0 ? 0u : (unsigned)t >> SHADOW_TILE_SHIFT;
-    *y1 = b >= SHADOW_SCREEN_H ? (unsigned)(SHADOW_TILES_Y - 1)
-                               : (unsigned)b >> SHADOW_TILE_SHIFT;
+    float low = shz_fminf(*a, shz_fminf(*b, *c)) - SHINE_PVR_COVER_PAD;
+    float high = shz_fmaxf(*a, shz_fmaxf(*b, *c)) + SHINE_PVR_COVER_PAD;
+    if (high < 0 || low >= size)
+        return false;
+    *first = (int)shz_fmaxf(low, 0) >> SHINE_PVR_TILE_SHIFT;
+    *last = (int)shz_fminf(high, size - 1) >> SHINE_PVR_TILE_SHIFT;
     return true;
 }
 
-static unsigned face_tiles(const ShineShadowPoint *points, const uint16_t *tri,
-                           int *vl, int *vt, int *vr, int *vb)
+// Find the tiles under a face's padded bounds on a picture of width by height
+// pixels. Return false if those miss it or an x or y isn't finite.
+static inline bool face_tiles(TileRect *tiles, const ShineShadowPoint *points,
+                              const uint16_t *face, float width, float height)
 {
-    const ShineShadowPoint *a = &points[tri[0]];
-    const ShineShadowPoint *b = &points[tri[1]];
-    const ShineShadowPoint *c = &points[tri[2]];
-    if (!finite_float(&a->x) || !finite_float(&a->y) ||
-        !finite_float(&b->x) || !finite_float(&b->y) ||
-        !finite_float(&c->x) || !finite_float(&c->y))
-        return 0;
-
-    float lx = a->x < b->x ? (a->x < c->x ? a->x : c->x) : (b->x < c->x ? b->x : c->x);
-    float rx = a->x > b->x ? (a->x > c->x ? a->x : c->x) : (b->x > c->x ? b->x : c->x);
-    float ty = a->y < b->y ? (a->y < c->y ? a->y : c->y) : (b->y < c->y ? b->y : c->y);
-    float by = a->y > b->y ? (a->y > c->y ? a->y : c->y) : (b->y > c->y ? b->y : c->y);
-
-    int l = clamp_coord(lx) - SHADOW_TILE_PAD_PX;
-    int r = clamp_coord(rx) + SHADOW_TILE_PAD_PX;
-    int t = clamp_coord(ty) - SHADOW_TILE_PAD_PX;
-    int bot = clamp_coord(by) + SHADOW_TILE_PAD_PX;
-    if (vl) {
-        if (l < *vl) *vl = l;
-        if (r > *vr) *vr = r;
-        if (t < *vt) *vt = t;
-        if (bot > *vb) *vb = bot;
-    }
-    unsigned x0, y0, x1, y1;
-    if (!clamp_tile_rect(l, t, r, bot, &x0, &y0, &x1, &y1))
-        return 0;
-    return (x1 - x0 + 1u) * (y1 - y0 + 1u);
+    const ShineShadowPoint *a = &points[face[0]];
+    const ShineShadowPoint *b = &points[face[1]];
+    const ShineShadowPoint *c = &points[face[2]];
+    return axis_tiles(&tiles->left, &tiles->right, &a->x, &b->x, &c->x, width) &&
+           axis_tiles(&tiles->top, &tiles->bottom, &a->y, &b->y, &c->y, height);
 }
 
-static bool analyze_shadow(const ShineShadow *shadow, size_t *out_terminal)
+// Look at every step-th face, from the first. Find the bounds of their tiles,
+// and the terminal face: the one with the most tiles, or the last of equals.
+// The PowerVR visits every tile of the volume for its last triangle, so one
+// that covers many saves visits. Return false if none has any.
+static bool scan_faces(const ShineShadow *shadow, const ShineView *view,
+                       size_t step, TileRect *bounds, size_t *terminal)
 {
-    if (!shadow || !shadow->points || !shadow->indices || !shadow->triangle_count)
-        return false;
-    size_t count = shadow->triangle_count;
-    size_t best = count - 1;
-    unsigned best_area = 0;
-    int vl = SHADOW_INIT_MIN, vt = SHADOW_INIT_MIN;
-    int vr = SHADOW_INIT_MAX, vb = SHADOW_INIT_MAX;
-    int *pvl = shadow->receivers ? &vl : NULL;
-    for (size_t i = 0; i < count; ++i) {
-        unsigned area = face_tiles(shadow->points, shadow->indices + 3 * i,
-                                   pvl, &vt, &vr, &vb);
-        if (area >= best_area) {
-            best_area = area;
-            best = i;
+    int most = 0;
+    *bounds = (TileRect){INT_MAX, INT_MAX, 0, 0};
+    for (size_t i = 0; i < shadow->triangle_count; i += step) {
+        TileRect t;
+        if (!face_tiles(&t, shadow->points, &shadow->indices[3 * i],
+                        view->width, view->height))
+            continue;
+        if (t.left < bounds->left)
+            bounds->left = t.left;
+        if (t.top < bounds->top)
+            bounds->top = t.top;
+        if (t.right > bounds->right)
+            bounds->right = t.right;
+        if (t.bottom > bounds->bottom)
+            bounds->bottom = t.bottom;
+        int area = (t.right - t.left + 1) * (t.bottom - t.top + 1);
+        if (area >= most) {
+            most = area;
+            *terminal = i;
         }
     }
-    if (out_terminal)
-        *out_terminal = count > 1 ? best : 0;
-    if (!shadow->receivers)
+    return most > 0;
+}
+
+static bool touches(const ShinePvrTiles *receivers, const TileRect *bounds)
+{
+    // The mask can't rule out a receiver past its own grid.
+    if (bounds->right >= SHINE_PVR_TILES_X || bounds->bottom >= SHINE_PVR_TILES_Y)
         return true;
-    unsigned x0, y0, x1, y1;
-    if (!clamp_tile_rect(vl, vt, vr, vb, &x0, &y0, &x1, &y1))
-        return false;
-    unsigned mask = (2u << x1) - (1u << x0);
-    for (unsigned y = y0; y <= y1; ++y) {
-        if (shadow->receivers->rows[y] & mask)
+    uint32_t columns = (2u << bounds->right) - (1u << bounds->left);
+    for (int y = bounds->top; y <= bounds->bottom; ++y) {
+        if (receivers->rows[y] & columns)
             return true;
     }
     return false;
-}
-
-size_t shine_shadow_terminal_face(const ShineShadowPoint *points,
-                                  const uint16_t *indices, size_t count)
-{
-    if (!points || !indices || count <= 1)
-        return 0;
-    ShineShadow s = {points, indices, count, NULL};
-    size_t terminal = 0;
-    analyze_shadow(&s, &terminal);
-    return terminal;
-}
-
-bool shine_shadow_visible(const ShineShadow *shadow, const ShinePvrTiles *receivers)
-{
-    if (!shadow || !shadow->points || !shadow->indices || !shadow->triangle_count)
-        return false;
-    if (!receivers) {
-        int vl = SHADOW_INIT_MIN, vt = SHADOW_INIT_MIN;
-        int vr = SHADOW_INIT_MAX, vb = SHADOW_INIT_MAX;
-        for (size_t i = 0; i < shadow->triangle_count; ++i)
-            face_tiles(shadow->points, shadow->indices + 3 * i, &vl, &vt, &vr, &vb);
-        unsigned x0, y0, x1, y1;
-        return clamp_tile_rect(vl, vt, vr, vb, &x0, &y0, &x1, &y1);
-    }
-    ShineShadow s = {shadow->points, shadow->indices, shadow->triangle_count, receivers};
-    return analyze_shadow(&s, NULL);
 }
 
 SHZ_FORCE_INLINE void emit_shadow_face(PacketBatch *b,
@@ -230,15 +173,32 @@ static void faces(Renderer *r, const ShineShadowPoint *points,
 
 void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
 {
-    // PowerVR2 registers the terminal triangle across every tile of the volume.
-    // Promoting the widest face to terminal saves per-tile modifier visits.
     static const uint32_t body[4] = {SHADOW_MOD_BODY_PCW, 0, 0, 0};
     static const uint32_t last[4] = {SHADOW_MOD_LAST_PCW, SHADOW_MOD_LAST_ISP, 0, 0};
-    size_t terminal = 0;
-    if (!analyze_shadow(shadow, &terminal))
+    if (!shadow || !shadow->points || !shadow->indices || !shadow->triangle_count)
         return;
 
     size_t count = shadow->triangle_count;
+    if (count > SHINE_SHADOW_MAX_FACES) {
+        ++r->stats.rejected;
+        return;
+    }
+    // Receivers are tested against the bounds of every face. Without them,
+    // about SHADOW_LOOKS faces are enough to find a good terminal face. A look
+    // takes about 120 instructions. Sending a face takes 52, and flushes two
+    // store queues. An odd step reaches every kind of face in a list that
+    // repeats in twos or fours.
+    size_t step = shadow->receivers ? 1 : count / SHADOW_LOOKS | 1;
+    size_t terminal;
+    TileRect bounds;
+    while (!scan_faces(shadow, &r->view, step, &bounds, &terminal)) {
+        if (step == 1)
+            return;
+        step = 1; // the faces in between may be on the picture
+    }
+    if (shadow->receivers && !touches(shadow->receivers, &bounds))
+        return;
+
     // Reserve through the terminal triangle before emitting any chunk.
     // A partial volume would leave its last modifier header missing.
     size_t need = 2u * count + (count > 1 ? 2u : 1u);

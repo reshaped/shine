@@ -13,10 +13,9 @@ typedef struct {
     float x, y, ooz, u, v;
 } ShineCelCut;
 
-// Intersect a visible edge with the zero-light boundary. One endpoint
-// has positive intensity and the other has nonpositive intensity. Preserve
-// edge direction: reversing the lerp can move a shared edge by an ulp.
-// Emit one interior vertex and optionally save it for the adjacent face.
+// Send the point where edge ab crosses zero light, and keep it in *save if
+// that isn't NULL. One end must be lit and the other not. Always pass an edge
+// in the same direction, or neighbors can crack.
 static inline uint32_t *shine_sq_emit_cel_cut(uint32_t *sq,
     const ShineProjection *view, const ShineCelCorner *a, const ShineCelCorner *b,
     uint32_t color, ShineCelCut *save)
@@ -53,14 +52,12 @@ static inline const uint8_t (*shine_cel_order(void))[4]
     return order;
 }
 
-// Emit a five-packet flat-shaded strip for a triangle that crosses the light
-// boundary. Vertices must be projected and lit must be 0 or 1. The first
-// and last corners are always light and dark respectively. The middle
-// packet is a cut on AB or BC. A second cut trades places with the third
-// original corner depending on which half contains two originals.
+// Send a triangle that crosses the light boundary as a flat strip of five
+// packets. Its points must be projected, and lit must be 0 or 1.
 //
-// Pass the preceding triangle's BC result as prior only for a shared AB
-// edge. Save BC if it crosses. prior and save must be disjoint or null.
+// prior is the cut that the last triangle saved, if its bc is this one's ab.
+// Otherwise NULL. A cut on bc goes to *save. prior and save must be disjoint
+// or NULL.
 static inline uint32_t *shine_sq_emit_cel_face(uint32_t *sq,
     const ShineProjection *view, const ShineCelCorner tri[3],
     const uint32_t colors[2], const ShineCelCut *prior, ShineCelCut *save)
@@ -95,9 +92,6 @@ static inline uint32_t *shine_sq_emit_cel_face(uint32_t *sq,
     return shine_sq_emit_vtx_pos(sq, SHINE_PVR_EOL, &last->point->sx, &last->u, colors[0]);
 }
 
-// Textured, flat-shaded, near-plane-clear input. Each signed length is
-// followed by triples of (uint16 point index, int16 u, int16 v). The
-// light boundary takes at most five packets per triangle.
 static inline void shine_sq_cel_corner(uint32_t *sq, const ShineCelPoint *p,
                                      const int16_t *corner, float scale,
                                      uint32_t command, const uint32_t *colors)
@@ -196,7 +190,6 @@ _Static_assert(sizeof(ShineCelPoint) == 32 && sizeof(ShineCelIndexed) == 116,
                "SH-4 cel strip layout");
 #endif
 
-// Winding, strip restart and light cuts in one loop.
 static inline __attribute__((always_inline)) uint32_t *
 shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
     const ShineCelPoint *vertices, float scale, ShineCelState *work,
@@ -608,6 +601,10 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
 }
 #endif
 
+// Send cel-shaded strips under the header of a textured SHINE_FLAT material. p
+// holds a count, then that many triples of point index, u and v. A negative
+// count reverses the winding. Points must be past the near plane. Allow five
+// packets a triangle.
 static inline uint32_t *shine_sq_emit_cel_strips(uint32_t *sq,
     const ShineCelPoint *vertices, const int16_t *p, unsigned strips, float scale,
     const uint32_t colors[2], const ShineProjection *view)
@@ -623,10 +620,6 @@ static inline uint32_t *shine_sq_emit_cel_strips(uint32_t *sq,
 #endif
 }
 
-// Uniform-color strips, with either bare indices or index/U/V triples.
-// Signed lengths give the initial winding. Emit each front-facing interval
-// as one strip and retain the shared edge at a restart. Input must be
-// clear of the near plane. Reserve three packets per triangle.
 static inline uint32_t *shine_sq_unlit_corner(uint32_t *sq, uint32_t cmd,
     const ShineCelPoint *pt, uint32_t color, const int16_t *idx, float unit)
 {
@@ -677,8 +670,6 @@ static inline uint32_t *shine_sq_emit_unlit_scalar(uint32_t *sq,
     return sq;
 }
 
-// The front-face loop is identical for outlines and textured unlit
-// surfaces. Only fetch UVs for corners which survive winding tests.
 SHINE_SQ_INLINE uint32_t *shine_sq_unlit_kernel(uint32_t *sq,
     const ShineCelPoint *points, const int16_t *indices, unsigned strips,
     uint32_t color, float unit, int textured)
@@ -824,13 +815,17 @@ SHINE_SQ_INLINE uint32_t *shine_sq_unlit_kernel(uint32_t *sq,
 #endif
 }
 
+// Send strips in one color. indices holds a count, then that many point
+// indices. A negative count reverses the winding. Back faces are dropped,
+// which splits strips. Points must be past the near plane. Allow three packets
+// a triangle.
 static inline uint32_t *shine_sq_emit_outline(uint32_t *sq,
     const ShineCelPoint *points, const int16_t *indices, unsigned strips, uint32_t color)
 {
     return shine_sq_unlit_kernel(sq, points, indices, strips, color, 0.f, 0);
 }
 
-// Textured triples require a nonzero UV scale.
+// The same with u and v after each index. unit scales them and can't be 0.
 static inline uint32_t *shine_sq_emit_unlit_uv(uint32_t *sq,
     const ShineCelPoint *points, const int16_t *indices, unsigned strips,
     uint32_t color, float unit)

@@ -7,10 +7,9 @@
 <p><strong>Friendly, zero-allocation 3D rendering for the Sega Dreamcast</strong></p>
 
 <p>
-  <a href="#compile-ahead-of-time">Compile Ahead of Time</a> ·
   <a href="#draw-a-frame">Draw a Frame</a> ·
+  <a href="#compile-ahead-of-time">Compile Ahead of Time</a> ·
   <a href="#build">Build</a> ·
-  <a href="#updating-an-existing-project">Updating</a> ·
   <a href="#inside-the-box">Inside the Box</a> ·
   <a href="#thanks">Thanks</a>
 </p>
@@ -35,36 +34,27 @@ For the math we can’t bake, Shine uses the highly optimized [SH4ZAM](https://g
 
 You supply the buffers. Shine opens compiled assets in place and draws frames without allocating heap memory.
 
-## Compile Ahead of Time
-
-Rendering shares the Dreamcast’s 200 MHz SH-4 with game logic, physics and animation. It’s crowded in here. Let’s be respectful.
-
-[`shine-bake`](tools/shine-bake) builds triangle strips, packs textures and bakes static lighting into the stage’s vertex colors.
-
-- **Geometry** uses triangle strips. A mesh block holds up to 128 vertices. A stage block shares up to 128 positions across strips, with color and UVs per corner. The compiler can also build normal cones, spatial cells and lower-detail geometry for distant views.
-- **Textures** support twiddled layouts, mipmaps and vector quantization. Use `--atlas atlas.json` to snap sprite UVs to the hardware’s 16-bit grid where possible. Mipmaps require a square image. The baker creates or updates the atlas file in place. Check each region’s `hardware_sprite` flag.
-- **Stages** need a separate work buffer. Call [`shine_stage_size`](include/shine/stage.h) for its size and alignment.
-
-| Source | Output | Runtime |
-| --- | --- | --- |
-| `.obj`, or `.gltf` and `.glb` with `--stage` | `.shnw` stage | [`shine_stage_open`](include/shine/stage.h) |
-| `.gltf`, `.glb` | `.shn` mesh | [`shine_mesh_open`](include/shine/mesh.h) |
-| `.png` | `.sht` texture (+ `.shp` palette for `pal4` and `pal8`) | [`shine_texture_open`](include/shine/texture.h) |
-
-```sh
-tools/shine-bake examples/courtyard.obj -o build/courtyard.shnw --lod --report
-tools/shine-bake hero.glb -o build/hero.shn --compact --report
-tools/shine-bake sky.png -o build/sky.sht --format rgb565 --mipmaps --vq --report
-```
-
-Drop [`assets.mk`](assets.mk) into a Makefile or [`cmake/ShineAssets.cmake`](cmake/ShineAssets.cmake) into CMake to compile art automatically during builds.
-
 ## Draw a Frame
 
-Shine submits opaque polygons as you draw them. With the [Dreamcast driver](include/shine/dc_hw.h), they go straight to the Tile Accelerator through the SH-4’s [Store Queues](include/shine/pvr/sq.h), bypassing the data cache. `shine_end()` submits the queued shadow volumes, cutouts and translucent geometry.
+Clone Shine and SH4ZAM side by side.
+
+```sh
+git clone https://github.com/reshaped/shine.git
+git clone https://github.com/gyrovorbis/sh4zam.git
+```
+
+Build [Prism](examples/prism/prism.c) with an SH-4 GCC toolchain and newlib. The example includes its own startup code and linker script.
+
+```sh
+cd shine
+make -C examples/prism
+```
+
+Prism builds to `examples/prism/build/prism.elf`. Here’s how to draw a stage, a character and a HUD in one frame.
 
 ```c
 #include <shine.h>
+#include <shine/dc_hw.h>
 
 bool draw_frame(const ShineView *view, const ShineOutput *output,
                 ShineStage *stage, const ShineActor *hero,
@@ -81,58 +71,75 @@ bool draw_frame(const ShineView *view, const ShineOutput *output,
 }
 ```
 
-After a successful `shine_begin`, always call `shine_end`. It returns `false` if a draw failed. Packets already submitted stay in the output.
+Shine submits opaque polygons as you draw them. `shine_end` submits the queued shadow volumes, cutouts and translucent geometry. After a successful `shine_begin`, always call `shine_end`. It returns `false` if a draw failed. Packets already submitted stay in the output.
 
-End each frame before starting another view, even with separate renderers. For custom queue sizes, open a [`ShineRenderer`](include/shine.h) in your own buffer. The [C++ wrapper](include/shine.hpp) scopes a frame with `shine::Frame`. The [prism example](examples/prism/prism.c) draws a complete frame in C under KallistiOS.
+Shine’s [driver](include/shine/dc_hw.h) owns the display, VRAM, DMA channel 2 and both TA banks. [Prism](examples/prism/prism.c) polls the driver during waits. Games with an interrupt dispatcher can forward acknowledged events to `shine_hw_events`.
+
+```c
+shine_hw_begin_scene();
+bool ok = draw_frame(view, shine_hw_output(), stage, hero, transform, pose, bones, hud);
+shine_hw_end_scene();
+shine_hw_flip(NULL, NULL, NULL);
+```
+
+`shine_hw_output()` streams every list directly through the store queues. For a custom destination, pair a [writer](include/shine/writer.h) with list callbacks in a [`ShineOutput`](include/shine.h).
+
+`shine_draw_pass` gives your callback the frame’s writer. To send packets directly to the TA, start at `shine_writer_next_sq` and hand the next free queue back to `shine_writer_set_next_sq`. Return false on failure so `shine_end` can report it.
+
+## Compile Ahead of Time
+
+Rendering shares the Dreamcast’s 200 MHz SH-4 with game logic, physics and animation. It’s crowded in here. Let’s be respectful.
+
+[`shine-bake`](tools/shine-bake) builds triangle strips, packs textures and bakes static lighting into the stage’s vertex colors. It needs Python 3.9 or later, with Pillow for textures and NumPy for `--vq`.
+
+- **Geometry** uses triangle strips. A mesh block holds up to 128 vertices. A stage block shares up to 128 positions across strips, with color and UVs per corner. The compiler can also build normal cones, spatial cells and lower-detail geometry for distant views.
+- **Textures** are twiddled, with optional mipmaps and vector quantization. Mipmaps need a square image. `--atlas atlas.json` snaps sprite UVs to the hardware’s 16-bit grid and writes them back to that file. A region whose `hardware_sprite` is false doesn’t fit the grid.
+- **Stages** need a separate work buffer. Call [`shine_stage_size`](include/shine/stage.h) for its size and alignment. If you pick the cells yourself, `shine_stage_open_cells` needs a smaller buffer. `--index` lists the materials in the order that a stage takes their textures. `--fog` applies the PowerVR fog table to every surface. `--receive-shadows` marks opaque and blended surfaces to take shadows. Cutouts can’t. [`shine_draw_shadow`](include/shine/shadow.h) reaches only the opaque ones. For the blended ones, see `shine_hw_share_trans_mod`.
+
+| Source | Output | Runtime |
+| --- | --- | --- |
+| `.obj`, or `.gltf` and `.glb` with `--stage` | `.shnw` stage | [`shine_stage_open`](include/shine/stage.h) |
+| `.gltf`, `.glb` | `.shn` mesh | [`shine_mesh_open`](include/shine/mesh.h) |
+| `.png` | `.sht` texture (+ `.shp` palette for `pal4` and `pal8`) | [`shine_texture_open`](include/shine/texture.h), which leaves the `.shp` to you |
+
+```sh
+tools/shine-bake examples/courtyard.obj -o build/courtyard.shnw --lod --report
+tools/shine-bake hero.glb -o build/hero.shn --compact --report
+tools/shine-bake sky.png -o build/sky.sht --format rgb565 --mipmaps --vq --report
+```
+
+Include [`assets.mk`](assets.mk) in a Makefile, or [`cmake/ShineAssets.cmake`](cmake/ShineAssets.cmake) in CMake, to bake the art that your targets depend on. `assets.mk` bakes stages from `.obj` files only and keeps dependency files in `$(SHINE_OUTPUT).d`, outside the ROM disk.
 
 ## Build
 
-If you already use Shine, [check the layout changes](#updating-an-existing-project) before rebuilding.
+Build Shine, SH4ZAM and your game with `-ml` and the same float option. The two options [pass floats in different registers](include/shine/floats.h).
 
-Run the commands below from the Shine directory. Make and CMake use `../sh4zam` by default. To use the [revision tested in CI](.github/workflows/check.yml), clone [SH4ZAM](https://github.com/gyrovorbis/sh4zam) into a fresh directory.
+| SH-4 option | Supported paths |
+| --- | --- |
+| `-m4-single` | Frame API, immediate drawing and bare-metal driver |
+| `-m4-single-only` | All of the above plus streams, indexed points and ticks |
 
-```sh
-git clone https://github.com/gyrovorbis/sh4zam.git ../sh4zam-shine &&
-    git -C ../sh4zam-shine checkout --detach 2910be4516a813fdfee031415c23302f900c1acd
-```
+Use GNU C17 (`-std=gnu17`) for the inline assembly. Keep ABI options such as `-mdalign` and `-fshort-enums` consistent across objects.
 
-### Run the host tests
+### Link with Make
 
-Use a compiler with GNU C17 extensions and Python 3.9 or later. Without Pillow the tests skip the PNG round trips. Without NumPy they skip the vector-quantized texture round trip.
-
-```sh
-make check SH4ZAM=../sh4zam-shine
-```
-
-Run `make clean` before changing compiler flags or switching SH4ZAM checkouts. This removes `build/`, including any assets you baked there.
-
-### Build for Dreamcast
-
-Compile Shine, SH4ZAM and their callers with `-ml -m4-single-only`. Shine’s assembly expects floating-point arguments in specific registers. Keep ABI options such as `-mdalign` and `-fshort-enums` consistent across objects.
-
-#### Try Prism with KallistiOS
-
-With KallistiOS configured and SH4ZAM built for Dreamcast, build [Prism](examples/prism/prism.c) as `examples/prism/build/prism.elf`. The `SH4ZAM` path selects the headers. Prism links with `-lsh4zam` by default. To link your own build, pass `SH4ZAM_LIB=/path/to/libsh4zam.a`.
+`make` builds `build/libshine.a` with `sh-elf-gcc` and the headers in `../sh4zam`. Set `CROSS` for another toolchain, `SH4ZAM` for another checkout or `out` for another output folder. `SHINE_PRECISION` defaults to `-m4-single-only`.
 
 ```sh
-make -C examples/prism SH4ZAM="$PWD/../sh4zam-shine"
+make CROSS=/path/to/bin/sh-elf- SH4ZAM=/path/to/sh4zam
 ```
 
-#### Build the library with Make
+If GCC cannot find the target’s `math.h` or `string.h`, add `-I/path/to/sdk/include` to `CPPFLAGS`.
 
-You need SH-4 GCC and the target’s C headers. If GCC cannot find the target’s `math.h` or `string.h`, add `-I/path/to/sdk/include` to `CPPFLAGS`.
+Link the archive after your objects, as in [Prism’s Makefile](examples/prism/Makefile). Shine needs only SH4ZAM’s headers. Link its library too if your code calls SH4ZAM functions that aren’t inline.
 
-```sh
-make SH4ZAM=../sh4zam-shine CROSS=sh-elf-
-```
+For `build/ocram/libshine.a`, add `SHINE_OCRAM=1`. That build keeps its scratch vertices in the SH-4’s operand RAM. In the linker script, map `.ocram` to the 8 KiB at `0x7c001000` and mark it `NOLOAD`. Enable operand RAM before drawing.
 
-Link `build/libshine.a` followed by SH4ZAM and `-lm`, as in [Prism’s Makefile](examples/prism/Makefile).
-
-For `build/ocram/libshine.a`, add `SHINE_OCRAM=1`. Map `.ocram` to SH-4 operand RAM in the linker script and enable operand RAM before drawing.
+Make tracks changes to `SHINE_PRECISION`. Use a fresh output folder when switching SH4ZAM checkouts or changing other compiler flags.
 
 ### Link with CMake
 
-Use CMake 3.20 or later. Provide a `sh4zam` target or pass `-DSH4ZAM=/path/to/sh4zam-shine` when configuring your project. Building SH4ZAM from source with CMake also requires a C++ compiler.
+Use CMake 3.20 or later. Provide a `sh4zam` target, keep a checkout beside Shine or pass `-DSH4ZAM=/path/to/sh4zam` when configuring your project. Building SH4ZAM from source with CMake also requires a C++ compiler.
 
 For Dreamcast, set `PLATFORM_DREAMCAST=ON` and pass the SH-4 flags to both C and ASM in your toolchain.
 
@@ -145,30 +152,33 @@ target_link_libraries(game PRIVATE shine::shine)
 
 For geometry and skinning alone, link `shine::core`.
 
-### Updating an existing project
+### Run the host tests
 
-**Recompile every caller against the new headers.** [`ShineWorldFrame`](include/shine/world.h) grew by eight bytes on SH-4. Relinking an old object can leave too little room for the frame.
+Use a compiler with GNU C17 extensions and Python 3.9 or later. Without Pillow the tests skip the PNG round trips. Without NumPy they skip the vector-quantized texture round trip.
 
-[`ShineHwStats`](include/shine/dc_hw.h) now ends with `render_start_tcnt`. On SH-4 the struct grew from 116 to 120 bytes. The `develop` snapshot at `f7b50c6` placed the new field before `render_time`, so callers built against that layout can read the wrong counters.
-
-Align [`ShineStreamChunk`](include/shine/stream.h) arrays to 32 bytes. Compared with `f7b50c6`, the stride changed from 72 to 96 bytes on 64-bit hosts and stayed 64 bytes on SH-4. [`ShineStreamPlane`](include/shine/stream.h) and [`ShinePointsCorner`](include/shine/points.h) need eight-byte alignment.
-
-If you used `shine_points_light_vertices` in an earlier snapshot, supply one shade per point in [`ShineTickPoints.shades`](include/shine/tick.h) before calling `shine_tick_points`. The functions below produce intensities. For a type 0 header, supply packed ARGB instead.
-
-- For float normals, call [`shine_diffuse`](include/shine/project.h) on each normal with the scaled model-space light direction in XYZ and ambient in W.
-- For packed normals with ten bits per component, use [`shine_stream_light`](include/shine/stream.h).
-
-Some SH4ZAM 0.11.0 headers lack `shz_xmtrx_load_add_4x4`. Make and CMake select separate load and add calls automatically. If you compile [tick.c](src/pvr/tick.c) directly with those headers, define `SHINE_SPLIT_MATRIX_LOAD`.
+```sh
+make check
+```
 
 ## Inside the Box
 
-- **Stages** ([`stage.h`](include/shine/stage.h)) — static pre-lit levels with cell BVH frustum culling, distant LOD substitutes, and compact 8-byte corners.
-- **Meshes & Models** ([`mesh.h`](include/shine/mesh.h), [`pvr.h`](include/shine/pvr.h)) — compiled `.shn` geometry (`ShineMesh`) with normal-cone culling and seam reuse, paired with materials into `ShineModel` for multi-material drawing and instancing.
-- **Actors & Dynamic Meshes** ([`actor.h`](include/shine/actor.h), [`mesh.h`](include/shine/mesh.h)) — single-pass `XMTRX` skeletal skinning with rim highlights (`ShineActor`), plus mutable CPU-generated strips (`ShineDynamicMesh`). For joint-local geometry, [project lit points](include/shine/project.h) once per pose and [emit indexed corners](include/shine/pvr/lit.h) in strip order. Each eight-byte corner carries its own UVs so texture seams can share projected points.
-- **Sprites & Shadows** ([`sprites.h`](include/shine/sprites.h), [`shadow.h`](include/shine/shadow.h)) — 64-byte hardware sprites, billboards, tile-culled modifier volumes, and [`shadow_field.h`](include/shine/shadow_field.h) point tests.
-- **Ticks** ([`tick.h`](include/shine/tick.h)) — cull and light once per tick, then send the recorded draws for an intermediate and a final picture. For [stream meshes](include/shine/stream.h) and [indexed points](include/shine/points.h), keep the headers, corners, points, shades and borrowed runs unchanged through the last send.
-- **Store Queues** ([`sq.h`](include/shine/pvr/sq.h), [`writer.h`](include/shine/writer.h)) — one unified 32-byte Store Queue writer driving direct Tile Accelerator streaming (`0x10000000`) and uncached P2 deferred lists.
-- **Output** ([`shine.h`](include/shine.h), [`dc_hw.h`](include/shine/dc_hw.h)) — pass `shine_begin` a `ShineOutput` with callbacks for your driver. Shine’s bare-metal driver handles double buffering, channel 2 DMA and VRAM allocation.
+- **Views** ([`view.h`](include/shine/view.h)) — a camera, its lens and up to four lights.
+- **Materials** ([`material.h`](include/shine/material.h)) — a texture, a blend mode, and flags such as fog and shadows.
+- **Stages** ([`stage.h`](include/shine/stage.h)) — static pre-lit levels, culled by cell. `--lod` bakes coarser cells for the distance.
+- **Meshes** ([`mesh.h`](include/shine/mesh.h)) — compiled `.shn` geometry, and strips whose vertices you change yourself.
+- **Models** ([`pvr.h`](include/shine/pvr.h)) — a mesh with its materials, for one draw or many instances.
+- **Actors** ([`actor.h`](include/shine/actor.h)) — meshes that are skinned, lit and projected in one pass. The baker doesn’t read skins, so supply the vertices, weights and poses yourself.
+- **Skins** ([`skin.h`](include/shine/skin.h)) — vertices or bare points, posed once for every view.
+- **Sprites** ([`sprites.h`](include/shine/sprites.h)) — hardware sprites and camera-facing particles.
+- **Shadows** ([`shadow.h`](include/shine/shadow.h)) — modifier volumes that darken opaque surfaces.
+- **Shadow casters** ([`volume.h`](include/shine/volume.h)) — modifier volumes extruded from a closed mesh.
+- **Shadow fields** ([`shadow_field.h`](include/shine/shadow_field.h)) — a test for points inside baked shadows.
+- **Streams** ([`stream.h`](include/shine/stream.h)) — strips baked in the order the Tile Accelerator takes them.
+- **Indexed points** ([`points.h`](include/shine/points.h)) — strips that share projected points across texture seams and joints.
+- **Ticks** ([`tick.h`](include/shine/tick.h)) — record streams and indexed points once per update and optionally draw a second picture halfway between updates.
+- **Projection** ([`project.h`](include/shine/project.h)) — loops that light and project points for a renderer of your own.
+- **Packets** ([`pvr/`](include/shine/pvr)) — Store Queue writers, headers, sprites, cel and gloss shading, silhouettes and occluders.
+- **Driver** ([`dc_hw.h`](include/shine/dc_hw.h)) — double buffering, channel 2 DMA and VRAM allocation on bare metal.
 
 ## Thanks
 

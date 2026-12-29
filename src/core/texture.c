@@ -67,11 +67,6 @@ size_t shine_image_format_size(ShineTextureFormat format, unsigned width,
     return (bytes + SHT1_TRANSFER_SIZE - 1) / SHT1_TRANSFER_SIZE * SHT1_TRANSFER_SIZE;
 }
 
-size_t shine_image_size(unsigned width, unsigned height, unsigned levels, bool vq)
-{
-    return shine_image_format_size(SHINE_RGB565, width, height, levels, vq);
-}
-
 bool shine_texture_open(ShineImage *image, const void *data, size_t size)
 {
     const uint8_t *header = data;

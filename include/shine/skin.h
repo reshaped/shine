@@ -26,19 +26,31 @@ typedef struct ShineSkin ShineSkin;
 // a vertex with no weight.
 size_t shine_skin_size(const ShineWeights *weights, size_t count);
 
-// Group the work by bone once in separate, four-byte aligned storage.
-// Return value equals storage on success; failure leaves storage indeterminate.
-// The skin no longer needs weights. Fails on bad input, bone, or size.
+// Build a skin in storage and return it. storage must be four-byte aligned and
+// separate from weights, which can go after the call. Returns NULL, with
+// storage undefined, if a weight names a bone past bone_count, storage is too
+// small or shine_skin_size returns zero.
 const ShineSkin *shine_skin_prepare(void *storage, size_t bytes,
                                     const ShineWeights *weights, size_t count,
                                     size_t bone_count);
 
-// Pose each vertex once for all views. Each pose matrix takes a bind point
+// Pose each vertex once for all views. Each pose matrix takes a bind position
 // into posed space, including the inverse bind transform. Use rigid matrices
-// and unit normals. Bind and out are separate arrays of the original count.
-// Returns false before writing if the pose lacks a bone. Clobbers XMTRX.
+// and unit normals. Bind and out each hold the count of vertices given to
+// shine_skin_prepare. They must not overlap. Returns false before writing if a
+// pointer is NULL, bind equals out or the pose lacks a bone. Clobbers XMTRX.
 bool shine_skin(const ShineSkin *skin, const shz_mat4x4_t *pose,
                 size_t bone_count, const ShineVertex *bind, ShineVertex *out);
+
+// A point is x, y, z, nx, ny, nz, the input of shine_project_lit,
+// shine_project_cel and shine_project_gloss.
+enum { SHINE_SKIN_POINT_FLOATS = 6 };
+
+// Pose an array of points as shine_skin does an array of vertices. A point
+// takes 24 bytes where a vertex takes 36, so use this when nothing reads the
+// posed UVs and colors.
+bool shine_skin_points(const ShineSkin *skin, const shz_mat4x4_t *pose,
+                       size_t bone_count, const float *bind, float *out);
 
 #ifdef __cplusplus
 }

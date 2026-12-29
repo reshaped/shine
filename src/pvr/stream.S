@@ -1,8 +1,4 @@
 #ifdef __sh__
-#if !defined(__SH4_SINGLE_ONLY__) || !defined(__LITTLE_ENDIAN__)
-#error "Build Shine and all that calls it with -ml -m4-single-only"
-#endif
-
     .set      CORNER, 12          ! sizeof(ShineStreamCorner)
 
 ! void *shine_stream_send(runs, sq, shades)

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(shine VERSION 0.1.0 LANGUAGES C ASM)
 
-# Embedders can provide their existing SH4ZAM target. Standalone builds
-# use a local checkout so configuring Shine never downloads dependencies.
+# Use the project's sh4zam target if it has one, or else a checkout. Nothing is
+# downloaded.
 if(NOT TARGET sh4zam)
     set(SH4ZAM "${CMAKE_CURRENT_SOURCE_DIR}/../sh4zam" CACHE PATH "SH4ZAM source directory")
     if(NOT EXISTS "${SH4ZAM}/CMakeLists.txt")
@@ -11,28 +11,11 @@ if(NOT TARGET sh4zam)
     add_subdirectory("${SH4ZAM}" sh4zam EXCLUDE_FROM_ALL)
 endif()
 
-# The assembly takes float arguments in the registers selected by
-# -ml -m4-single-only. Warn early if the toolchain omits those flags.
-# The probe misses flags added by individual targets. Build a library
-# so the check also works without startup code.
-function(shine_check_sh4_abi)
-    include(CheckCSourceCompiles)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    unset(SHINE_SH4_ABI_MATCHES CACHE) # Recheck after a change of flags.
-    check_c_source_compiles("
-        #if !defined(__sh__) || (defined(__SH4_SINGLE_ONLY__) && defined(__LITTLE_ENDIAN__))
-        int matches;
-        #else
-        #error
-        #endif" SHINE_SH4_ABI_MATCHES)
-    if(NOT SHINE_SH4_ABI_MATCHES)
-        message(WARNING "Could not confirm the SH-4 calling convention. "
-                        "Compile Shine, SH4ZAM and their callers with -ml -m4-single-only. "
-                        "Apply both flags to C and assembly sources.")
-    endif()
-endfunction()
 if(CMAKE_CROSSCOMPILING)
-    shine_check_sh4_abi()
+    include(CheckCCompilerFlag)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    unset(SHINE_HAVE_FSCA_FSRRA CACHE)
+    check_c_compiler_flag("-mfsca;-mfsrra" SHINE_HAVE_FSCA_FSRRA)
 endif()
 
 option(SHINE_OCRAM "Place the block workspace in SH-4 operand RAM" OFF)
@@ -41,13 +24,18 @@ function(shine_layer target)
     add_library(${target} STATIC ${ARGN})
     target_compile_features(${target} PUBLIC c_std_17)
     target_include_directories(${target} PUBLIC include)
-    target_compile_definitions(${target} PRIVATE SHZ_SH4_DOT_FIPR)
+    # NDEBUG keeps the asserts in SH4ZAM's inline functions out of Shine. CMake
+    # adds it only for release build types, and by default no build type is set.
+    target_compile_definitions(${target} PRIVATE NDEBUG SHZ_SH4_DOT_FIPR)
     target_compile_options(${target} PRIVATE -O3 -ffast-math -ffp-contract=fast
         -ffreestanding -fno-strict-aliasing -ffunction-sections -fdata-sections)
+    if(SHINE_HAVE_FSCA_FSRRA)
+        target_compile_options(${target} PRIVATE -mfsca -mfsrra)
+    endif()
 endfunction()
 
 shine_layer(shine_core src/core/actor.c src/core/mesh.c src/core/pipeline.c
-    src/core/seams.c src/core/skin.c src/core/texture.c src/core/view.c
+    src/core/skin.c src/core/texture.c src/core/view.c
     src/core/volume.c src/core/world.c)
 add_library(shine::core ALIAS shine_core)
 target_link_libraries(shine_core PUBLIC sh4zam)
@@ -64,8 +52,7 @@ add_library(shine::pvr ALIAS shine_pvr)
 add_library(shine::shine ALIAS shine_pvr)
 target_link_libraries(shine_pvr PUBLIC shine_core)
 
-# SH4ZAM 0.11.0 comes with and without the combined matrix load.
-# Use separate calls if we cannot find its declaration.
+# Some SH4ZAM 0.11.0 headers lack the combined matrix load.
 get_target_property(shz_source sh4zam SOURCE_DIR)
 get_target_property(shz_includes sh4zam INTERFACE_INCLUDE_DIRECTORIES)
 set(shz_load_add "")
@@ -90,20 +77,23 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     include(CTest)
     if(BUILD_TESTING)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-        foreach(test IN ITEMS tiles hw_dc stream points stream_clip tick world runtime)
-            add_executable(test_${test} tests/${test}.c)
+        file(GLOB tests CONFIGURE_DEPENDS tests/*.c)
+        foreach(source IN LISTS tests)
+            cmake_path(GET source STEM test)
+            add_executable(test_${test} "${source}")
             target_link_libraries(test_${test} PRIVATE shine::shine)
             # The test programs use assertions even in Release builds.
             target_compile_options(test_${test} PRIVATE -UNDEBUG -fno-strict-aliasing)
+            if(NOT test MATCHES "^(world|runtime)$")
+                add_test(NAME ${test} COMMAND test_${test})
+            endif()
         endforeach()
-        # Move the texture boundary by the smallest permitted increment.
+        # Test the driver again with the texture area one step larger.
         add_executable(test_hw_dc_arena tests/hw_dc.c src/pvr/hw_dc.c)
         target_link_libraries(test_hw_dc_arena PRIVATE shine::core)
         target_compile_definitions(test_hw_dc_arena PRIVATE SHINE_HW_TEXTURE_BYTES=0x00400100u)
         target_compile_options(test_hw_dc_arena PRIVATE -UNDEBUG -fno-strict-aliasing)
-        foreach(test IN ITEMS tiles hw_dc hw_dc_arena stream points stream_clip tick)
-            add_test(NAME ${test} COMMAND test_${test})
-        endforeach()
+        add_test(NAME hw_dc_arena COMMAND test_hw_dc_arena)
         add_test(NAME assets_and_runtime COMMAND "${Python3_EXECUTABLE}"
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/bake.py"
                  "$<TARGET_FILE:test_world>" "$<TARGET_FILE:test_runtime>")

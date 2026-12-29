@@ -5,31 +5,21 @@
 #include <stdint.h>
 #include <sh4zam/shz_xmtrx.h>
 
-// Conservative screen-space triangle and view-space box culling helpers.
-// Bit-range checks rely on native binary32 floats via SHZ_CONVERT.
+// Culling tests. Each may keep something hidden, but never drops something
+// visible.
 #define SHINE_NEAR_FRONT_CLEAR_PX  4.0f
 #define SHINE_NEAR_Z_MIN           0x1p-8f
 #define SHINE_NEAR_Z_MAX           0x1p14f
 #define SHINE_NEAR_DIST_MIN        64.0f
 #define SHINE_NEAR_DIST_MAX        0x1p23f
-#define SHINE_EDGE_DET_REL_PAD     0x1p-10f
 #define SHINE_BOX_EYE_CUTOFF       0.01f
 #define SHINE_BOX_GUARD_ABS        0.01f
 #define SHINE_BOX_GUARD_REL        0x1p-14f
 #define SHINE_BOX_PLANE_REL_PAD    0x1p-20f
 
-// A sign places the entire viewport on one side of a directed edge.
-// Opposite signs on two edges rule out overlap under either winding.
-enum {
-    SHINE_EDGE_INCONCLUSIVE = 0u,
-    SHINE_EDGE_POSITIVE     = 1u,
-    SHINE_EDGE_NEGATIVE     = 2u,
-    SHINE_EDGE_BOTH_SIGNS   = SHINE_EDGE_POSITIVE | SHINE_EDGE_NEGATIVE
-};
-
-// Signed separation from a screen edge, before perspective division.
-// Leave room for rounding when reconstructing and clipping a long edge
-// at Z = 1. Keep original front points at least four pixels outside.
+// Whether a projected point lies clearly past a screen edge. excess is its
+// signed distance past the edge in pixels. In front of the eye it must exceed
+// four, to leave room for rounding when a long edge is clipped at Z = 1.
 static inline bool shine_near_separated(float excess, float z)
 {
     float distance = excess * z;
@@ -42,9 +32,9 @@ static inline bool shine_near_separated(float excess, float z)
            distance > SHINE_NEAR_FRONT_CLEAR_PX * z;
 }
 
-// Test a near-plane-crossing triangle in [0, 2*half_width] x [0, 2*half_height]
-// screen pixels with signed view Z in .z. True certifies separation; false is
-// conservative (no separator found).
+// Test a near-plane-crossing triangle in [0, 2*half_width] x [0,
+// 2*half_height] screen pixels with signed view Z in .z. True means that it is
+// off screen. False means that it may be on.
 static inline bool shine_near_triangle_outside(shz_vec3_t a, shz_vec3_t b,
     shz_vec3_t c, float half_width, float half_height)
 {
@@ -61,36 +51,8 @@ static inline bool shine_near_triangle_outside(shz_vec3_t a, shz_vec3_t b,
            shine_near_separated(sign * ((horizontal ? c.x : c.y) - edge), c.z);
 }
 
-// Classify a centered 2D edge against [-half_width, +half_width] x
-// [-half_height, +half_height], returning SHINE_EDGE_* flags.
-static inline unsigned shine_edge_side(float ax, float ay, float bx, float by,
-                                       float half_width, float half_height)
-{
-    float p = ax * by, q = ay * bx;
-    float radius = half_width * shz_fabsf(by - ay) +
-                   half_height * shz_fabsf(bx - ax);
-    float margin = radius + (shz_fabsf(p) + shz_fabsf(q)) * SHINE_EDGE_DET_REL_PAD;
-    return p - q > margin ? SHINE_EDGE_POSITIVE
-         : q - p > margin ? SHINE_EDGE_NEGATIVE
-         : SHINE_EDGE_INCONCLUSIVE;
-}
-
-// Test a 2D projected triangle (valid only when all corners have positive view
-// Z; do not pass uncorrected eye-crossing corners). Coords are centered at
-// (0, 0) with |x|, |y| < 2^60. True certifies the 2D triangle misses the view.
-static inline bool shine_screen_triangle_outside(
-    float ax, float ay, float bx, float by, float cx, float cy,
-    float half_width, float half_height)
-{
-    unsigned sides = shine_edge_side(ax, ay, bx, by, half_width, half_height) |
-                     shine_edge_side(bx, by, cx, cy, half_width, half_height) |
-                     shine_edge_side(cx, cy, ax, ay, half_width, half_height);
-    return sides == SHINE_EDGE_BOTH_SIGNS;
-}
-
 // Shear and uneven camera scales turn a sphere into an ellipsoid.
-// Use the larger radius for each pair of opposing frustum planes.
-// Taking the absolute dot product covers both signs of the cross term.
+// One radius serves both planes of an opposing pair, so use the larger:
 // max(|a+b|, |a-b|)^2 = |a|^2 + |b|^2 + 2 |dot(a,b)|.
 typedef struct {
     float sx, sy, hw, hh;
@@ -103,8 +65,8 @@ static inline float shine_plane_pair_radius(shz_vec3_t a, shz_vec3_t b)
     return shz_sqrtf(sum + 2.0f * shz_fabsf(shz_vec3_dot(a, b))) * (1.0f + 0x1p-16f);
 }
 
-// Use the larger extent along each axis for an off-center view. The
-// supplied sphere must enclose the mesh including quantization error.
+// For an off-center view, half_width and half_height are the larger side. The
+// sphere must enclose the mesh, including quantization error.
 static inline ShineSphereView shine_sphere_view(const shz_mat4x4_t *m,
     float scale_x, float scale_y, float half_width, float half_height, float near_z)
 {
@@ -143,8 +105,8 @@ static inline float shine_edge_radius(float ax, float bx, float cx,
 }
 
 // Test camera-space center p and half-axes a, b, c against the view frustum.
-// Returns false only when a separating plane holds with rounding margin;
-// true means retained (not rejected). Nonpositive pixel_limit disables clamping.
+// False only if the box is certainly outside. With pixel_limit > 0, a box that
+// may reach that many pixels from the center is kept without more tests.
 SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
                                           shz_vec3_t b, shz_vec3_t c,
                                           float scale_x, float scale_y,
@@ -163,9 +125,9 @@ SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
         float rx = shz_fabsf(a.x) + shz_fabsf(b.x) + shz_fabsf(c.x);
         float ry = shz_fabsf(a.y) + shz_fabsf(b.y) + shz_fabsf(c.y);
         if (nearest <= SHINE_BOX_EYE_CUTOFF) {
-            // Modifiers clamp the divisor at the eye. A crossing box can
-            // miss an edge even with its smallest lateral displacement
-            // divided by the greatest depth. Leave room for FTRV rounding.
+            // The box reaches the eye, and shadow volumes clamp their depth
+            // there. It is outside only if its nearest side is, even at its
+            // farthest depth. Leave room for FTRV rounding.
             float guard = SHINE_BOX_GUARD_ABS +
                           (shz_fabsf(p.z) + depth) * SHINE_BOX_GUARD_REL;
             float far_z = p.z + depth + guard + SHINE_BOX_EYE_CUTOFF;
@@ -202,12 +164,11 @@ SHZ_FORCE_INLINE bool shine_box_intersects(shz_vec3_t p, shz_vec3_t a,
     return true;
 }
 
-// Only OUTSIDE permits rejection. A BOUNDED box can still straddle a viewport edge.
 typedef enum {
-    SHINE_BOX_OUTSIDE, // Certified outside the frustum.
-    SHINE_BOX_PARTIAL, // Retained; may intersect or clip.
-    SHINE_BOX_INSIDE,  // Certified inside viewport with 1 px inset beyond inside_z.
-    SHINE_BOX_BOUNDED  // Retained beyond 2*inside_z with span below half pixel_limit.
+    SHINE_BOX_OUTSIDE, // can't be seen
+    SHINE_BOX_PARTIAL, // may be seen
+    SHINE_BOX_INSIDE,  // past inside_z, and a pixel inside the screen edges
+    SHINE_BOX_BOUNDED  // past 2 * inside_z, and within half of pixel_limit from the center
 } ShineBoxClass;
 
 // Classify a model-space oriented box using the active affine object-to-view
@@ -280,24 +241,15 @@ SHZ_FORCE_INLINE ShineBoxClass shine_box_classify(
         pixel_limit, inside_z);
 }
 
-// Return true when the box is not certified outside the frustum.
-SHZ_FORCE_INLINE bool shine_box_test(const float low[3], const float high[3],
-                                    float scale_x, float scale_y,
-                                    float half_width, float half_height,
-                                    float pixel_limit)
-{
-    return shine_box_classify(low, high, scale_x, scale_y, half_width,
-                              half_height, pixel_limit, 0) != SHINE_BOX_OUTSIDE;
-}
-
-// XMTRX holds the affine object-to-camera transform, with positive Z in
-// front. Scale converts x/z and y/z to pixels from the viewport center.
-// Returns true when not rejected, leaving XMTRX intact.
+// XMTRX holds the affine object-to-camera transform, with positive Z in front.
+// Scale converts x/z and y/z to pixels from the viewport center. Returns
+// whether the box may be seen, and leaves XMTRX intact.
 static inline bool shine_box_visible(const float low[3], const float high[3],
                                      float scale_x, float scale_y,
                                      float half_width, float half_height)
 {
-    return shine_box_test(low, high, scale_x, scale_y, half_width, half_height, 0);
+    return shine_box_classify(low, high, scale_x, scale_y, half_width,
+                              half_height, 0, 0) != SHINE_BOX_OUTSIDE;
 }
 
 #endif
