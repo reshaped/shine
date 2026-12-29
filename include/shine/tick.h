@@ -21,16 +21,10 @@ extern "C" {
 // The tick borrows each mesh's headers, corners, points and shades.
 // Keep them unchanged until the last send.
 //
-// Linear interpolation puts a point halfway along the chord of a turn.
-// The radius there is the original radius times the cosine of half the
-// angle. A 60-degree turn leaves about 87% of the radius. A 10-degree
-// roll about the center of a 640x480 picture pulls a corner inward by
-// about 1.5 pixels.
-//
-// For a keyed stream mesh, shine_tick_view looks for a rigid turn through
-// this tick's lens. Above about 60 degrees it takes half the turn at this
-// tick's scale. Beyond about 150 degrees it takes this tick's orientation.
-// A little shear or change of scale makes the correction approximate.
+// The halfway picture blends matrices linearly, so a turning mesh shrinks a
+// little: to 87% for a turn of 60 degrees. For a stream mesh with a key, a
+// turn of more than about 60 degrees is halved as a rotation instead. Past
+// about 150 degrees the halfway picture takes this tick's orientation.
 //
 // Flattened meshes and meshes that change winding keep the linear blend.
 // Indexed points also keep it so linked meshes meet at their joints.
@@ -46,8 +40,8 @@ typedef enum {
 // Draw parameters shared by streams and indexed points.
 typedef struct {
     // Affine transform from the mesh to this tick's view, with +Z ahead.
-    // A null camera reuses the last mesh's matrix for another list and
-    // ignores key. A refusal breaks the chain.
+    // NULL draws the last mesh again, in another list, and ignores key. It is
+    // refused if that mesh was.
     const shz_mat4x4_t *camera;
 
     // Use zero for a mesh fixed in the world. Give each moving mesh a
@@ -55,12 +49,12 @@ typedef struct {
     // A mesh absent from the last tick moves only with the camera. Give
     // a mesh a new key when it jumps.
     //
-    // Draws that repeat a key can supply different cameras. The first
-    // accepted draw for the key supplies the next tick's history.
+    // Draws that repeat a key can supply different cameras. The next tick
+    // starts from the first one accepted.
     uint64_t key;
 
-    // The tick owns a list written at the address from shine_tick_runs.
-    // Keep any other list unchanged until the last send.
+    // A list from shine_tick_runs is the tick's. Keep any other unchanged
+    // until the last send.
     const ShineStreamRun *runs;
 
     // Alpha, red, green and blue, to multiply the face color of every header.
@@ -108,9 +102,13 @@ typedef struct {
     struct ShineTickState *state; // the library's own, in the tick's memory
 } ShineTick;
 
-// Return the bytes for the tick, its key tables and records, rounded up
-// to 32 bytes. Add the matrices, lists, colored headers and packets below.
-// Return zero for too many keys or a byte count that overflows size_t.
+// Bytes for the tick, its key tables and records, a multiple of 32. Zero for
+// too many keys or a byte count that overflows size_t.
+//
+// Add room for what draws store: 64 bytes for a camera whose key is zero or
+// repeated, 64 for a corrected turn, sizeof(ShineStreamRun) for each run and
+// end marker, with each list rounded up to 32 bytes, and 32 for each colored
+// header or packet from shine_tick_packets.
 size_t shine_tick_size(unsigned most_keys, size_t records);
 
 // Supply cached, 32-byte-aligned memory. most_keys limits the distinct
@@ -118,19 +116,10 @@ size_t shine_tick_size(unsigned most_keys, size_t records);
 // too little room for the tick and key tables. In either case it returns
 // false without changing tick or memory.
 //
-// On SH-4 each key takes up to 160 bytes, the tick up to 640 and each
-// record 32. Host sizes can differ. Use shine_tick_size there.
-//
-// A draw with its own camera takes another 64 bytes for a zero or repeated
-// key. A corrected turn costs 64 more. Each stored list takes one
-// sizeof(ShineStreamRun) per run including the end marker. Round each list
-// up to 32 bytes. Each colored header and each packet from shine_tick_packets
-// takes 32 bytes.
-//
-// list_bytes gives the recording budget in bytes for each TA list in one
-// picture, including the opaque list. Count one 32-byte packet per header or
-// corner, except that corners in cut and points corners with may_be_near
-// set cost four packets each. Each budget stops at SHINE_SQ_TA_BURST_BYTES.
+// list_bytes is the room for one picture in each TA list, the opaque one
+// included. Allow 32 bytes for a header or corner, and 128 for a corner in a
+// cut list or in a mesh with may_be_near set. Each budget stops at
+// SHINE_SQ_TA_BURST_BYTES.
 bool shine_tick_init(ShineTick *tick, void *memory, size_t bytes, unsigned most_keys,
                      const uint32_t list_bytes[SHINE_HW_LIST_COUNT]);
 
@@ -140,11 +129,9 @@ bool shine_tick_init(ShineTick *tick, void *memory, size_t bytes, unsigned most_
 // world_to_view may rotate, mirror and translate the world while
 // preserving lengths.
 //
-// Set is_cut to discard the previous tick's motion history. Both pictures
-// then show the current tick. With a fixed lens a turn over 60 degrees
-// always makes a cut. A turn about an oblique axis can trigger one from
-// 50 degrees on. A lens change counts as a stretch and can shift both
-// thresholds.
+// Set is_cut to discard the previous tick's motion history. Both pictures then
+// show the current tick. A camera turn of more than 50 to 60 degrees counts as
+// a cut anyway. So can a change of lens.
 //
 // Clobbers XMTRX, as all functions below do except shine_tick_runs and
 // shine_tick_packets.
@@ -155,14 +142,7 @@ void shine_tick_begin(ShineTick *tick, const ShineWorldView *view,
 // and key of the next draw. The camera may stretch or shear the grid or
 // flatten it into a shadow. The result borrows camera and the tick's lens.
 //
-// You can call shine_tick_runs before or after this. Record this mesh
-// next. The next call to shine_tick_view or any accepted or refused draw
-// consumes the preparation. Later stream lists with a null camera share
-// the accepted draw's correction. Point draws keep the linear blend.
-//
-// For a mesh with a previous camera, the TA alone culls back faces when
-// winding changes, either determinant is unreliable or the eye moves too
-// far. In those cases the lists can include clusters facing away.
+// The next draw must be this mesh's. shine_tick_runs can come before it.
 ShineStreamView shine_tick_view(ShineTick *tick, const shz_mat4x4_t *camera, uint64_t key);
 
 // Return space for up to runs entries, including the end marker. The
@@ -181,9 +161,8 @@ ShineStreamRun *shine_tick_runs(ShineTick *tick, size_t runs);
 // every draw that depends on a refused draw, including a draw with a
 // null camera or the next linked mesh.
 //
-// A run must contain whole corners and at least enough for the sender's
-// first load (two stream corners or one indexed corner). The tick checks
-// those sizes. The caller supplies the right corner type and valid strips.
+// A run needs two stream corners or one indexed corner at least. The tick
+// checks sizes only, not corner types or strips.
 
 // Record a stream mesh. Pass the cut list from shine_stream_cull_near
 // or null. The tick copies cut from outside its own memory. Pass the
@@ -207,12 +186,9 @@ uint32_t *shine_tick_packets(ShineTick *tick, ShineHwList list, size_t count);
 // shine_tick_send advances each cursor past the packets it writes.
 // A list that sends nothing can have a null cursor.
 //
-// Each staged list needs room at its cursor for every packet this picture
-// can send. This function doesn't check. The budget given to shine_tick_init
-// suffices. To use less, include every packet from shine_tick_packets and
-// every header, even for strips that disappear. Count one packet per corner
-// in an uncut strip. Allow up to 4 * (n - 2) packets for a strip of n
-// corners that the near plane may cut.
+// Each staged list needs room at its cursor for every packet this picture can
+// send. This function doesn't check. The budget given to shine_tick_init
+// suffices.
 //
 // Call shine_hw_list_commit only for a cursor that moved. The driver gives
 // an empty opaque list the header that the TA needs, but only if the caller
@@ -220,10 +196,8 @@ uint32_t *shine_tick_packets(ShineTick *tick, ShineHwList list, size_t count);
 void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
                      uint32_t *cursors[SHINE_HW_LIST_COUNT]);
 
-// Record a stream mesh and an indexed mesh that uses two TA lists.
-// Assume shine_tick_init succeeded and both the opaque and translucent
-// lists have room for their recording budgets. Skip refused draws and
-// their dependents. Here the indexed points stay past the near plane.
+// One tick, with a stream mesh and an indexed mesh in two lists. The indexed
+// points stay past the near plane.
 //
 //     shine_tick_begin(&tick, &view, &world_to_view, is_cut);
 //

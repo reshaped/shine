@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <shine/project.h>
 
-// A triangle or quad needs one plane per edge plus a separate depth plane.
+// Of a triangle or a quad.
 enum { SHINE_OCCLUDER_MAX_EDGES = 4u };
 
 #define SHINE_OCCLUDER_COORD_MAX   32768.0f
@@ -19,9 +19,10 @@ enum { SHINE_OCCLUDER_MAX_EDGES = 4u };
 #define SHINE_OCCLUDER_MIN_KEEP_T  0.10f
 #define SHINE_OCCLUDER_ENTRY_PAD_T 0.005f
 
-// Depth-writing opaque polygon crossing the lower edge of an open extrusion.
-// [left, right] bounds candidates at exit_y. plane[0..edges-1] are inset edge
-// planes (ax+by+c); plane[edges] is a conservative reciprocal-depth cutoff.
+// An opaque floor or wall that can hide the end of a shadow volume. left and
+// right are where row exit_y enters and leaves it. A point is inside where
+// each of the first edges planes is positive. The last plane gives a 1/z just
+// behind the surface.
 typedef struct {
     float left, right;
     unsigned edges;
@@ -36,8 +37,8 @@ static inline bool shine_pvr_occluder_point(shz_vec3_t p)
            SHZ_CONVERT(uint32_t, p.z) <= SHZ_CONVERT(uint32_t, SHINE_OCCLUDER_INV_Z_MAX);
 }
 
-// Construction helper: write inset edge plane i and narrow [left, right] at y.
-// Requires initialized interval and i < SHINE_OCCLUDER_MAX_EDGES; mutates *out.
+// Set plane i from edge pq, and narrow left and right to it at row y. False if
+// nothing is left.
 static inline bool shine_pvr_occluder_edge(ShineOccluder *out, unsigned i,
     shz_vec3_t p, shz_vec3_t q, float y)
 {
@@ -57,9 +58,8 @@ static inline bool shine_pvr_occluder_edge(ShineOccluder *out, unsigned i,
     return out->left < out->right;
 }
 
-// Build from 3 or 4 post-clip strip points (X/Y/inv_z).
-// exit_y and width are in screen pixels. Only true publishes *out;
-// discard *out on false.
+// Build from a strip of three points, or four with last, in pixels and 1/z.
+// Returns false, with *out undefined, if the surface can't be used.
 static inline bool shine_pvr_occluder_strip(ShineOccluder *out, shz_vec3_t p,
     shz_vec3_t q, shz_vec3_t r, const shz_vec3_t *last, float exit_y, float width)
 {
@@ -79,8 +79,8 @@ static inline bool shine_pvr_occluder_strip(ShineOccluder *out, shz_vec3_t p,
         !shine_pvr_occluder_edge(out, 1, c, p, exit_y))
         return false;
     if (last) {
-        // P and the last point must lie on opposite sides of BC. Each
-        // half of the inset then lies in its own submitted triangle.
+        // p and *last must lie on opposite sides of bc, or the triangles
+        // overlap.
         if (!shine_pvr_occluder_point(*last))
             return false;
         shz_vec3_t s = shz_vec3_sub(*last, b), t = shz_vec3_sub(c, b);
@@ -103,8 +103,8 @@ static inline bool shine_pvr_occluder_strip(ShineOccluder *out, shz_vec3_t p,
     float dy = (u.x * v.z - v.x * u.z) * inv;
     float z = p.z - (dx * p.x + dy * p.y);
     if (last) {
-        // A lower bound across all four corners holds over both triangles.
-        // That remains true when near clipping rounds their depths apart.
+        // Clipping can leave the four points slightly out of plane. Take the
+        // farther depth.
         float other = last->z - (dx * last->x + dy * last->y);
         if (other < z)
             z = other;
@@ -115,20 +115,20 @@ static inline bool shine_pvr_occluder_strip(ShineOccluder *out, shz_vec3_t p,
     return true;
 }
 
-// Triangle wrapper for shine_pvr_occluder_strip (same publication contract).
+// The same for one triangle.
 static inline bool shine_pvr_occluder(ShineOccluder *out, shz_vec3_t p,
     shz_vec3_t q, shz_vec3_t r, float exit_y, float width)
 {
     return shine_pvr_occluder_strip(out, p, q, r, NULL, exit_y, width);
 }
 
-// Test the entire rectangle at the nearest point's depth before hiding a ring.
+// A ring's bounds on screen, and its nearest 1/z.
 typedef struct {
     float left, right, top, bottom, max_inv_z;
 } ShineRingBounds;
 
-// Scan count >= 1 four-float records (x, y, inv_z, unused). Returns false if
-// any record falls outside shine_pvr_occluder_point.
+// Bounds of count points of four floats: x, y, 1/z and one unused. False if a
+// point is out of range.
 static inline bool shine_pvr_ring_bounds(const float *p, unsigned count,
                                          ShineRingBounds *out)
 {
@@ -161,9 +161,8 @@ static inline float shine_pvr_plane_min(shz_vec3_t plane, const ShineRingBounds 
     return plane.x * x + plane.y * y + plane.z;
 }
 
-// Latest conservative entry fraction across all edge planes and depth cutoff.
-// Returns 0 if cap clears all planes, or 1 if end fails a plane.
-// Otherwise returns a conservative fraction in (0, 1).
+// The fraction of the way from cap to end at which surface starts to hide all
+// the rest. 0 means from the start, 1 never.
 static inline float shine_pvr_hidden_tail(const ShineOccluder *surface,
     const ShineRingBounds *cap, const ShineRingBounds *end)
 {
@@ -183,9 +182,9 @@ static inline float shine_pvr_hidden_tail(const ShineOccluder *surface,
     return cap_deficit / (cap_deficit + end_clearance);
 }
 
-// Shorten two contiguous rings (cap then end) when one surface hides the tail.
-// Each ring has count 4-float records. True updates only end lanes 0..2
-// (lane 3 is untouched); false leaves points unchanged.
+// Pull in the far ring of a volume if one surface hides that end. points holds
+// the near ring, then the far, count points of four floats each. Returns
+// false, changing nothing, if no surface does.
 static inline bool shine_pvr_trim_extrusion(float *points, unsigned count,
     const ShineOccluder *surfaces, unsigned n)
 {

@@ -14,27 +14,25 @@ typedef struct {
     float x, y, inv_z;
 } ShineShadowPoint;
 
-// One closed volume. Supply three point indices per triangle, including
-// back faces. Clip and cap at the near plane before projecting to pixels
-// with positive reciprocal depth. Optional receivers culls disjoint volumes.
+// One closed volume, back faces included, with three indices to a triangle.
+// Points are in pixels with inv_z > 0, so clip and cap the volume at the near
+// plane first, as shine_volume does.
 typedef struct {
     const ShineShadowPoint *points;
     const uint16_t *indices;
     size_t triangle_count;
-    const ShinePvrTiles *receivers;
+    const ShinePvrTiles *receivers; // tiles of the surfaces to darken, or NULL
 } ShineShadow;
 
-// Return the index of the face whose padded bounds cover the most 640x480 screen tiles.
-// The last face wins ties. Missing arrays and counts below two return zero.
-size_t shine_shadow_terminal_face(const ShineShadowPoint *points,
-                                  const uint16_t *indices, size_t triangle_count);
-
-// Test whether the 640x480 volume bounds overlap screen, or any receiver tile
-// when receivers is non-NULL (ignoring shadow->receivers).
-bool shine_shadow_visible(const ShineShadow *shadow, const ShinePvrTiles *receivers);
-
-// Darken opaque surfaces marked SHINE_RECEIVE_SHADOW. Keep the descriptor
-// and both arrays unchanged through the end of the frame.
+// Darken opaque surfaces marked SHINE_RECEIVE_SHADOW. This needs the PowerVR's
+// intensity mode, which starts off. Turn it on once with
+// shine_hw_set_shadow_scale(true, scale), or with KallistiOS's
+// pvr_set_shadow_scale.
+//
+// The frame skips a volume that is off the picture. With receivers, it also
+// skips one whose rectangle of tiles holds none of them. A volume without
+// triangles is accepted and draws nothing. Keep the struct, both arrays and
+// receivers unchanged until shine_end returns.
 bool shine_draw_shadow(const ShineShadow *shadow);
 
 #ifdef __cplusplus

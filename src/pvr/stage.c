@@ -35,27 +35,24 @@ struct ShineStage {
     ShineStageNode *nodes;
     uint16_t *visible_cells;
     uint8_t *cell_lists;
-    const uint16_t *active_cells;
+    StageSlice active; // Its cells are NULL once a frame has drawn the stage.
     unsigned node_count;
-    unsigned active_cell_count;
-    unsigned active_lists;
     uint32_t last_frame_id;
     float detail_pixels;
     float focal_max;
+    float camera_scale; // View units in a world unit
     bool prepared;
 };
 
 typedef struct {
-    size_t total;
     size_t headers_off;
     size_t stamps_off;
-    size_t nodes_off;
     size_t vis_off;
     size_t lists_off;
+    size_t nodes_off; // The tree comes last, so a stage can do without it.
+    size_t total;
     uint32_t mat_count;
     uint32_t block_count;
-    uint32_t cell_count;
-    uint32_t max_nodes;
 } StageLayout;
 
 static size_t align_up(size_t off, size_t align)
@@ -81,26 +78,24 @@ static bool stage_layout(const void *blob, size_t blob_bytes, StageLayout *out)
     size_t off = align_up(sizeof(struct ShineStage), 32);
     size_t headers_off = off;
     off = align_up(off + (size_t)hdr->material_count * sizeof(ShinePvrHeader), 32);
-    size_t nodes_off = off;
-    off = align_up(off + (size_t)max_nodes * sizeof(ShineStageNode), 4);
     size_t stamps_off = off;
     off = align_up(off + (size_t)hdr->block_count * sizeof(uint16_t), 4);
     size_t vis_off = off;
     off = align_up(off + (size_t)(hdr->cell_count ? hdr->cell_count : 1u) * sizeof(uint16_t), 4);
     size_t lists_off = off;
     off = align_up(off + (size_t)(hdr->cell_count ? hdr->cell_count : 1u), 32);
+    size_t nodes_off = off;
+    off += (size_t)max_nodes * sizeof(ShineStageNode);
 
     *out = (StageLayout){
-        .total = off,
         .headers_off = headers_off,
         .stamps_off = stamps_off,
-        .nodes_off = nodes_off,
         .vis_off = vis_off,
         .lists_off = lists_off,
+        .nodes_off = nodes_off,
+        .total = off,
         .mat_count = hdr->material_count,
-        .block_count = hdr->block_count,
-        .cell_count = hdr->cell_count,
-        .max_nodes = max_nodes
+        .block_count = hdr->block_count
     };
     return true;
 }
@@ -109,8 +104,8 @@ ShineStageSize shine_stage_size(const void *blob, size_t blob_bytes)
 {
     StageLayout L;
     if (!stage_layout(blob, blob_bytes, &L))
-        return (ShineStageSize){0, 0};
-    return (ShineStageSize){L.total, 32};
+        return (ShineStageSize){0};
+    return (ShineStageSize){.bytes = L.total, .cells_bytes = L.nodes_off, .align = 32};
 }
 
 static inline float mid_safe(float a, float b)
@@ -226,44 +221,48 @@ static bool resolve_from_table(void *ctx, const ShineWorldMaterialDesc *desc,
     return true;
 }
 
-ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
-                                    const void *blob, size_t blob_bytes,
-                                    ShineResolveMaterial resolve, void *ctx)
+ShineStage *shine_stage_open_cells(void *storage, size_t storage_bytes,
+                                   const void *blob, size_t blob_bytes)
 {
     StageLayout L;
     if (!storage || ((uintptr_t)storage & 31u) || !stage_layout(blob, blob_bytes, &L) ||
-        storage_bytes < L.total)
+        storage_bytes < L.nodes_off)
         return NULL;
 
     uint8_t *base = (uint8_t *)storage;
     memset(base, 0, sizeof(struct ShineStage));
     ShineStage *stage = (ShineStage *)base;
     ShinePvrHeader *headers = (ShinePvrHeader *)(base + L.headers_off);
-    ShineStageNode *nodes = (ShineStageNode *)(base + L.nodes_off);
     uint16_t *stamps = (uint16_t *)(base + L.stamps_off);
-    uint16_t *vis = (uint16_t *)(base + L.vis_off);
-    uint8_t *cell_lists = base + L.lists_off;
-
     if (!shine_world_scene_open_sized(&stage->scene, blob, blob_bytes,
                                       headers, L.mat_count, stamps, L.block_count))
         return NULL;
 
-    stage->nodes = nodes;
-    stage->visible_cells = vis;
-    stage->cell_lists = cell_lists;
+    stage->visible_cells = (uint16_t *)(base + L.vis_off);
+    stage->cell_lists = base + L.lists_off;
     stage->detail_pixels = 48.0f;
-
-    unsigned primary = 0;
     for (uint32_t c = 0; c < stage->scene.cell_count; ++c) {
         uint8_t mask = 0;
         for (unsigned l = 0; l < SHINE_WORLD_LISTS; ++l) {
             if (stage->scene.cells[c].count[l])
                 mask |= (uint8_t)(1u << l);
         }
-        cell_lists[c] = mask;
-        if (mask && stage->scene.cells[c].variant == 0)
-            ++primary;
+        stage->cell_lists[c] = mask;
     }
+    return stage;
+}
+
+static bool is_primary(const ShineStage *stage, uint32_t cell)
+{
+    return stage->cell_lists[cell] && stage->scene.cells[cell].variant == 0;
+}
+
+static void build_tree(ShineStage *stage, ShineStageNode *nodes)
+{
+    stage->nodes = nodes;
+    unsigned primary = 0;
+    for (uint32_t c = 0; c < stage->scene.cell_count; ++c)
+        primary += is_primary(stage, c);
 
     // Seed primary leaves at nodes[primary - 1 .. 2*primary - 2].
     // Each subtree satisfies start - cursor >= count - 1, keeping leaves safe.
@@ -271,9 +270,8 @@ ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
         unsigned leaf_base = primary - 1u;
         unsigned w = 0;
         for (uint32_t c = 0; c < stage->scene.cell_count; ++c) {
-            if (!cell_lists[c] || stage->scene.cells[c].variant != 0)
-                continue;
-            if (compute_cell_leaf(&stage->scene, (uint16_t)c, &nodes[leaf_base + w]))
+            if (is_primary(stage, c) &&
+                compute_cell_leaf(&stage->scene, (uint16_t)c, &nodes[leaf_base + w]))
                 ++w;
         }
 
@@ -367,7 +365,19 @@ ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
         }
         stage->node_count = cursor;
     }
+}
 
+ShineStage *shine_stage_open_custom(void *storage, size_t storage_bytes,
+                                    const void *blob, size_t blob_bytes,
+                                    ShineResolveMaterial resolve, void *ctx)
+{
+    ShineStageSize size = shine_stage_size(blob, blob_bytes);
+    if (storage_bytes < size.bytes)
+        return NULL;
+    ShineStage *stage = shine_stage_open_cells(storage, storage_bytes, blob, blob_bytes);
+    if (!stage)
+        return NULL;
+    build_tree(stage, (ShineStageNode *)((uint8_t *)storage + size.cells_bytes));
     if (resolve)
         shine_world_scene_bind(&stage->scene, resolve, ctx);
     return stage;
@@ -477,9 +487,11 @@ static bool prepare_stage_camera(ShineStage *stage, const ShineView *view,
     shz_vec3_t z = view->camera.forward.xyz;
     // Recover the eye from the inverse affine transform. A transpose
     // alone would give cone culling the wrong eye for a scaled camera.
+    // The determinant carries the cube of the scale, so a small one
+    // doesn't mean a singular camera.
     shz_vec3_t a = shz_vec3_cross(y, z);
     float det = shz_vec3_dot(x, a);
-    if (shz_fabsf(det) > 1e-6f) {
+    if (det != 0.0f) {
         shz_vec3_t b = shz_vec3_cross(z, x);
         shz_vec3_t c = shz_vec3_cross(x, y);
         shz_vec3_t num = shz_vec3_dot3(view->camera.pos.xyz, a, b, c);
@@ -494,6 +506,10 @@ static bool prepare_stage_camera(ShineStage *stage, const ShineView *view,
         return false;
 
     stage->focal_max = view->focal_x >= view->focal_y ? view->focal_x : view->focal_y;
+    // The longest axis keeps detail if the camera scales unevenly.
+    stage->camera_scale = shz_sqrtf_fsrra(shz_fmaxf(shz_vec3_magnitude_sqr(x),
+                                          shz_fmaxf(shz_vec3_magnitude_sqr(y),
+                                                    shz_vec3_magnitude_sqr(z))));
     stage->stats = (ShineWorldStats){0};
     stage->last_frame_id = frame_id;
     shine_world_scene_begin(&stage->scene);
@@ -537,7 +553,7 @@ static inline uint16_t pick_cell_lod(const ShineStage *stage, const ShineStageNo
     float dx = n->high[0] - n->low[0];
     float dy = n->high[1] - n->low[1];
     float dz = n->high[2] - n->low[2];
-    float diameter = shz_sqrtf_fsrra(dx * dx + dy * dy + dz * dz);
+    float diameter = stage->camera_scale * shz_sqrtf_fsrra(dx * dx + dy * dy + dz * dz);
 
     const ShineWorldPlane *near_p = &stage->frame.planes[0];
     float depth = shz_fipr(near_p->a, near_p->b, near_p->c, near_p->d,
@@ -550,57 +566,49 @@ static inline uint16_t pick_cell_lod(const ShineStage *stage, const ShineStageNo
     return n->cell;
 }
 
-unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
-                                   uint32_t frame_id, const uint16_t *cells,
-                                   size_t cell_count, bool explicit_cells,
-                                   const uint16_t **out_cells, unsigned *out_count)
+bool shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
+                               uint32_t frame_id, const uint16_t *cells,
+                               size_t cell_count, bool explicit_cells,
+                               StageSlice *slice)
 {
-    bool bad_explicit = false;
-    unsigned explicit_lists = 0;
+    bool bad_selection = false;
+    unsigned lists = 0;
     if (explicit_cells) {
         if (cell_count > UINT_MAX || (cell_count && !cells)) {
-            bad_explicit = true;
+            bad_selection = true;
         } else if (stage) {
             for (size_t i = 0; i < cell_count; ++i) {
                 uint16_t cid = cells[i];
                 if (cid >= stage->scene.cell_count) {
-                    bad_explicit = true;
+                    bad_selection = true;
                     break;
                 }
-                explicit_lists |= stage->cell_lists[cid];
+                lists |= stage->cell_lists[cid];
             }
         }
+    } else if (stage && !stage->nodes) {
+        bad_selection = true;
     }
 
-    if (bad_explicit || !prepare_stage_camera(stage, view, frame_id)) {
-        if (stage && (!frame_id || !stage->prepared || stage->last_frame_id != frame_id))
+    if (bad_selection || !prepare_stage_camera(stage, view, frame_id)) {
+        if (stage && (!frame_id || stage->last_frame_id != frame_id))
             stage->prepared = false;
-        if (out_cells) *out_cells = NULL;
-        if (out_count) *out_count = 0;
-        return 0;
+        return false;
     }
 
-    unsigned lists = 0;
-    const uint16_t *chosen_ptr = NULL;
-    unsigned chosen_cnt = 0;
-
+    const uint16_t *selected = stage->visible_cells;
+    unsigned count = 0;
     if (explicit_cells) {
-        lists = explicit_lists;
-        if (cell_count <= stage->scene.cell_count) {
-            if (cell_count)
-                memcpy(stage->visible_cells, cells, cell_count * sizeof(uint16_t));
-            chosen_ptr = stage->visible_cells;
-            chosen_cnt = (unsigned)cell_count;
-        } else {
-            chosen_ptr = cells;
-            chosen_cnt = (unsigned)cell_count;
-        }
+        count = (unsigned)cell_count;
+        if (count > stage->scene.cell_count)
+            selected = cells;
+        else if (count)
+            memcpy(stage->visible_cells, cells, count * sizeof(uint16_t));
     } else {
         // A parent wholly inside a plane clears that test for both children.
         // Preorder keeps the parent mask available when a skip reaches a sibling.
         uint8_t masks[STAGE_BVH_MAX_DEPTH];
         masks[0] = (uint8_t)stage->frame.active_planes;
-        unsigned vis_count = 0;
         unsigned idx = 0;
 
         while (idx < stage->node_count) {
@@ -616,7 +624,7 @@ unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
             }
             if (n->cell != STAGE_NO_CELL) {
                 uint16_t chosen = pick_cell_lod(stage, n);
-                stage->visible_cells[vis_count++] = chosen;
+                stage->visible_cells[count++] = chosen;
                 lists |= stage->cell_lists[chosen];
                 ++idx;
             } else {
@@ -625,38 +633,36 @@ unsigned shine_stage_prepare_frame(ShineStage *stage, const ShineView *view,
                 ++idx;
             }
         }
-        chosen_ptr = stage->visible_cells;
-        chosen_cnt = vis_count;
     }
 
-    stage->active_cells = chosen_ptr;
-    stage->active_cell_count = chosen_cnt;
-    stage->active_lists = lists;
+    *slice = (StageSlice){selected, count, lists};
+    stage->active = frame_id ? (StageSlice){0} : *slice;
     stage->prepared = true;
-    if (out_cells) *out_cells = chosen_ptr;
-    if (out_count) *out_count = chosen_cnt;
-    return lists;
+    return true;
 }
 
 unsigned shine_stage_prepare_view(ShineStage *stage, const ShineView *view)
 {
-    return shine_stage_prepare_frame(stage, view, 0, NULL, 0, false, NULL, NULL);
+    StageSlice slice;
+    return shine_stage_prepare_frame(stage, view, 0, NULL, 0, false, &slice)
+        ? slice.lists : 0;
 }
 
 unsigned shine_stage_prepare_cells(ShineStage *stage, const ShineView *view,
                                    const uint16_t *cells, size_t cell_count)
 {
-    return shine_stage_prepare_frame(stage, view, 0, cells, cell_count, true, NULL, NULL);
+    StageSlice slice;
+    return shine_stage_prepare_frame(stage, view, 0, cells, cell_count, true, &slice)
+        ? slice.lists : 0;
 }
 
-static bool emit_stage_cells_list(ShineStage *stage, const uint16_t *cells,
-                                  unsigned cell_count, unsigned active_lists,
+static bool emit_stage_cells_list(ShineStage *stage, const StageSlice *slice,
                                   ShineWorldList list, ShineWriter *writer,
                                   ShinePvrHeader *active_header)
 {
     if (!stage || !stage->prepared || !writer || (unsigned)list >= SHINE_WORLD_LISTS)
         return false;
-    if (!(active_lists & (1u << list)) || !cell_count)
+    if (!(slice->lists & (1u << list)))
         return true;
 
     ShineWorldStats local = {0};
@@ -664,17 +670,15 @@ static bool emit_stage_cells_list(ShineStage *stage, const uint16_t *cells,
         ? UINT_MAX
         : (unsigned)writer->max_packets;
     if (writer->mode == SHINE_WRITE_SQ) {
-        uint32_t *last_sq = (uint32_t *)writer->dest;
-        if (!last_sq)
+        if (!writer->dest)
             return false;
-        // The SQ cursor names the last queue used. The world writer takes
-        // the next address. Only bit 5 selects between the two queues.
-        void *next_ta = (void *)(uintptr_t)(SHINE_SQ_TA_BASE | ((*last_sq ^ 32u) & 32u));
+        // The world writer names the queue by an address in the TA's window.
+        void *next_ta = (void *)(SHINE_SQ_TA_BASE | ((uintptr_t)shine_writer_next_sq(writer) & 32u));
         void *end = shine_world_scene_draw_ex(
             &stage->scene, &stage->frame,
-            cells, cell_count,
+            slice->cells, slice->count,
             list, next_ta, true, cap, active_header, &local);
-        *last_sq = (*last_sq & ~32u) | (((uint32_t)(uintptr_t)end ^ 32u) & 32u);
+        shine_writer_set_next_sq(writer, end);
         if (writer->max_packets != SIZE_MAX)
             writer->max_packets -= (size_t)local.headers_emitted + local.corners_emitted;
     } else if (writer->mode == SHINE_WRITE_TA) {
@@ -682,7 +686,7 @@ static bool emit_stage_cells_list(ShineStage *stage, const uint16_t *cells,
             return false;
         writer->dest = shine_world_scene_draw_ex(
             &stage->scene, &stage->frame,
-            cells, cell_count,
+            slice->cells, slice->count,
             list, writer->dest, true, cap, active_header, &local);
         if (writer->max_packets != SIZE_MAX)
             writer->max_packets -= (size_t)local.headers_emitted + local.corners_emitted;
@@ -694,12 +698,12 @@ static bool emit_stage_cells_list(ShineStage *stage, const uint16_t *cells,
             alignas(32) uint32_t dummy[8];
             (void)shine_world_scene_draw_ex(
                 &stage->scene, &stage->frame,
-                cells, cell_count,
+                slice->cells, slice->count,
                 list, dummy, false, 0u, active_header, &local);
         } else {
             uint8_t *end = (uint8_t *)shine_world_scene_draw_ex(
                 &stage->scene, &stage->frame,
-                cells, cell_count,
+                slice->cells, slice->count,
                 list, start, false, cap, active_header, &local);
             size_t sent = (size_t)(end - start) / 32u;
             writer->dest = end;
@@ -725,10 +729,9 @@ static bool emit_stage_cells_list(ShineStage *stage, const uint16_t *cells,
 bool shine_stage_emit_list(ShineStage *stage, ShineWorldList list,
                            ShineWriter *writer, ShinePvrHeader *active_header)
 {
-    if (!stage)
+    if (!stage || !stage->active.cells)
         return false;
-    return emit_stage_cells_list(stage, stage->active_cells, stage->active_cell_count,
-                                 stage->active_lists, list, writer, active_header);
+    return emit_stage_cells_list(stage, &stage->active, list, writer, active_header);
 }
 
 static bool map_pvr_list(ShineList list, ShineWorldList *out)
@@ -740,13 +743,16 @@ static bool map_pvr_list(ShineList list, ShineWorldList *out)
 }
 
 void shine_emit_stage_slice(ShinePvr *pvr, ShineStage *stage,
-                            const uint16_t *cells, unsigned count,
-                            unsigned active_lists, ShineList list)
+                            const StageSlice *slice, ShineList list)
 {
-    ShineWorldList wlist;
-    if (!pvr || !stage || !stage->prepared || !map_pvr_list(list, &wlist))
+    if (!pvr || !stage)
         return;
-    if (!(active_lists & (1u << wlist)) || !count)
+    if (!stage->prepared) {
+        ++pvr->stats.rejected;
+        return;
+    }
+    ShineWorldList wlist;
+    if (!map_pvr_list(list, &wlist) || !(slice->lists & (1u << wlist)))
         return;
 
     ShinePvrHeader active = {0};
@@ -756,18 +762,7 @@ void shine_emit_stage_slice(ShinePvr *pvr, ShineStage *stage,
         };
     }
     ShineWorldStats before = stage->stats;
-    bool ok;
-    if (pvr->writer) {
-        ok = emit_stage_cells_list(stage, cells, count, active_lists,
-                                   wlist, pvr->writer, &active);
-    } else if (pvr->cursor) {
-        ShineWriter w = shine_writer_sq(pvr->cursor);
-        ok = emit_stage_cells_list(stage, cells, count, active_lists,
-                                   wlist, &w, &active);
-    } else {
-        ++pvr->stats.rejected;
-        return;
-    }
+    bool ok = emit_stage_cells_list(stage, slice, wlist, pvr->writer, &active);
 
     if (active.pcw) {
         pvr->header[0] = active.pcw;
@@ -792,10 +787,13 @@ void shine_emit_stage_slice(ShinePvr *pvr, ShineStage *stage,
 
 void shine_emit_stage_prepared(ShinePvr *pvr, ShineStage *stage, ShineList list)
 {
-    if (!stage)
+    if (!pvr || !stage)
         return;
-    shine_emit_stage_slice(pvr, stage, stage->active_cells, stage->active_cell_count,
-                           stage->active_lists, list);
+    if (!stage->active.cells) {
+        ++pvr->stats.rejected;
+        return;
+    }
+    shine_emit_stage_slice(pvr, stage, &stage->active, list);
 }
 
 void shine_emit_stage(ShinePvr *pvr, ShineStage *stage, ShineList list)

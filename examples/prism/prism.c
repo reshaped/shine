@@ -70,7 +70,6 @@ int main(void)
         pvr_init(&params) < 0)
         return 1;
 
-    pvr_set_bg_color(0.025f, 0.01f, 0.08f);
     ShineMaterial glass = shine_material(NULL, SHINE_OPAQUE, 0);
     ShineMaterial glow = shine_material(NULL, SHINE_ADD, SHINE_NO_DEPTH_WRITE);
     ShineView view = shine_view(shz_vec3_init(0, 3, 10), shz_vec3_init(0, 0, 0),
@@ -83,7 +82,8 @@ int main(void)
     view.light_count = 2;
     // KOS owns the scene. Share its store queue cursor so both writers
     // agree on which queue to use next.
-    ShineOutput output = {&pvr_dr_addr, open_list, close_list};
+    ShineWriter queue = shine_writer_sq(&pvr_dr_addr);
+    ShineOutput output = {&queue, open_list, close_list};
 
     bool ok = true;
     uint64_t prev_ms = timer_ms_gettime64();

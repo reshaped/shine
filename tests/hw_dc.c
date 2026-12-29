@@ -5,6 +5,7 @@
 #include <shine/dc_hw.h>
 #include <shine/pvr/header.h>
 #include <shine/pvr/sq.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -12,13 +13,27 @@
 
 static uint8_t align32_buf[131072] __attribute__((aligned(32)));
 
+// shine_hw_host_fire_irq takes IRQ bits first and ERR bits second.
+enum {
+    IRQ_RENDER_END = 1 << 2,
+    IRQ_BLANK = 1 << 3,
+    IRQ_OPAQUE_END = 1 << 7,
+    IRQ_OPAQUE_MOD_END = 1 << 8,
+    IRQ_TRANS_END = 1 << 9,
+    IRQ_TRANS_MOD_END = 1 << 10,
+    IRQ_DMA_END = 1 << 19,
+    IRQ_PUNCH_END = 1 << 21,
+    ERR_PARAM_OVERFLOW = 1 << 2,
+    ERR_OBJECT_OVERFLOW = 1 << 3
+};
+
 // Empty scenes still send each deferred list as its own 64-byte Ch2 job.
 static void fire_blank_lists_done(void)
 {
-    shine_hw_host_fire_irq((1u << 8) | (1u << 19), 0u);  // OM + DMA2
-    shine_hw_host_fire_irq((1u << 9) | (1u << 19), 0u);  // TP + DMA2
-    shine_hw_host_fire_irq((1u << 10) | (1u << 19), 0u); // TM + DMA2
-    shine_hw_host_fire_irq((1u << 21) | (1u << 19), 0u); // PT + DMA2
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_PUNCH_END | IRQ_DMA_END, 0u);
 }
 
 static ShineHwConfig default_vga_cfg(void)
@@ -36,6 +51,45 @@ static ShineHwConfig default_vga_cfg(void)
         .vsync_count = 1,
         .enable_ocram = true,
     };
+}
+
+// Reset the mock and start the driver at 640x480 without list buffers.
+static ShineHwConfig start_vga(void)
+{
+    shine_hw_host_reset_mock();
+    ShineHwConfig cfg = default_vga_cfg();
+    assert(shine_hw_init(&cfg));
+    return cfg;
+}
+
+// PVR register offsets, for the write traces below.
+enum {
+    REG_SOFT_RESET = 0x008,
+    REG_START_RENDER = 0x014,
+    REG_TA_OL_BASE = 0x124,
+    REG_TA_ISP_BASE = 0x128,
+    REG_TA_OL_LIMIT = 0x12c,
+    REG_TA_ISP_LIMIT = 0x130,
+    REG_TA_GLOB_TILE = 0x13c,
+    REG_TA_ALLOC_CTRL = 0x140,
+    REG_TA_LIST_INIT = 0x144,
+    REG_TA_NEXT_OPB_INIT = 0x164
+};
+
+static uint32_t trace_reg[512], trace_val[512], trace_count;
+
+static void take_trace(void)
+{
+    trace_count = shine_hw_host_take_writes(trace_reg, trace_val, 512u);
+    assert(trace_count <= 512u);
+}
+
+static bool trace_has(uint32_t reg)
+{
+    for (uint32_t i = 0; i < trace_count; ++i)
+        if (trace_reg[i] == reg)
+            return true;
+    return false;
 }
 
 // Give the six 8x8 blocks of each 16x16 macroblock consecutive values.
@@ -77,7 +131,7 @@ static void test_yuv420(void)
     assert(!shine_hw_upload_yuv420(offset + 1, src, WIDTH, HEIGHT));
     assert(!shine_hw_upload_yuv420(0x7ffff8u, src, WIDTH, HEIGHT));
 
-    // A video frame can arrive while the HUD lists are still open.
+    // A video frame can arrive while a scene is still open.
     shine_hw_begin_scene();
     uint32_t cursor = shine_hw_host_read_pvr(0x138u);
     assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
@@ -220,6 +274,33 @@ static void test_scanout_offsets_doubled(uint16_t width)
     shine_hw_shutdown();
 }
 
+// Each field reads from its own start address. Its last row must end inside the
+// framebuffer.
+static void test_fields_stay_in_framebuffer(void)
+{
+    const ShineHwConfig vga = start_vga();
+    for (unsigned mode = 0; mode < 48u; ++mode) {
+        ShineHwConfig cfg = vga;
+        cfg.video = mode & 1u ? SHINE_HW_VIDEO_PAL : SHINE_HW_VIDEO_NTSC;
+        cfg.cable = SHINE_HW_CABLE_COMPOSITE;
+        cfg.height = mode & 2u ? 240u : 480u;
+        cfg.anti_alias = mode & 4u;
+        cfg.pal_ext = mode & 8u;
+        cfg.interlace = mode / 16u == 1u;
+        cfg.pseudo_noninterlace = mode / 16u == 2u;
+        assert(shine_hw_reconfigure(&cfg));
+        uint32_t size = shine_hw_host_read_pvr(0x05cu);
+        uint32_t row_words = (size & 0x3ffu) + 1u;
+        uint32_t rows = (size >> 10 & 0x3ffu) + 1u;
+        uint32_t pitch_words = row_words + (size >> 20) - 1u;
+        uint32_t read = 4u * ((rows - 1u) * pitch_words + row_words);
+        uint32_t end = shine_hw_host_read_pvr(0x050u) + 640u * 2u * shine_hw_scanout().height;
+        assert(shine_hw_host_read_pvr(0x050u) + read <= end);
+        assert(shine_hw_host_read_pvr(0x054u) + read <= end);
+    }
+    shine_hw_shutdown();
+}
+
 static void test_discard_scene(void)
 {
     shine_hw_host_reset_mock();
@@ -275,7 +356,6 @@ static void test_init_and_2fb_ring(void)
     const volatile uint32_t *first = shine_hw_scanout().pixels;
     for (unsigned frame = 0; frame < 4u; ++frame) {
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
 
         uint32_t *tp = shine_hw_list_cursor(SHINE_HW_LIST_TRANS_POLY);
         assert(tp != NULL);
@@ -285,15 +365,18 @@ static void test_init_and_2fb_ring(void)
         shine_hw_list_commit(SHINE_HW_LIST_TRANS_POLY, tp + 8);
 
         shine_hw_end_scene();
-        // CORE writes FB and reads TA on one chip; TA bins on the other.
+        take_trace();
+        uint32_t tin = 0, tout = 0, trel = 0;
+        shine_hw_flip(&tin, &tout, &trel);
+        // This picture's render has started. CORE writes FB and reads TA on one
+        // chip; TA bins on the other.
+        take_trace();
+        assert(trace_has(REG_START_RENDER));
         uint32_t core_fb = shine_hw_host_read_pvr(0x060u);
         uint32_t core_isp = shine_hw_host_read_pvr(0x020u);
         uint32_t ta_isp = shine_hw_host_read_pvr(0x128u);
         assert((core_fb & 0x00400000u) == (core_isp & 0x00400000u));
         assert((core_isp & 0x00400000u) != (ta_isp & 0x00400000u));
-
-        uint32_t tin = 0, tout = 0, trel = 0;
-        shine_hw_flip(&tin, &tout, &trel);
         // Each RGB565 framebuffer ends where its chip's half of texture RAM starts.
         uint32_t scanout = shine_hw_host_read_pvr(0x050u);
         uint8_t fb = shine_hw_stats()->display_fb;
@@ -344,7 +427,6 @@ static void test_init_and_2fb_ring(void)
     uint32_t shown0 = shine_hw_stats()->shown;
     for (unsigned i = 0; i < 4u; ++i) {
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
         shine_hw_end_scene();
         shine_hw_flip(NULL, NULL, NULL);
     }
@@ -362,7 +444,6 @@ static void test_init_and_2fb_ring(void)
     shown0 = shine_hw_stats()->shown;
     for (unsigned i = 0; i < 4u; ++i) {
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
         shine_hw_end_scene();
         shine_hw_flip(NULL, NULL, NULL);
     }
@@ -378,7 +459,6 @@ static void test_init_and_2fb_ring(void)
     assert(shine_hw_host_read_pvr(0x06cu) == ((240u - 1u) << 16));
     assert(shine_hw_scanout().height == 240u);
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
     shine_hw_flip(NULL, NULL, NULL);
     assert((shine_hw_host_read_pvr(0x0f4u) & 0x0002ffffu) == 0x00020800u);
@@ -513,7 +593,6 @@ static void test_render_to_texture_and_regs(void)
     uint32_t rtt = shine_hw_vram_alloc(128u * 128u * 2u);
     assert(rtt != UINT32_MAX);
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     assert(shine_hw_render_to_texture(rtt, 128u, 128u, SHINE_HW_TEX_RGB565,
                                       false));
     // Display clip X/Y restored to 639x479 after RTT completes.
@@ -531,26 +610,25 @@ static void test_second_render_waits_for_flip(void)
     assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
 
     // Frame 1: slipped past VBlank #1 before TA finished.
-    shine_hw_host_fire_irq(0x08u, 0u); // VBlank #1 arrives first
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u); // VBlank #1 arrives first
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     uint32_t isp_before = shine_hw_host_read_pvr(0x138u);
     shine_hw_end_scene();
-    // The opaque End-Of-List and the first 64-byte blank list kick at once;
-    // the remaining three blank lists step one Ch2 transfer at a time.
-    assert(shine_hw_host_read_pvr(0x138u) - isp_before == 32u + 64u);
+    // The empty opaque list and the first blank list go at once, 64 bytes each.
+    // The remaining three blank lists step one Ch2 transfer at a time.
+    assert(shine_hw_host_read_pvr(0x138u) - isp_before == 2u * 64u);
     // CORE waits until every open list, including blank lists, terminates.
-    shine_hw_host_fire_irq(0x80u, 0u); // IRQ_OPAQUE_END
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
     assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_host_fire_irq((1u << 8) | (1u << 19), 0u);  // OM + DMA2
-    shine_hw_host_fire_irq((1u << 9) | (1u << 19), 0u);  // TP + DMA2
-    shine_hw_host_fire_irq((1u << 10) | (1u << 19), 0u); // TM + DMA2
-    assert(shine_hw_host_read_pvr(0x138u) - isp_before == 32u + 4u * 64u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
+    assert(shine_hw_host_read_pvr(0x138u) - isp_before == 5u * 64u);
     assert(shine_hw_stats()->core_busy == 0u);
     // TA finishes -> CORE immediately starts into FB1, and the TA moves to
     // the other bank behind it.
-    shine_hw_host_fire_irq((1u << 21) | (1u << 19), 0u); // PT + DMA2
+    shine_hw_host_fire_irq(IRQ_PUNCH_END | IRQ_DMA_END, 0u);
     assert(shine_hw_stats()->ta_busy == 0u);
     assert(shine_hw_stats()->core_busy == 1u);
     assert(shine_hw_stats()->display_fb == 0u);
@@ -561,7 +639,7 @@ static void test_second_render_waits_for_flip(void)
     assert(shine_hw_stats()->active_ta_bank == 1u);
 
     // CORE finishes Frame 1 into FB1 before VBlank #2 -> ready_count == 1.
-    shine_hw_host_fire_irq(0x04u, 0u); // IRQ_RENDER_END_TSP
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     assert(shine_hw_stats()->core_busy == 0u);
     assert(shine_hw_stats()->ready_count == 1u);
     assert(shine_hw_stats()->display_fb == 0u);
@@ -569,64 +647,31 @@ static void test_second_render_waits_for_flip(void)
     // Frame 2 finishes TA before VBlank #2. As in KallistiOS, its render
     // waits for the blank that puts Frame 1 on the screen.
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
-    shine_hw_host_fire_irq(0x80u, 0u); // IRQ_OPAQUE_END
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     fire_blank_lists_done();
     assert(shine_hw_stats()->core_busy == 0u);
     assert(shine_hw_stats()->ready_count == 1u);
     assert(shine_hw_stats()->display_fb == 0u);
 
-    // VBlank #2 shows FB1 and starts Frame 2; VBlank #3 shows FB0.
+    // VBlank #2 shows FB1 and starts Frame 2 into FB0.
     shine_hw_flip(NULL, NULL, NULL);
-    assert(shine_hw_stats()->display_fb == 0u ||
-           shine_hw_stats()->display_fb == 1u);
+    assert(shine_hw_stats()->display_fb == 1u);
 }
 
 static void blank_while_waiting(void *arg)
 {
     (void)arg;
-    shine_hw_host_fire_irq(0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
 }
 
 static void submit_empty_scene(void)
 {
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
-    shine_hw_host_fire_irq(0x80u, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     fire_blank_lists_done();
     assert(shine_hw_stats()->ta_busy == 0u);
-}
-
-// PVR register offsets, for the write traces below.
-enum {
-    REG_SOFT_RESET = 0x008,
-    REG_START_RENDER = 0x014,
-    REG_TA_OL_BASE = 0x124,
-    REG_TA_ISP_BASE = 0x128,
-    REG_TA_OL_LIMIT = 0x12c,
-    REG_TA_ISP_LIMIT = 0x130,
-    REG_TA_GLOB_TILE = 0x13c,
-    REG_TA_ALLOC_CTRL = 0x140,
-    REG_TA_LIST_INIT = 0x144,
-    REG_TA_NEXT_OPB_INIT = 0x164
-};
-
-static uint32_t trace_reg[512], trace_val[512], trace_count;
-
-static void take_trace(void)
-{
-    trace_count = shine_hw_host_take_writes(trace_reg, trace_val, 512u);
-    assert(trace_count <= 512u);
-}
-
-static bool trace_has(uint32_t reg)
-{
-    for (uint32_t i = 0; i < trace_count; ++i)
-        if (trace_reg[i] == reg)
-            return true;
-    return false;
 }
 
 // A direct write may reach the TA before the first list commit.
@@ -718,7 +763,7 @@ static void test_kos_start_and_ta_switch(void)
     // Its render waits for the blank that shows it, and the caller for the
     // TA.
     now += 450;
-    shine_hw_host_fire_irq(0x04u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     assert(st->core_busy == 0u && st->ready_count == 1u);
     assert(st->render_time == 450 && !st->shown_render_time);
     assert(now - ~st->render_start_tcnt == st->render_time);
@@ -745,7 +790,7 @@ static void test_kos_start_and_ta_switch(void)
     submit_empty_scene();
     assert(st->active_ta_bank == 0u);
     now += 870;
-    shine_hw_host_fire_irq(0x04u | 0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END | IRQ_BLANK, 0u);
     assert(st->shown == 2u);
     ShineHwFlip second = shine_hw_last_flip();
     assert(second.submitted == 3 && second.displayed == first.submitted);
@@ -758,16 +803,15 @@ static void test_kos_start_and_ta_switch(void)
     // The caller arms its bank again, with the reset an overflow calls for,
     // once CORE is idle.
     now += 260;
-    shine_hw_host_fire_irq(0x04u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     assert(st->render_time == 260 && st->shown_render_time == 870);
     assert(shine_hw_last_flip().render == 870);
-    shine_hw_host_fire_irq(0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     assert(shine_hw_last_flip().render == 260 && st->shown_render_time == 260);
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_host_fire_irq(0u, 0x08u);
+    shine_hw_host_fire_irq(0u, ERR_OBJECT_OVERFLOW);
     shine_hw_end_scene();
-    shine_hw_host_fire_irq(0x80u, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     fire_blank_lists_done();
     assert(st->ol_overflows == 1u);
     assert(st->core_busy == 0u);
@@ -784,22 +828,9 @@ static void test_kos_start_and_ta_switch(void)
     assert(st->core_busy == 1u);
     assert(st->active_ta_bank == 0u);
     assert(st->render_timeouts == 0u);
-    shine_hw_host_fire_irq(0x04u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     shine_hw_host_set_auto_progress(true);
 }
-
-// shine_hw_host_fire_irq takes IRQ bits first and ERR bits second.
-enum {
-    IRQ_RENDER_END = 1 << 2,
-    IRQ_BLANK = 1 << 3,
-    IRQ_OPAQUE_END = 1 << 7,
-    IRQ_OPAQUE_MOD_END = 1 << 8,
-    IRQ_TRANS_END = 1 << 9,
-    IRQ_TRANS_MOD_END = 1 << 10,
-    IRQ_DMA_END = 1 << 19,
-    IRQ_PUNCH_END = 1 << 21,
-    ERR_PARAM_OVERFLOW = 1 << 2
-};
 
 // Each upload must set the base and size, even for the same film.
 // The mock alternates which finishes first, channel 2 or the YUV converter.
@@ -873,7 +904,6 @@ static void test_render_end_callback(void)
     // One interrupt reports a render's end, a blank and the next scene's last list.
     shine_hw_acquire_next_ta();
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
     shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
@@ -954,7 +984,6 @@ static void test_channel_already_running(void)
     const uint32_t sizes[SHINE_HW_LIST_COUNT] = {0u, 32u, 64u, 96u, 128u};
     assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), sizes));
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     for (unsigned i = 1; i < SHINE_HW_LIST_COUNT; ++i) {
         ShineHwList list = (ShineHwList)i;
         uint32_t *base = shine_hw_list_cursor(list);
@@ -1070,7 +1099,6 @@ static void test_texture_bursts(void)
 
     // An open scene or a pending list blocks texture bursts.
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     assert(upload_and_verify(offset) == 0u);
     shine_hw_end_scene();
     assert(upload_and_verify(offset) == 0u);
@@ -1082,7 +1110,6 @@ static void test_texture_bursts(void)
 
     // After an overflow the TA needs a reset even when every list has finished.
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_host_fire_irq(0u, ERR_PARAM_OVERFLOW);
     shine_hw_end_scene();
     shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
@@ -1108,7 +1135,6 @@ static void test_yuv_after_overflow(void)
     uint32_t target = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
     for (unsigned reset = 0; reset < 3u; ++reset) {
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
         fill_yuv_blocks(src, WIDTH, HEIGHT, 1);
         assert(shine_hw_upload_yuv420(offset, src, WIDTH, HEIGHT));
         shine_hw_host_fire_irq(0u, ERR_PARAM_OVERFLOW);
@@ -1190,6 +1216,8 @@ static void test_busy_input(void)
     assert(!shine_hw_discard_scene());
     shine_hw_close_opaque();
     shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+    shine_hw_begin_scene();
     assert(!shine_hw_render_to_texture(texture, 32u, 32u, SHINE_HW_TEX_RGB565, false));
     assert(shine_hw_scene_open() && !shine_hw_stats()->ta_busy);
     assert(!shine_hw_dma_faulted());
@@ -1227,7 +1255,6 @@ static void test_stuck_channel(bool yuv)
     } else {
         shine_hw_set_wait_callback(blank_while_waiting, NULL);
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
         shine_hw_end_scene();
         shine_hw_acquire_next_ta();
     }
@@ -1248,7 +1275,7 @@ static void test_stuck_channel(bool yuv)
     shine_hw_shutdown();
     assert(!shine_hw_dma_faulted());
     assert(shine_hw_init(&cfg));
-    gap = shine_hw_vram_alloc(4096u);
+    gap = shine_hw_vram_alloc(UPLOAD_BYTES);
     texture = shine_hw_vram_alloc(WIDTH * HEIGHT * 2u);
     assert(upload_and_verify(gap) == UPLOAD_BURST_BYTES);
     assert(shine_hw_vram_free(gap));
@@ -1269,7 +1296,6 @@ static void test_late_end(void)
     shine_hw_host_set_dma_stuck(true);
     shine_hw_set_wait_callback(blank_while_waiting, NULL);
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
     shine_hw_acquire_next_ta();
     assert(shine_hw_dma_faulted());
@@ -1387,11 +1413,31 @@ static void test_palette_size(void)
     assert(!memcmp(packed, stored, sizeof packed));
 }
 
+// Timer 0 belongs to the program, which can leave it in any of these states.
+typedef enum {
+    TIMER_FREE,    // runs down through all 32 bits at 781.25 kHz
+    TIMER_RELOADS, // KallistiOS's scheduler reloads it every 10 ms at 12.47 MHz
+    TIMER_STOPPED,
+    TIMER_COUNT
+} Timer;
+
+// The count at a time in microseconds.
+static uint32_t timer_count(Timer timer, uint32_t time)
+{
+    enum { RELOAD = 124687 };
+    if (timer == TIMER_FREE)
+        return UINT32_MAX - (uint32_t)(time * 781250ull / 1000000u);
+    if (timer == TIMER_RELOADS)
+        return RELOAD - (uint32_t)(time * 12468720ull / 1000000u % (RELOAD + 1));
+    return UINT32_MAX;
+}
+
 // The clock counts microseconds. It schedules the list interrupts TA_TIME
 // after it first sees ta_busy. NEVER means no event is scheduled.
 #define NEVER UINT32_MAX
 enum { CLOCK_STEP = 10, BLANK_TIME = 16683, TA_TIME = 800 };
 typedef struct {
+    Timer timer;
     uint32_t now;
     uint32_t next_blank;
     uint32_t lists_end;
@@ -1406,6 +1452,7 @@ static void advance_clock(void *arg)
     if (st->ta_busy && c->lists_end == NEVER)
         c->lists_end = c->now + TA_TIME;
     c->now += CLOCK_STEP;
+    shine_hw_host_set_timer(timer_count(c->timer, c->now));
     if (c->now >= c->lists_end) {
         c->lists_end = NEVER;
         shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
@@ -1437,16 +1484,17 @@ typedef struct {
 
 // Submit two pictures per update without calling shine_hw_flip. Times are
 // in microseconds. Count blanks and pictures shown after the warmup.
-static Pace run_loop(ShineHwConfig cfg, uint32_t update, uint32_t draw,
-                     uint32_t render)
+static Pace run_loop(ShineHwConfig cfg, Timer timer, uint32_t update,
+                     uint32_t draw, uint32_t render)
 {
     enum { PICTURES = 300, WARMUP_PICTURES = 60 };
     shine_hw_host_reset_mock();
     shine_hw_host_set_auto_progress(false);
     assert(shine_hw_init(&cfg));
     const volatile ShineHwStats *st = shine_hw_stats();
-    Clock clock = {.next_blank = BLANK_TIME, .lists_end = NEVER,
+    Clock clock = {.timer = timer, .next_blank = BLANK_TIME, .lists_end = NEVER,
                    .render_end = NEVER, .render_time = render};
+    shine_hw_host_set_timer(timer_count(timer, 0u));
     shine_hw_set_wait_callback(advance_clock, &clock);
     Pace start = {0u, 0u};
     for (unsigned ended = 0; ended < PICTURES; ++ended) {
@@ -1457,7 +1505,6 @@ static Pace run_loop(ShineHwConfig cfg, uint32_t update, uint32_t draw,
         shine_hw_acquire_next_ta();
         assert(st->shown + 1u >= ended); // At most one picture may be pending.
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
         run_clock(&clock, draw);
         shine_hw_end_scene();
     }
@@ -1470,7 +1517,7 @@ static Pace run_loop(ShineHwConfig cfg, uint32_t update, uint32_t draw,
 
 static bool shows_at_every_blank(uint32_t update, uint32_t draw, uint32_t render)
 {
-    Pace pace = run_loop(default_vga_cfg(), update, draw, render);
+    Pace pace = run_loop(default_vga_cfg(), TIMER_FREE, update, draw, render);
     return pace.pictures == pace.blanks;
 }
 
@@ -1495,24 +1542,106 @@ static void test_loop_without_flip(void)
     // blank on VGA. Interlaced scanout can switch only on field zero.
     ShineHwConfig cfg = default_vga_cfg();
     cfg.vsync_count = 2u;
-    Pace pace = run_loop(cfg, 2000u, 6000u, 9000u);
+    Pace pace = run_loop(cfg, TIMER_FREE, 2000u, 6000u, 9000u);
     assert(pace.pictures == pace.blanks);
     cfg.video = SHINE_HW_VIDEO_NTSC;
     cfg.cable = SHINE_HW_CABLE_COMPOSITE;
     cfg.interlace = true;
-    pace = run_loop(cfg, 2000u, 6000u, 9000u);
+    pace = run_loop(cfg, TIMER_FREE, 2000u, 6000u, 9000u);
     assert(2u * pace.pictures == pace.blanks);
+}
 
-    shine_hw_host_reset_mock();
+static void test_waits_ignore_timer(void)
+{
+    for (Timer timer = 0; timer < TIMER_COUNT; ++timer) {
+        Pace pace = run_loop(default_vga_cfg(), timer, 2000u, 6000u, 9000u);
+        assert(pace.pictures == pace.blanks);
+    }
+}
+
+static void end_lists_while_waiting(void *arg)
+{
+    (void)arg;
+    if (shine_hw_stats()->ta_busy) {
+        shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+        fire_blank_lists_done();
+    }
+}
+
+// No blank arrives here, so each call must give up by itself.
+static void test_waits_end_without_blanks(void)
+{
+    ShineHwConfig cfg = start_vga();
     shine_hw_host_set_auto_progress(false);
-    assert(shine_hw_init(&cfg));
+    const volatile ShineHwStats *st = shine_hw_stats();
+    shine_hw_wait_vsync();
+    shine_hw_flip(NULL, NULL, NULL); // no scene
+
+    // The lists never end.
+    shine_hw_begin_scene();
+    shine_hw_end_scene();
+    shine_hw_acquire_next_ta();
+    assert(st->ta_timeouts == 1u);
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(st->ta_timeouts == 2u && !st->render_timeouts);
+
+    // The render never ends.
     submit_empty_scene();
-    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
-    assert(shine_hw_stats()->ready_count == 1u);
-    shine_hw_host_fire_irq(IRQ_BLANK, 0u); // field one
-    assert(shine_hw_stats()->shown == 0u);
-    shine_hw_host_fire_irq(IRQ_BLANK, 0u); // field zero
-    assert(shine_hw_stats()->shown == 1u);
+    assert(!shine_hw_reconfigure(&cfg));
+    shine_hw_flip(NULL, NULL, NULL);
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(st->core_busy && !st->render_timeouts);
+    assert(shine_hw_discard_scene());
+    assert(st->render_timeouts == 1u);
+    submit_empty_scene();
+    shine_hw_acquire_next_ta(); // The TA waits for this render to give back its bank.
+    assert(st->render_timeouts == 2u);
+    shine_hw_shutdown();
+
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    shine_hw_set_wait_callback(end_lists_while_waiting, NULL);
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(st->render_timeouts == 1u && !st->ta_timeouts);
+    assert(!st->blanks);
+    shine_hw_shutdown();
+}
+
+// Blanks arrive this many polls apart. A wait gives up after a million polls
+// without one.
+enum { POLLS_PER_BLANK = 600000 };
+
+// The lists end at the fourth blank and the render at the eighth.
+static void blank_rarely(void *arg)
+{
+    uint32_t *polls = arg;
+    if (++*polls % POLLS_PER_BLANK)
+        return;
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
+    if (*polls == 4u * POLLS_PER_BLANK) {
+        shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+        fire_blank_lists_done();
+    } else if (*polls == 8u * POLLS_PER_BLANK) {
+        shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    }
+}
+
+// While blanks arrive, only their number ends a wait.
+static void test_waits_outlast_many_polls(void)
+{
+    ShineHwConfig cfg = start_vga();
+    shine_hw_host_set_auto_progress(false);
+    uint32_t polls = 0u;
+    shine_hw_set_wait_callback(blank_rarely, &polls);
+    shine_hw_begin_scene();
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    submit_empty_scene();
+    polls = 4u * POLLS_PER_BLANK;
+    assert(shine_hw_reconfigure(&cfg));
+    assert(polls == 8u * POLLS_PER_BLANK);
     shine_hw_shutdown();
 }
 
@@ -1531,10 +1660,10 @@ static void test_hung_render_recovery(void)
     submit_empty_scene();
     shine_hw_acquire_next_ta();
     for (unsigned n = 0; n < 10u; ++n)
-        shine_hw_host_fire_irq(0x08u, 0u);
+        shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     assert(st->core_busy == 1u && st->render_timeouts == 0u);
-    shine_hw_host_fire_irq(0x04u, 0u);
-    shine_hw_host_fire_irq(0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     assert(st->shown == 1u);
 
     // Hang a render with a second scene queued; VBlank #11 resets CORE only
@@ -1544,10 +1673,10 @@ static void test_hung_render_recovery(void)
     assert(st->core_busy == 1u && st->active_ta_bank == 0u);
     submit_empty_scene();
     for (unsigned n = 0; n < 10u; ++n)
-        shine_hw_host_fire_irq(0x08u, 0u);
+        shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     assert(st->render_timeouts == 0u);
     take_trace();
-    shine_hw_host_fire_irq(0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     assert(st->render_timeouts == 1u);
     assert(st->core_busy == 1u);
     assert(st->active_ta_bank == 0u); // Held until recovery frame re-phases.
@@ -1559,8 +1688,8 @@ static void test_hung_render_recovery(void)
     }
 
     // Recovery frame finishes and flips display_fb; acquire re-arms same bank.
-    shine_hw_host_fire_irq(0x04u, 0u);
-    shine_hw_host_fire_irq(0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     assert(st->shown == 2u);
     shine_hw_acquire_next_ta();
     assert(st->active_ta_bank == 0u);
@@ -1576,19 +1705,66 @@ static void test_hung_render_recovery(void)
     assert((core_fb & 0x00400000u) == (core_isp & 0x00400000u));
     assert((core_isp & 0x00400000u) != (ta_isp & 0x00400000u));
     shine_hw_acquire_next_ta();
-    shine_hw_host_fire_irq(0x04u | 0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END | IRQ_BLANK, 0u);
 
     shine_hw_host_set_auto_progress(true);
     uint32_t shown = st->shown;
     for (unsigned n = 0; n < 12u; ++n) {
         shine_hw_begin_scene();
-        shine_hw_mark_opaque_written();
         shine_hw_end_scene();
         shine_hw_acquire_next_ta();
         shine_hw_flip(NULL, NULL, NULL);
     }
     assert(st->render_timeouts == 1u && st->ta_timeouts == 0u);
     assert(st->shown >= shown + 10u);
+}
+
+static void end_render_after_ta_timeout(void *arg)
+{
+    (void)arg;
+    if (shine_hw_stats()->ta_timeouts && shine_hw_stats()->core_busy) {
+        take_trace();
+        assert(!trace_has(REG_SOFT_RESET));
+        shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    }
+}
+
+// The second scene's lists never end while CORE renders the first. The TA reset
+// must wait for that render.
+static void test_ta_timeout_spares_render(void)
+{
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    const volatile ShineHwStats *st = shine_hw_stats();
+    submit_empty_scene();
+    shine_hw_acquire_next_ta();
+    shine_hw_begin_scene();
+    shine_hw_end_scene();
+    assert(st->core_busy);
+    take_trace();
+    shine_hw_set_wait_callback(end_render_after_ta_timeout, NULL);
+    shine_hw_acquire_next_ta();
+    take_trace();
+    assert(trace_has(REG_SOFT_RESET) && trace_has(REG_TA_LIST_INIT));
+    assert(st->ta_timeouts == 1u && !st->render_timeouts && st->ready_count == 1u);
+    shine_hw_shutdown();
+}
+
+// Without blanks the finished picture never leaves the queue. The next scene
+// takes its framebuffer, so the queue must read empty.
+static void test_recovery_empties_ready_queue(void)
+{
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    const volatile ShineHwStats *st = shine_hw_stats();
+    submit_empty_scene();
+    shine_hw_acquire_next_ta();
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    submit_empty_scene();
+    assert(st->ready_count == 1u && !st->core_busy);
+    shine_hw_acquire_next_ta();
+    assert(!st->ready_count);
+    shine_hw_shutdown();
 }
 
 static void check_region_order(unsigned width, unsigned height, bool by_columns,
@@ -1640,7 +1816,7 @@ static void test_region_order(void)
     } cases[] = {
         {vga, 20, 15, 0x400, false},
         {ntsc, 20, 15, 0x401, true},
-        {pal, 20, 17, 0x387, true},
+        {pal, 20, 15, 0x387, true},
         {aa, 40, 15, 0x401, true},
         {interlaced, 20, 15, 0x401, true},
         {half, 20, 15, 0x800, true},
@@ -1656,12 +1832,13 @@ static void test_region_order(void)
         uint32_t previous = UINT32_MAX;
         for (unsigned n = 0; n < 2; ++n) {
             shine_hw_begin_scene();
-            shine_hw_mark_opaque_written();
             shine_hw_end_scene();
             shine_hw_flip(NULL, NULL, NULL);
             uint32_t current = shine_hw_host_read_pvr(0x02cu);
             assert(current != previous);
             previous = current;
+            assert(shine_hw_host_read_pvr(REG_TA_GLOB_TILE) ==
+                   ((cases[i].height - 1u) << 16 | (cases[i].width - 1u)));
             check_region_order(cases[i].width, cases[i].height, cases[i].columns, NULL);
         }
     }
@@ -1688,7 +1865,6 @@ static void test_trans_mod_tile_culling(bool filtered)
     rows[14] = (1u << 19);
 
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     uint32_t *om = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
     memset(om, 0, 96u);
     om[0] = 0x81000040u;
@@ -1703,23 +1879,22 @@ static void test_trans_mod_tile_culling(bool filtered)
     assert(st->list_bytes[SHINE_HW_LIST_TRANS_MOD] == 96u);
 
     // Finish OP + OM + blank TP + shared TM (header, body with OM EOL) + blank PT.
-    shine_hw_host_fire_irq(0x80u, 0u);                   // OP
-    shine_hw_host_fire_irq((1u << 8) | (1u << 19), 0u);  // OM + DMA2
-    shine_hw_host_fire_irq((1u << 9) | (1u << 19), 0u);  // TP + DMA2
-    shine_hw_host_fire_irq(1u << 19, 0u);                // TM hdr DMA2
-    shine_hw_host_fire_irq((1u << 10) | (1u << 19), 0u); // TM body with OM EOL
-    shine_hw_host_fire_irq((1u << 21) | (1u << 19), 0u); // PT + DMA2 -> CORE start
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_PUNCH_END | IRQ_DMA_END, 0u);
     assert(st->core_busy == 1u);
 
     uint32_t region_base = shine_hw_host_read_pvr(0x02cu);
     check_region_order(20u, 15u, filtered, rows);
-    shine_hw_host_fire_irq(0x04u | 0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END | IRQ_BLANK, 0u);
     shine_hw_acquire_next_ta();
 
     // Scene 2: zero active TM tiles -> skips TM volume DMA (sends 64B blank TM).
     uint32_t zero_rows[15] = {0};
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     om = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
     memset(om, 0, 96u);
     om[0] = 0x81000040u;
@@ -1732,18 +1907,17 @@ static void test_trans_mod_tile_culling(bool filtered)
     assert(st->skipped_tm_tiles == 300u);
     assert(st->saved_tm_bytes == 96u);
     assert(st->list_bytes[SHINE_HW_LIST_TRANS_MOD] == 0u);
-    shine_hw_host_fire_irq(0x80u, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     fire_blank_lists_done(); // One blank TM job.
     assert(st->core_busy == 1u);
     assert(shine_hw_host_read_pvr(0x02cu) != region_base);
     check_region_order(20u, 15u, filtered, zero_rows);
-    shine_hw_host_fire_irq(0x04u | 0x08u, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END | IRQ_BLANK, 0u);
     shine_hw_acquire_next_ta();
 
     // The first bank must restore all 300 pointers without a new mask.
     shine_hw_host_set_auto_progress(true);
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
     assert(st->skipped_tm_tiles == 0u && st->saved_tm_bytes == 0u);
     shine_hw_flip(NULL, NULL, NULL);
@@ -1752,7 +1926,6 @@ static void test_trans_mod_tile_culling(bool filtered)
 
     // Rendering to a texture must restore the second bank and the display scaler.
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     assert(shine_hw_render_to_texture(TEXTURE_BASE, 128u, 128u,
                                       SHINE_HW_TEX_RGB565, false));
     assert(shine_hw_host_read_pvr(0x02cu) != region_base);
@@ -1762,16 +1935,6 @@ static void test_trans_mod_tile_culling(bool filtered)
 
 static void test_midframe_close_opaque_and_dma_chain(void)
 {
-    enum {
-        TEST_IRQ_RENDER_DONE = 1u << 2,
-        TEST_IRQ_OPAQUE_DONE = 1u << 7,
-        TEST_IRQ_OM_DONE     = 1u << 8,
-        TEST_IRQ_TP_DONE     = 1u << 9,
-        TEST_IRQ_TM_DONE     = 1u << 10,
-        TEST_IRQ_DMA2_DONE   = 1u << 19,
-        TEST_IRQ_PT_DONE     = 1u << 21
-    };
-
     shine_hw_host_reset_mock();
     ShineHwConfig cfg = default_vga_cfg();
     assert(shine_hw_init(&cfg));
@@ -1780,7 +1943,6 @@ static void test_midframe_close_opaque_and_dma_chain(void)
     assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
 
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
 
     for (unsigned list = SHINE_HW_LIST_OPAQUE_MOD;
          list < SHINE_HW_LIST_COUNT; ++list) {
@@ -1796,7 +1958,7 @@ static void test_midframe_close_opaque_and_dma_chain(void)
     // TA must remain busy and CORE must stay idle until deferred lists drain.
     shine_hw_close_opaque();
     assert(shine_hw_stats()->ta_busy == 1u);
-    shine_hw_host_fire_irq(TEST_IRQ_OPAQUE_DONE, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
     assert(shine_hw_stats()->core_busy == 0u);
 
@@ -1806,20 +1968,20 @@ static void test_midframe_close_opaque_and_dma_chain(void)
 
     // Step Ch2 DMA across OM, TP, TM, and PT.
     // TA stays busy until dma_busy clears, even after all list-end IRQs arrive.
-    shine_hw_host_fire_irq(TEST_IRQ_DMA2_DONE | TEST_IRQ_OM_DONE, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END | IRQ_OPAQUE_MOD_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
-    shine_hw_host_fire_irq(TEST_IRQ_DMA2_DONE | TEST_IRQ_TP_DONE, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END | IRQ_TRANS_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
-    shine_hw_host_fire_irq(TEST_IRQ_DMA2_DONE | TEST_IRQ_TM_DONE | TEST_IRQ_PT_DONE, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END | IRQ_TRANS_MOD_END | IRQ_PUNCH_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
     assert(shine_hw_stats()->core_busy == 0u);
 
     // Final Ch2 DMA completion seals the scene and kicks CORE immediately.
-    shine_hw_host_fire_irq(TEST_IRQ_DMA2_DONE, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
     assert(shine_hw_stats()->ta_busy == 0u);
     assert(shine_hw_stats()->core_busy == 1u);
 
-    shine_hw_host_fire_irq(TEST_IRQ_RENDER_DONE, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     assert(shine_hw_stats()->core_busy == 0u);
 }
 
@@ -1847,7 +2009,6 @@ static void test_acquire_next_ta_without_flip_and_with_rtt(void)
         for (unsigned w = 0; w < 8u; ++w)
             tp[w] = 0x82000000u + w;
         shine_hw_list_commit(SHINE_HW_LIST_TRANS_POLY, tp + 8);
-        shine_hw_mark_opaque_written();
         shine_hw_end_scene();
         shine_hw_acquire_next_ta();
     }
@@ -1858,12 +2019,12 @@ static void test_acquire_next_ta_without_flip_and_with_rtt(void)
     assert(rtt != UINT32_MAX);
 
     uint32_t shown0 = shine_hw_stats()->shown;
-    shine_hw_mark_opaque_written();
+    shine_hw_begin_scene();
     shine_hw_end_scene();
     shine_hw_acquire_next_ta();
 
     assert(shine_hw_direct_opaque());
-    shine_hw_mark_opaque_written();
+    shine_hw_begin_scene();
     assert(shine_hw_render_to_texture(rtt, 64u, 64u, SHINE_HW_TEX_RGB565, false));
 
     shine_hw_flip(NULL, NULL, NULL);
@@ -1875,7 +2036,7 @@ static void test_acquire_next_ta_without_flip_and_with_rtt(void)
     shine_hw_set_vsync_count(2u);
     shine_hw_flip(NULL, NULL, NULL); // Drain any ready frame first
     uint32_t shown_base = shine_hw_stats()->shown;
-    shine_hw_mark_opaque_written();
+    shine_hw_begin_scene();
     shine_hw_end_scene();
     shine_hw_acquire_next_ta();
     for (unsigned i = 0; i < SHINE_HW_LIST_COUNT; ++i) {
@@ -1896,9 +2057,8 @@ static void test_unshared_modifier_tail(void)
     const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 8192u, 8192u, 64u, 4096u};
     assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
 
-    // The last 96 bytes belong only to the skater. TRANS_MOD must send
+    // Only opaque receivers take the last 96 bytes. TRANS_MOD must send
     // its own EOL after the shared prefix.
     uint32_t *om = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
     memset(om, 0, 192u);
@@ -1908,15 +2068,16 @@ static void test_unshared_modifier_tail(void)
     assert(shine_hw_share_trans_mod(om, 96u));
     shine_hw_end_scene();
     assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_TRANS_MOD] == 96u);
-    shine_hw_host_fire_irq(0x80u, 0u);
-    shine_hw_host_fire_irq((1u << 8) | (1u << 19), 0u);
-    shine_hw_host_fire_irq((1u << 9) | (1u << 19), 0u);
-    shine_hw_host_fire_irq(1u << 19, 0u);
-    shine_hw_host_fire_irq(1u << 19, 0u);
-    shine_hw_host_fire_irq((1u << 10) | (1u << 19), 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
     assert(!shine_hw_stats()->core_busy);
-    shine_hw_host_fire_irq((1u << 21) | (1u << 19), 0u);
+    shine_hw_host_fire_irq(IRQ_PUNCH_END | IRQ_DMA_END, 0u);
     assert(shine_hw_stats()->core_busy && !shine_hw_stats()->list_faults);
+    assert(shine_hw_stats()->dma_jobs == 6u);
 }
 
 static void test_zero_copy_shared_trans_mod_dma(void)
@@ -1925,12 +2086,11 @@ static void test_zero_copy_shared_trans_mod_dma(void)
     ShineHwConfig cfg = default_vga_cfg();
     assert(shine_hw_init(&cfg));
 
-    // Tiny 64B TM buffer shares 384B of OM volumes with zero duplication!
+    // 288 shared bytes need only 64 bytes of TM buffer, for a header and an EOL.
     const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 8192u, 8192u, 64u, 4096u};
     assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
 
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
 
     uint32_t *om0 = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
     assert(om0 != NULL);
@@ -1950,7 +2110,7 @@ static void test_zero_copy_shared_trans_mod_dma(void)
     shine_hw_list_commit(SHINE_HW_LIST_OPAQUE_MOD, om1 + 24);
     assert(shine_hw_share_trans_mod(om1, 96u));
 
-    // Unpaired opaque-only skater shadow gap: 96B.
+    // Unpaired opaque-only gap: 96B.
     uint32_t *om_gap = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
     memset(om_gap, 0, 96u);
     om_gap[0] = 0x81000040u;
@@ -1986,52 +2146,31 @@ static void test_zero_copy_shared_trans_mod_dma(void)
     assert(shine_hw_shared_trans_mod_bytes() == 0u);
 }
 
-static void vblank_only_wait(void *arg)
+static void test_vram_alloc_too_large(void)
 {
-    (void)arg;
-    shine_hw_host_fire_irq(1u << 3, 0u); // IRQ_VBLANK_IN only
-}
-
-static void test_driver_hardening(void)
-{
-    enum {
-        IRQ_RENDER = 1u << 2,
-        IRQ_OP     = 1u << 7,
-        IRQ_OM     = 1u << 8,
-        IRQ_TP     = 1u << 9,
-        IRQ_TM     = 1u << 10,
-        IRQ_DMA2   = 1u << 19,
-        IRQ_PT     = 1u << 21
-    };
-
-    shine_hw_host_reset_mock();
-    ShineHwConfig cfg = default_vga_cfg();
-    assert(shine_hw_init(&cfg));
-
-    // VRAM-03: oversized alloc wraps to 0 without guard; must fail cleanly.
+    start_vga();
+    // Rounding this size up to 32 bytes wraps to zero.
     assert(shine_hw_vram_alloc(0xfffffff0u) == UINT32_MAX);
     uint32_t free_b = 0, largest = 0;
     shine_hw_vram_stats(&free_b, &largest, NULL);
     assert(free_b == (SHINE_HW_TEXTURE_BYTES) && largest == free_b);
+}
 
-    // VRAM-03: wrapping list_bytes fails without clobbering active buffers.
-    const uint32_t ok_caps[SHINE_HW_LIST_COUNT] = {0u, 0u, 4096u, 0u, 0u};
-    assert(shine_hw_set_list_buffers(align32_buf, 4096u + 32u, ok_caps));
-    const uint32_t bad_caps[SHINE_HW_LIST_COUNT] = {0u, 0u, 0xffffffe0u, 0u, 0u};
-    assert(!shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), bad_caps));
-    assert(shine_hw_list_room(SHINE_HW_LIST_TRANS_POLY,
-                              shine_hw_list_cursor(SHINE_HW_LIST_TRANS_POLY)) == 4096u);
-
-    // VRAM-06: invalid move leaves destination untouched; long overlap matches memmove.
+static void test_vram_move(void)
+{
+    start_vga();
     uint8_t src_data[5000], dst_check[5000], ref[5000];
     for (size_t i = 0; i < sizeof(src_data); ++i)
         src_data[i] = (uint8_t)(i * 37u + 11u);
     uint32_t base = TEXTURE_BASE;
     shine_hw_vram_write(base, src_data, (uint32_t)sizeof(src_data));
+
+    // A source that runs past the end of VRAM leaves the destination alone.
     shine_hw_vram_move(base, 0x00800000u - 16u, 64u);
     shine_hw_vram_read(dst_check, base, (uint32_t)sizeof(dst_check));
     assert(memcmp(dst_check, src_data, sizeof(src_data)) == 0);
 
+    // Overlapping spans move as memmove does, in either direction.
     memcpy(ref, src_data, sizeof(ref));
     memmove(ref + 128u, ref, 3000u);
     shine_hw_vram_move(base + 128u, base, 3000u);
@@ -2042,30 +2181,217 @@ static void test_driver_hardening(void)
     shine_hw_vram_move(base, base + 128u, 3000u);
     shine_hw_vram_read(dst_check, base, (uint32_t)sizeof(dst_check));
     assert(memcmp(dst_check, ref, sizeof(ref)) == 0);
+}
 
-    // RTT-05: bounds and rejection checks before CORE starts; boundary fit works.
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(0x00800000u - 64u * 64u * 2u + 32u,
-                                       64u, 64u, SHINE_HW_TEX_RGB565, false));
-    assert(shine_hw_render_to_texture(0x00800000u - 64u * 64u * 2u,
-                                      64u, 64u, SHINE_HW_TEX_RGB565, false));
+// The first texture in a small-VQ page has the page's own offset. Freeing it
+// with vram_free would free the other textures too.
+static void test_vram_free_refuses_small_vq(void)
+{
+    start_vga();
+    uint32_t vq0 = shine_hw_vram_alloc_small_vq(16u, false);
+    assert(vq0 != UINT32_MAX);
+    assert(!shine_hw_vram_free(vq0));
+    uint32_t vq1 = shine_hw_vram_alloc_small_vq(16u, false);
+    assert(vq1 != UINT32_MAX && vq1 != vq0);
+    assert(shine_hw_vram_free_small_vq(vq0, 16u, false));
+    assert(shine_hw_vram_free_small_vq(vq1, 16u, false));
+}
 
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_reject_scene();
-    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
-                                       SHINE_HW_TEX_RGB565, false));
+// A page cut from the middle of a free block needs two of the 2,048 blocks.
+// With only one left, the request fails and the free block stays whole.
+static void test_small_vq_page_needs_two_blocks(void)
+{
+    start_vga();
+    uint32_t last = 0u;
+    for (unsigned i = 0; i < 2046u; ++i)
+        last = shine_hw_vram_alloc(32u);
+    assert((last + 32u) % 2048u != 0u);
+    assert(shine_hw_vram_alloc_small_vq(16u, false) == UINT32_MAX);
+    uint32_t free_bytes = 0, largest = 0;
+    shine_hw_vram_stats(&free_bytes, &largest, NULL);
+    assert(free_bytes == 0x00800000u - (last + 32u) && largest == free_bytes);
 
-    // SCENE-04 & DMA-01: with auto progress off, submitted buffers stay owned.
+    assert(shine_hw_vram_free(last));
+    assert(shine_hw_vram_alloc_small_vq(16u, false) != UINT32_MAX);
+}
+
+// Without a callback the caller can't learn where a block went, so none move.
+static void test_compact_needs_callback(void)
+{
+    start_vga();
+    uint32_t b0 = shine_hw_vram_alloc(128u);
+    uint32_t b1 = shine_hw_vram_alloc(128u);
+    assert(shine_hw_vram_free(b0));
+    shine_hw_vram_compact(NULL, NULL);
+    assert(shine_hw_vram_free(b1));
+}
+
+static bool s_compact_alloc_failed;
+
+static void compact_cb_check(uint32_t old_off, uint32_t new_off, void *user)
+{
+    (void)old_off;
+    (void)new_off;
+    (void)user;
+    if (shine_hw_vram_alloc(64u) == UINT32_MAX)
+        s_compact_alloc_failed = true;
+}
+
+static void test_no_alloc_while_compacting(void)
+{
+    start_vga();
+    uint32_t b0 = shine_hw_vram_alloc(128u);
+    shine_hw_vram_alloc(128u); // moves down once b0 is free
+    assert(shine_hw_vram_free(b0));
+    shine_hw_vram_compact(compact_cb_check, NULL);
+    assert(s_compact_alloc_failed);
+}
+
+typedef struct {
+    uint32_t from[3], to[3];
+    unsigned count;
+} MoveLog;
+
+static void log_move(uint32_t from, uint32_t to, void *arg)
+{
+    MoveLog *log = arg;
+    assert(log->count < 3u);
+    log->from[log->count] = from;
+    log->to[log->count++] = to;
+}
+
+static void write_tag(uint32_t offset, uint32_t tag)
+{
+    shine_hw_vram_write(offset, &tag, sizeof(tag));
+}
+
+static uint32_t read_tag(uint32_t offset)
+{
+    uint32_t tag;
+    shine_hw_vram_read(&tag, offset, sizeof(tag));
+    return tag;
+}
+
+// A small-VQ page keeps its offset, so the memory on each side of it closes up
+// on its own.
+static void test_compact_around_small_vq_page(void)
+{
+    enum { A_BYTES = 480, B_BYTES = 4096, C_BYTES = 2048 };
+    start_vga();
+    // The arena starts on a multiple of 256 bytes, so a never ends on one. The
+    // page's 2 KiB alignment then leaves a second gap between them.
+    uint32_t low_gap = shine_hw_vram_alloc(1024u);
+    uint32_t a = shine_hw_vram_alloc(A_BYTES);
+    uint32_t page = shine_hw_vram_alloc_small_vq(16u, false);
+    assert(page > a + A_BYTES);
+    uint32_t high_gap = shine_hw_vram_alloc(2048u);
+    uint32_t b = shine_hw_vram_alloc(B_BYTES);
+    uint32_t c = shine_hw_vram_alloc(C_BYTES);
+    write_tag(a, 1u);
+    write_tag(page, 2u);
+    write_tag(b, 3u);
+    write_tag(c, 4u);
+    assert(shine_hw_vram_free(low_gap));
+    assert(shine_hw_vram_free(high_gap));
+    uint32_t free_before = 0, free_after = 0, largest = 0;
+    shine_hw_vram_stats(&free_before, NULL, NULL);
+
+    MoveLog log = {0};
+    shine_hw_vram_compact(log_move, &log);
+    uint32_t new_c = high_gap + B_BYTES;
+    assert(log.count == 3u);
+    assert(log.from[0] == a && log.to[0] == low_gap);
+    assert(log.from[1] == b && log.to[1] == high_gap);
+    assert(log.from[2] == c && log.to[2] == new_c);
+    assert(read_tag(low_gap) == 1u && read_tag(page) == 2u);
+    assert(read_tag(high_gap) == 3u && read_tag(new_c) == 4u);
+
+    // Each side is left with one free block that reaches the page or the end.
+    shine_hw_vram_stats(&free_after, &largest, NULL);
+    assert(free_after == free_before);
+    assert(largest == 0x00800000u - (new_c + C_BYTES));
+    uint32_t new_gap = low_gap + A_BYTES;
+    assert(shine_hw_vram_alloc(page - new_gap - 32u) == new_gap);
+    assert(shine_hw_vram_alloc(32u) == page - 32u);
+
+    // Every block is still in the list, so freeing them all empties the arena.
+    assert(shine_hw_vram_free(low_gap) && shine_hw_vram_free(new_gap));
+    assert(shine_hw_vram_free(page - 32u));
+    assert(shine_hw_vram_free_small_vq(page, 16u, false));
+    assert(shine_hw_vram_free(high_gap) && shine_hw_vram_free(new_c));
+    shine_hw_vram_stats(NULL, &largest, NULL);
+    assert(largest == (SHINE_HW_TEXTURE_BYTES));
+}
+
+// With all 2,048 blocks in use, compaction has no spare one to work with.
+static void test_compact_full_block_list(void)
+{
+    enum { SMALL_BLOCKS = 2047, SMALL_BYTES = 32 };
+    static uint32_t small[SMALL_BLOCKS];
+    start_vga();
+    uint32_t rest = (SHINE_HW_TEXTURE_BYTES) - SMALL_BLOCKS * SMALL_BYTES;
+    assert(shine_hw_vram_alloc(rest) == TEXTURE_BASE);
+    for (unsigned i = 0; i < SMALL_BLOCKS; ++i)
+        small[i] = shine_hw_vram_alloc(SMALL_BYTES);
+    assert(small[SMALL_BLOCKS - 1] == 0x00800000u - SMALL_BYTES);
+
+    unsigned moves = 0u;
+    shine_hw_vram_compact(count_move, &moves);
+    assert(moves == 0u);
+
+    for (unsigned i = 0; i < SMALL_BLOCKS; i += 2u)
+        assert(shine_hw_vram_free(small[i]));
+    shine_hw_vram_compact(count_move, &moves);
+    assert(moves == SMALL_BLOCKS / 2);
+    uint32_t free_bytes = 0, largest = 0;
+    shine_hw_vram_stats(&free_bytes, &largest, NULL);
+    assert(free_bytes == (SMALL_BLOCKS + 1) / 2 * SMALL_BYTES && largest == free_bytes);
+
+    // The gaps merged into one block. The other blocks can be allocated again.
+    for (unsigned i = 0; i < SMALL_BLOCKS; i += 2u)
+        assert(shine_hw_vram_alloc(SMALL_BYTES) != UINT32_MAX);
+}
+
+// One block covers the whole arena, first free and then used.
+static void test_compact_single_block(void)
+{
+    start_vga();
+    unsigned moves = 0u;
+    shine_hw_vram_compact(count_move, &moves);
+    assert(shine_hw_vram_alloc(SHINE_HW_TEXTURE_BYTES) == TEXTURE_BASE);
+    shine_hw_vram_compact(count_move, &moves);
+    assert(moves == 0u && shine_hw_vram_free(TEXTURE_BASE));
+}
+
+// A size that can't fit fails and leaves the current buffers in place.
+static void test_list_buffers_too_large(void)
+{
+    start_vga();
+    const uint32_t ok_caps[SHINE_HW_LIST_COUNT] = {0u, 0u, 4096u, 0u, 0u};
+    assert(shine_hw_set_list_buffers(align32_buf, 4096u + 32u, ok_caps));
+    // The second size wraps to zero when it rounds up to 32 bytes.
+    const uint32_t bad_caps[][SHINE_HW_LIST_COUNT] = {{0u, 0u, 0xffffffe0u, 0u, 0u},
+                                                      {0u, 0u, 0xfffffff0u, 0u, 0u}};
+    for (unsigned i = 0; i < 2u; ++i)
+        assert(!shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), bad_caps[i]));
+    assert(shine_hw_list_room(SHINE_HW_LIST_TRANS_POLY,
+                              shine_hw_list_cursor(SHINE_HW_LIST_TRANS_POLY)) == 4096u);
+}
+
+// A submitted scene owns the list buffers, so begin_scene can't open another.
+// CORE waits for the last of its lists.
+static void test_submitted_scene_owns_buffers(void)
+{
+    ShineHwConfig cfg = start_vga();
     shine_hw_host_set_auto_progress(false);
+    const uint32_t ok_caps[SHINE_HW_LIST_COUNT] = {0u, 0u, 4096u, 0u, 0u};
+    assert(shine_hw_set_list_buffers(align32_buf, 4096u + 32u, ok_caps));
     shine_hw_begin_scene();
     uint32_t *tp = shine_hw_list_cursor(SHINE_HW_LIST_TRANS_POLY);
     assert(tp != NULL);
     for (unsigned w = 0; w < 8u; ++w)
         tp[w] = 0x82000000u + w;
     shine_hw_list_commit(SHINE_HW_LIST_TRANS_POLY, tp + 8);
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
 
     shine_hw_begin_scene();
@@ -2074,31 +2400,151 @@ static void test_driver_hardening(void)
     assert(!shine_hw_reconfigure(&cfg));
     assert(shine_hw_stats()->ta_busy == 1u);
 
-    // Original submission finishes via blank OM, TP, blank TM, and blank PT.
-    shine_hw_host_fire_irq(IRQ_OP | IRQ_DMA2 | IRQ_OM, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END | IRQ_DMA_END | IRQ_OPAQUE_MOD_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
-    shine_hw_host_fire_irq(IRQ_DMA2 | IRQ_TP, 0u);
-    assert(shine_hw_stats()->ta_busy == 1u);
-    assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_host_fire_irq(IRQ_DMA2 | IRQ_TM, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END | IRQ_TRANS_END, 0u);
     assert(shine_hw_stats()->ta_busy == 1u);
     assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_host_fire_irq(IRQ_DMA2 | IRQ_PT, 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END | IRQ_TRANS_MOD_END, 0u);
+    assert(shine_hw_stats()->ta_busy == 1u);
+    assert(shine_hw_stats()->core_busy == 0u);
+    shine_hw_host_fire_irq(IRQ_DMA_END | IRQ_PUNCH_END, 0u);
     assert(shine_hw_stats()->ta_busy == 0u);
     assert(shine_hw_stats()->core_busy == 1u);
-    shine_hw_host_fire_irq(IRQ_RENDER, 0u);
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_acquire_next_ta();
+}
 
-    // DMA-01: withheld RTT render completion times out and returns false.
-    shine_hw_set_wait_callback(vblank_only_wait, NULL);
+// The mark tells close_opaque that the list has its own header. Only the
+// terminator follows.
+static void test_marked_opaque_needs_no_header(void)
+{
+    start_vga();
+    const uint32_t none[SHINE_HW_LIST_COUNT] = {0};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), none));
     shine_hw_begin_scene();
+    uint32_t *opaque = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_POLY);
+    memset(opaque, 0, 32u);
+    opaque[0] = 0x80000000u;
     shine_hw_mark_opaque_written();
+    uint32_t before = shine_hw_host_read_pvr(0x138u);
+    shine_hw_close_opaque();
+    assert(shine_hw_host_read_pvr(0x138u) - before == 32u);
+}
+
+// Closing the opaque list takes its cursor away. The scene is still open, so
+// the list buffers can't change.
+static void test_closed_opaque_list(void)
+{
+    start_vga();
+    const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 2048u, 2048u, 2048u, 0u};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
+    shine_hw_begin_scene();
+    shine_hw_close_opaque();
+    assert(!shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
+    assert(shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_POLY) == NULL);
+}
+
+// Open a scene, commit 96 bytes of opaque modifiers and share them with the
+// translucent list. Return their address.
+static uint32_t *begin_shared_scene(void)
+{
+    start_vga();
+    const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 2048u, 2048u, 2048u, 0u};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
+    shine_hw_begin_scene();
+    uint32_t *om = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
+    assert(om != NULL);
+    memset(om, 0, 96u);
+    om[0] = 0x81000040u;
+    om[8] = 0xf0000000u;
+    shine_hw_list_commit(SHINE_HW_LIST_OPAQUE_MOD, om + 24);
+    assert(shine_hw_share_trans_mod(om, 96u));
+    return om;
+}
+
+static void test_shared_span_excludes_direct_writes(void)
+{
+    begin_shared_scene();
+    assert(shine_hw_list_room(SHINE_HW_LIST_TRANS_MOD,
+                              shine_hw_list_cursor(SHINE_HW_LIST_TRANS_MOD)) == 0u);
+}
+
+static void test_shared_span_needs_header(void)
+{
+    uint32_t *om = begin_shared_scene();
+    om[24] = 0xf0000000u; // a vertex
+    assert(!shine_hw_share_trans_mod(om + 24, 96u));
+}
+
+// A caller may share a span before committing it. If the commit never comes,
+// end_scene rejects the scene.
+static void test_uncommitted_span_rejects_scene(void)
+{
+    uint32_t *om = begin_shared_scene();
+    om[24] = 0x81000000u;
+    assert(shine_hw_share_trans_mod(om + 24, 96u));
+    uint32_t shown_before = shine_hw_stats()->shown;
+    shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+    assert(shine_hw_stats()->shown == shown_before);
+}
+
+// A target must lie in the texture arena and be no larger than the picture.
+static void test_texture_target_bounds(void)
+{
+    start_vga();
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE - 8u, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(!shine_hw_render_to_texture(0x00800000u - 64u * 64u * 2u + 32u,
+                                       64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 1024u, 1024u,
+                                       SHINE_HW_TEX_RGB565, false));
+    assert(shine_hw_render_to_texture(0x00800000u - 64u * 64u * 2u,
+                                      64u, 64u, SHINE_HW_TEX_RGB565, false));
+}
+
+// Extended PAL shows 512 lines, but the TA bins only the 480 they come from.
+static void test_texture_taller_than_binning(void)
+{
+    ShineHwConfig pal = start_vga();
+    pal.video = SHINE_HW_VIDEO_PAL;
+    pal.cable = SHINE_HW_CABLE_COMPOSITE;
+    pal.pal_ext = true;
+    pal.pal_ext_ratio = 1u;
+    assert(shine_hw_reconfigure(&pal));
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 512u, 512u, SHINE_HW_TEX_RGB565, false));
+    assert(shine_hw_scene_open());
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 512u, 480u, SHINE_HW_TEX_RGB565, false));
+}
+
+static void test_rejected_texture_scene(void)
+{
+    start_vga();
+    shine_hw_begin_scene();
+    shine_hw_reject_scene();
     assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
                                        SHINE_HW_TEX_RGB565, false));
+}
+
+// render_to_texture gives the lists 30 blanks to finish. After it fails, the
+// next scene must still render.
+static void test_texture_binning_timeout(void)
+{
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    shine_hw_set_wait_callback(blank_while_waiting, NULL);
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
+                                       SHINE_HW_TEX_RGB565, false));
+    assert(shine_hw_stats()->ta_timeouts >= 1u);
+    assert(shine_hw_stats()->blanks == 30u);
     assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_set_wait_callback(NULL, NULL);
+
     shine_hw_host_set_auto_progress(true);
+    shine_hw_begin_scene();
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
 }
 
 typedef struct {
@@ -2112,18 +2558,85 @@ static void delayed_irq_wait(void *ctx)
     DelayedIrqCtx *d = (DelayedIrqCtx *)ctx;
     d->ticks++;
     if (d->ticks == d->op_at) {
-        shine_hw_host_fire_irq(1u << 7, 0u); // IRQ_OP
+        shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
         fire_blank_lists_done();
     } else if (d->ticks == d->render_at) {
-        shine_hw_host_fire_irq(1u << 2, 0u); // IRQ_RENDER
+        shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
     } else {
-        shine_hw_host_fire_irq(1u << 3, 0u); // IRQ_VBLANK_IN
+        shine_hw_host_fire_irq(IRQ_BLANK, 0u);
     }
 }
 
-static void test_round2_hardening(void)
+// The list and render interrupts can arrive inside the wait callback.
+static void test_texture_render_ends_in_wait_callback(void)
 {
-    // HOT_HW_DC-03: oversized 640x1024 ARGB8888 must fail before mutating state.
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    DelayedIrqCtx dctx = {.ticks = 0, .op_at = 2u, .render_at = 4u};
+    shine_hw_set_wait_callback(delayed_irq_wait, &dctx);
+    shine_hw_begin_scene();
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
+    assert(shine_hw_stats()->core_busy == 0u);
+    shine_hw_shutdown();
+}
+
+// The list interrupts arrive, but the render's never does.
+static void test_texture_render_timeout(void)
+{
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    DelayedIrqCtx dctx = {.ticks = 0, .op_at = 2u, .render_at = UINT32_MAX};
+    shine_hw_set_wait_callback(delayed_irq_wait, &dctx);
+    const volatile ShineHwStats *st = shine_hw_stats();
+    shine_hw_begin_scene();
+    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
+                                       SHINE_HW_TEX_RGB565, false));
+    assert(st->render_timeouts == 1u);
+    assert(shine_hw_stats()->core_busy == 0u);
+    shine_hw_shutdown();
+}
+
+// A 480-line TV mode with neither interlace flag is flicker-free. It scales
+// each picture to 240 rows.
+static void start_flicker_free(void)
+{
+    ShineHwConfig ff = start_vga();
+    ff.video = SHINE_HW_VIDEO_NTSC;
+    ff.cable = SHINE_HW_CABLE_COMPOSITE;
+    assert(shine_hw_reconfigure(&ff));
+}
+
+static void test_flicker_free_clip(void)
+{
+    start_flicker_free();
+    shine_hw_set_pixel_clip(0u, 0u, 639u, 255u); // past row 239, so ignored
+    assert(shine_hw_host_read_pvr(0x06cu) == (239u << 16));
+    shine_hw_set_pixel_clip(10u, 20u, 319u, 200u);
+    assert(shine_hw_host_read_pvr(0x06cu) == (20u | (200u << 16)));
+}
+
+// A texture renders unscaled. The display's scale returns afterwards.
+static void test_texture_render_scale(void)
+{
+    start_flicker_free();
+    shine_hw_begin_scene();
+    take_trace();
+    assert(shine_hw_render_to_texture(TEXTURE_BASE, 128u, 128u,
+                                      SHINE_HW_TEX_RGB565, false));
+    take_trace();
+    bool saw_rtt_scaler = false;
+    for (uint32_t i = 0; i < trace_count; ++i) {
+        if (trace_reg[i] == 0x0f4u && trace_val[i] == 0x0400u)
+            saw_rtt_scaler = true;
+    }
+    assert(saw_rtt_scaler);
+    assert(shine_hw_host_read_pvr(0x0f4u) == 0x0800u);
+}
+
+// A refused mode leaves the display registers alone, before initialization
+// and after it.
+static void test_refused_mode(void)
+{
     shine_hw_host_reset_mock();
     ShineHwConfig huge = default_vga_cfg();
     huge.height = 1024u;
@@ -2136,8 +2649,18 @@ static void test_round2_hardening(void)
     uint32_t fb_size_before = shine_hw_host_read_pvr(0x5cu);
     assert(!shine_hw_reconfigure(&huge));
     assert(shine_hw_host_read_pvr(0x5cu) == fb_size_before);
+}
 
-    // HOT_HW_DC-15: PAL-extended reconfigure + set_back_color preserves 560-line mode.
+static void test_pal_extended_height(void)
+{
+    start_vga();
+    // pal_ext_ratio picks the height, but the requested one must be valid too.
+    ShineHwConfig bad_pal = default_vga_cfg();
+    bad_pal.video = SHINE_HW_VIDEO_PAL;
+    bad_pal.pal_ext = true;
+    bad_pal.height = 2000u;
+    assert(!shine_hw_reconfigure(&bad_pal));
+
     ShineHwConfig pal = default_vga_cfg();
     pal.video = SHINE_HW_VIDEO_PAL;
     pal.cable = SHINE_HW_CABLE_COMPOSITE;
@@ -2147,110 +2670,384 @@ static void test_round2_hardening(void)
     pal.height = 560u;
     assert(shine_hw_reconfigure(&pal));
     assert(shine_hw_host_read_pvr(0x6cu) == ((560u - 1u) << 16));
+    // Neither new background colors nor a picture may change the height.
+    shine_hw_set_back_color(0x00112233u, 0x00445566u, 0x00778899u);
+    shine_hw_begin_scene();
+    shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+    assert(shine_hw_host_read_pvr(0x6cu) == ((560u - 1u) << 16));
+}
+
+// VGA shows 320x240 at 640x480 by repeating each pixel and doubling each line.
+static void test_vga_320x240(void)
+{
+    start_vga();
+    ShineHwConfig vga320 = default_vga_cfg();
+    vga320.width = 320u;
+    vga320.height = 240u;
+    assert(shine_hw_reconfigure(&vga320));
+    assert((shine_hw_host_read_pvr(0x0e8u) & 0x0100u) != 0u);
+    assert((shine_hw_host_read_pvr(0x044u) & 0x0002u) != 0u);
+}
+
+static void test_reconfigure_refuses_open_scene(void)
+{
+    ShineHwConfig cfg = start_vga();
+    shine_hw_begin_scene();
+    assert(!shine_hw_reconfigure(&cfg));
+}
+
+static void finish_renders_while_waiting(void *arg)
+{
+    (void)arg;
+    shine_hw_host_fire_irq(shine_hw_stats()->core_busy ? IRQ_RENDER_END : IRQ_BLANK, 0u);
+}
+
+// The second scene is binned, but it can't render until a blank shows the first.
+// The mode change must wait for both.
+static void test_reconfigure_waits_for_binned_scene(void)
+{
+    ShineHwConfig cfg = start_vga();
+    shine_hw_host_set_auto_progress(false);
+    submit_empty_scene();
+    shine_hw_acquire_next_ta();
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    submit_empty_scene();
+    assert(!shine_hw_stats()->ta_busy && !shine_hw_stats()->core_busy);
+    assert(!shine_hw_reconfigure(&cfg));
+    shine_hw_set_wait_callback(finish_renders_while_waiting, NULL);
+    take_trace();
+    assert(shine_hw_reconfigure(&cfg));
+    take_trace();
+    assert(shine_hw_stats()->shown == 1u && trace_has(REG_START_RENDER));
+    shine_hw_shutdown();
+}
+
+// A mode change must forget which lists the last scene finished. Otherwise
+// the next scene could start CORE before its own lists end.
+static void test_reconfigure_clears_list_ends(void)
+{
+    ShineHwConfig cfg = start_vga();
+    shine_hw_host_set_auto_progress(false);
+    submit_empty_scene();
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    assert(shine_hw_stats()->lists_done == 0x1fu);
+    assert(shine_hw_reconfigure(&cfg));
+    assert(shine_hw_stats()->lists_done == 0u && shine_hw_stats()->lists_sent == 0u);
+
+    shine_hw_begin_scene();
+    shine_hw_close_opaque();
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    shine_hw_end_scene();
+    shine_hw_host_fire_irq(IRQ_OPAQUE_MOD_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_END | IRQ_DMA_END, 0u);
+    shine_hw_host_fire_irq(IRQ_TRANS_MOD_END | IRQ_DMA_END, 0u);
+    // The last transfer ends before its list does.
+    shine_hw_host_fire_irq(IRQ_DMA_END, 0u);
+    assert(shine_hw_stats()->core_busy == 0u);
+    shine_hw_host_fire_irq(IRQ_PUNCH_END, 0u);
+    assert(shine_hw_stats()->core_busy == 1u);
+}
+
+typedef struct {
+    uint32_t isp, tsp, tcw;
+    struct {
+        float x, y, z;
+        uint32_t argb;
+    } corner[3]; // top left, top right, bottom left
+} Background;
+_Static_assert(offsetof(Background, corner[2].argb) == 56,
+               "CORE reads the last of 15 words here");
+
+// Show an empty picture and return the packet that its background tag selects.
+static Background show_background(void)
+{
+    shine_hw_begin_scene();
+    shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+    uint32_t tag = shine_hw_host_read_pvr(0x8cu);
+    assert((tag & ~0x00fffff8u) == 1u << 24); // one word follows each XYZ
+    uint32_t offset = shine_hw_host_read_pvr(0x20u) + ((tag & 0x00fffff8u) >> 1);
+    uint32_t words[sizeof(Background) / 4u];
+    for (unsigned i = 0; i < sizeof(words) / 4u; ++i)
+        words[i] = shine_hw_host_read_vram32(offset + 4u * i);
+    Background bg;
+    memcpy(&bg, words, sizeof(bg));
+    return bg;
+}
+
+static bool display_enabled(void)
+{
+    return (shine_hw_host_read_pvr(0x44u) & 1u) &&
+           !(shine_hw_host_read_pvr(0xe8u) & 8u);
+}
+
+static void test_background_plane(void)
+{
+    start_vga();
     assert(shine_hw_set_back_header(0xc8800123u, 0x208004c0u));
     assert(!shine_hw_set_back_header(SHINE_ISP_TEXTURE, 0u));
     assert(!shine_hw_set_back_header(SHINE_ISP_OFFSET, 0u));
     shine_hw_set_back_color(0x00112233u, 0x00445566u, 0x00778899u);
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_end_scene();
-    shine_hw_flip(NULL, NULL, NULL);
-    assert(shine_hw_host_read_pvr(0x6cu) == ((560u - 1u) << 16));
-    uint32_t bg = shine_hw_host_read_pvr(0x20u) +
-                  ((shine_hw_host_read_pvr(0x8cu) & 0x00fffff8u) >> 1);
-    assert(shine_hw_host_read_vram32(bg) == 0xc8800000u);
-    assert(shine_hw_host_read_vram32(bg + 4u) == 0x208004c0u);
-    assert(shine_hw_host_read_vram32(bg + 24u) == 0x00112233u);
-    assert(shine_hw_host_read_vram32(bg + 40u) == 0x00445566u);
-    assert(shine_hw_host_read_vram32(bg + 56u) == 0x00778899u);
+    Background bg = show_background();
+    assert(bg.isp == 0xc8800000u && bg.tsp == 0x208004c0u);
+    assert(bg.corner[0].argb == 0x00112233u);
+    assert(bg.corner[1].argb == 0x00445566u);
+    assert(bg.corner[2].argb == 0x00778899u);
 
     // Zero is a valid ISP word. Changing colors must preserve the header.
     assert(shine_hw_set_back_header(0u, 0x208004c0u));
     shine_hw_set_back_color(1u, 2u, 3u);
-    shine_hw_begin_scene();
-    shine_hw_end_scene();
-    shine_hw_flip(NULL, NULL, NULL);
-    bg = shine_hw_host_read_pvr(0x20u) +
-         ((shine_hw_host_read_pvr(0x8cu) & 0x00fffff8u) >> 1);
-    assert(shine_hw_host_read_vram32(bg) == 0u);
-    assert(shine_hw_host_read_vram32(bg + 4u) == 0x208004c0u);
-    assert(shine_hw_host_read_vram32(bg + 24u) == 1u);
+    bg = show_background();
+    assert(bg.isp == 0u && bg.tsp == 0x208004c0u);
+    assert(bg.corner[0].argb == 1u);
+}
 
-    // Switch back to VGA for remaining checks.
+// Antialiasing halves a 1280-pixel picture. Extended PAL stretches 480 lines.
+static void test_background_covers_rendered_size(void)
+{
+    ShineHwConfig cfg = start_vga();
+    cfg.anti_alias = true;
     assert(shine_hw_reconfigure(&cfg));
-    const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 2048u, 2048u, 2048u, 0u};
-    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
+    Background bg = show_background();
+    assert(bg.corner[1].x == 1280.0f && bg.corner[2].y == 480.0f);
+    cfg.anti_alias = false;
+    cfg.video = SHINE_HW_VIDEO_PAL;
+    cfg.cable = SHINE_HW_CABLE_COMPOSITE;
+    cfg.pal_ext = true;
+    cfg.pal_ext_ratio = 4u;
+    assert(shine_hw_reconfigure(&cfg));
+    bg = show_background();
+    assert(bg.corner[1].x == 640.0f && bg.corner[2].y == 480.0f);
+}
 
-    // HOT_HW_DC-05: close_opaque blocks re-binding and further OP cursor access.
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_close_opaque();
-    assert(!shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
-    assert(shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_POLY) == NULL);
-    shine_hw_end_scene();
-    shine_hw_flip(NULL, NULL, NULL);
+// A mode change moves only the corners that the picture's size decides.
+static void test_reconfigure_keeps_background_and_blanking(void)
+{
+    static const uint16_t sizes[][2] = {{640, 480}, {320, 240}};
+    ShineHwConfig cfg = start_vga();
+    assert(shine_hw_set_back_header(0xc8800000u, 0x208004c0u));
+    shine_hw_set_back_color(0x00112233u, 0x00445566u, 0x00778899u);
+    show_background();
+    assert(display_enabled());
+    shine_hw_blank_display(true);
+    assert(!display_enabled());
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        cfg.width = sizes[i][0];
+        cfg.height = sizes[i][1];
+        assert(shine_hw_reconfigure(&cfg));
+        const Background want = {
+            0xc8800000u, 0x208004c0u, 0u,
+            {{0.0f, 0.0f, 0.00001f, 0x00112233u},
+             {cfg.width, 0.0f, 0.00001f, 0x00445566u},
+             {0.0f, cfg.height, 0.00001f, 0x00778899u}},
+        };
+        Background bg = show_background();
+        assert(!memcmp(&bg, &want, sizeof(bg)));
+        assert(shine_hw_stats()->shown == i + 2u);
+        assert(!display_enabled());
+    }
+    shine_hw_blank_display(false);
+    assert(display_enabled());
+}
 
-    // HOT_HW_DC-06 & 07: invalid TM share rejects scene; direct TM blocked after share.
-    shine_hw_begin_scene();
-    uint32_t *om = shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_MOD);
-    assert(om != NULL);
-    for (unsigned w = 0; w < 24u; ++w)
-        om[w] = 0x81000000u + w;
-    shine_hw_list_commit(SHINE_HW_LIST_OPAQUE_MOD, om + 24);
-    assert(shine_hw_share_trans_mod(om, 96u));
-    assert(shine_hw_list_room(SHINE_HW_LIST_TRANS_MOD,
-                              shine_hw_list_cursor(SHINE_HW_LIST_TRANS_MOD)) == 0u);
-    // Non-header start word (vertex 0xF0000000) is rejected immediately.
-    om[24] = 0xf0000000u;
-    assert(!shine_hw_share_trans_mod(om + 24, 96u));
-    // Sharing uncommitted OM tail must reject on end_scene without crashing.
-    om[24] = 0x81000000u;
-    assert(shine_hw_share_trans_mod(om + 24, 96u));
-    shine_hw_mark_opaque_written();
-    uint32_t shown_before = shine_hw_stats()->shown;
-    shine_hw_end_scene();
-    shine_hw_flip(NULL, NULL, NULL);
-    assert(shine_hw_stats()->shown == shown_before);
+static void test_init_resets_background_and_blanking(void)
+{
+    ShineHwConfig cfg = start_vga();
+    assert(shine_hw_set_back_header(0xc8800000u, 0x208004c0u));
+    shine_hw_set_back_color(1u, 2u, 3u);
+    shine_hw_blank_display(true);
+    assert(shine_hw_init(&cfg));
+    const Background black = {
+        0x80800000u, 0x20800000u, 0u,
+        {{0.0f, 0.0f, 0.00001f, 0xff000000u},
+         {640.0f, 0.0f, 0.00001f, 0xff000000u},
+         {0.0f, 480.0f, 0.00001f, 0xff000000u}},
+    };
+    Background bg = show_background();
+    assert(!memcmp(&bg, &black, sizeof(bg)));
+    assert(display_enabled());
+}
 
-    // HOT_HW_DC-08: RTT below the texture region is rejected.
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(TEXTURE_BASE - 8u, 64u, 64u, SHINE_HW_TEX_RGB565, false));
-    shine_hw_reject_scene();
+static void test_interlace_shows_on_field_zero(void)
+{
+    ShineHwConfig il = start_vga();
+    shine_hw_host_set_auto_progress(false);
+    il.video = SHINE_HW_VIDEO_NTSC;
+    il.cable = SHINE_HW_CABLE_COMPOSITE;
+    il.interlace = true;
+    assert(shine_hw_reconfigure(&il));
+    uint32_t shown_il = shine_hw_stats()->shown;
+    submit_empty_scene();
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    assert(shine_hw_stats()->ready_count == 1u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u); // field one
+    assert(shine_hw_stats()->shown == shown_il);
+    assert(shine_hw_stats()->ready_count == 1u);
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u); // field zero
+    assert(shine_hw_stats()->shown == shown_il + 1u);
+    assert(shine_hw_stats()->ready_count == 0u);
+}
 
-    // HOT_HW_DC-10 & 13: idle vsync_count=2 advances 2 vblanks with 0 renders.
-    shine_hw_set_vsync_count(0u);
+// A flip with no scene, or with a rejected one, shows nothing but still waits
+// vsync_count blanks.
+static void test_flip_without_picture(bool rejected)
+{
+    start_vga();
     shine_hw_set_vsync_count(2u);
+    if (rejected) {
+        shine_hw_begin_scene();
+        shine_hw_reject_scene();
+    }
     uint32_t vb0 = shine_hw_stats()->blanks;
     uint32_t sh0 = shine_hw_stats()->shown;
     shine_hw_flip(NULL, NULL, NULL);
     assert(shine_hw_stats()->blanks - vb0 == 2u);
     assert(shine_hw_stats()->shown == sh0);
-    shine_hw_set_vsync_count(1u);
+}
 
-    // HOT_HW_DC-11: vram_free rejects a live Small-VQ page base.
-    uint32_t vq0 = shine_hw_vram_alloc_small_vq(16u, false);
-    assert(vq0 != UINT32_MAX);
-    assert(!shine_hw_vram_free(vq0));
-    uint32_t vq1 = shine_hw_vram_alloc_small_vq(16u, false);
-    assert(vq1 != UINT32_MAX && vq1 != vq0);
-    assert(shine_hw_vram_free_small_vq(vq0, 16u, false));
-    assert(shine_hw_vram_free_small_vq(vq1, 16u, false));
-
-    // HOT_HW_DC-01: IRQ delivered inside wait_cb completes RTT cleanly.
+// Pure interlace reaches a flip boundary at every second blank.
+static void test_longest_flip_interval(bool interlace)
+{
+    ShineHwConfig cfg = start_vga();
     shine_hw_host_set_auto_progress(false);
-    DelayedIrqCtx dctx = {.ticks = 0, .op_at = 2u, .render_at = 4u};
-    shine_hw_set_wait_callback(delayed_irq_wait, &dctx);
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    assert(shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u, SHINE_HW_TEX_RGB565, false));
-    assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_set_wait_callback(NULL, NULL);
-    shine_hw_host_set_auto_progress(true);
+    if (interlace) {
+        cfg.video = SHINE_HW_VIDEO_NTSC;
+        cfg.cable = SHINE_HW_CABLE_COMPOSITE;
+        cfg.interlace = true;
+        assert(shine_hw_reconfigure(&cfg));
+    }
+    shine_hw_set_vsync_count(255u);
+    shine_hw_set_wait_callback(blank_while_waiting, NULL);
+    shine_hw_flip(NULL, NULL, NULL);
+    assert(shine_hw_stats()->blanks == (interlace ? 510u : 255u));
+    shine_hw_shutdown();
+}
 
-    // HOT_HW_DC-04: shutdown + re-init succeeds cleanly.
+// The first three flips give up because blanks have stopped. They must not
+// lengthen the flip after blanks return.
+static void test_flip_after_blanks_return(void)
+{
+    start_vga();
+    shine_hw_host_set_auto_progress(false);
+    for (unsigned i = 0; i < 3u; ++i) {
+        submit_empty_scene();
+        shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+        shine_hw_flip(NULL, NULL, NULL);
+    }
+    assert(!shine_hw_stats()->blanks);
+    shine_hw_set_wait_callback(blank_while_waiting, NULL);
+    shine_hw_flip(NULL, NULL, NULL);
+    assert(shine_hw_stats()->blanks == 1u);
+    shine_hw_shutdown();
+}
+
+static void tick_and_blank(void *arg)
+{
+    *(uint32_t *)arg += 10u;
+    shine_hw_host_fire_irq(IRQ_BLANK, 0u);
+}
+
+// The clock reads the same at a switch and at the entry of the next flip. That
+// switch came before the flip, so it isn't the release.
+static void test_release_ignores_earlier_switch(void)
+{
+    shine_hw_host_reset_mock();
+    shine_hw_host_set_auto_progress(false);
+    ShineHwConfig cfg = default_vga_cfg();
+    uint32_t now = 0u, in, out, release;
+    cfg.host.read_ticks = picture_clock;
+    cfg.host.ctx = &now;
+    cfg.vsync_count = 2u;
+    assert(shine_hw_init(&cfg));
+    shine_hw_set_wait_callback(tick_and_blank, &now);
+    for (unsigned shown = 0; shown < 2u; ++shown) {
+        assert(shine_hw_stats()->shown == shown && shine_hw_last_flip().when == now);
+        submit_empty_scene();
+        shine_hw_flip(&in, &out, &release);
+        assert(in < out && release == out);
+        shine_hw_host_fire_irq(IRQ_RENDER_END | IRQ_BLANK, 0u);
+    }
+    shine_hw_shutdown();
+}
+
+static unsigned s_vsync_cb_hits;
+
+// The driver ignores both calls while a callback runs.
+static void reentrant_vsync_cb(void *arg)
+{
+    (void)arg;
+    s_vsync_cb_hits++;
+    shine_hw_wait_vsync();
+    shine_hw_shutdown();
+}
+
+static void test_reentrant_callback(void)
+{
+    start_vga();
+    s_vsync_cb_hits = 0u;
+    shine_hw_set_vsync_callback(reentrant_vsync_cb, NULL);
+    shine_hw_wait_vsync();
+    assert(s_vsync_cb_hits == 1u);
+    assert(shine_hw_direct_opaque()); // false after a shutdown
+}
+
+// The second shutdown finds the driver off, with a callback set since the first.
+static void test_shutdown_drops_callbacks(void)
+{
+    ShineHwConfig cfg = start_vga();
+    s_vsync_cb_hits = 0u;
+    shine_hw_set_vsync_callback(reentrant_vsync_cb, NULL);
+    shine_hw_wait_vsync();
+    assert(s_vsync_cb_hits == 1u);
     shine_hw_shutdown();
     assert(shine_hw_init(&cfg));
+    shine_hw_wait_vsync();
+    assert(s_vsync_cb_hits == 1u);
+
+    shine_hw_shutdown();
+    shine_hw_set_vsync_callback(reentrant_vsync_cb, NULL);
+    shine_hw_shutdown();
+    assert(shine_hw_init(&cfg));
+    shine_hw_wait_vsync();
+    assert(s_vsync_cb_hits == 1u);
+}
+
+static void test_shutdown_drops_list_buffers(void)
+{
+    ShineHwConfig cfg = start_vga();
+    const uint32_t sizes[SHINE_HW_LIST_COUNT] = {0u, 32u, 32u, 32u, 32u};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), sizes));
+    for (ShineHwList list = 0; list < SHINE_HW_LIST_COUNT; ++list)
+        assert(shine_hw_list_cursor(list));
+    shine_hw_shutdown();
+    for (ShineHwList list = 0; list < SHINE_HW_LIST_COUNT; ++list)
+        assert(!shine_hw_list_cursor(list));
+    assert(shine_hw_init(&cfg));
+    for (ShineHwList list = 0; list < SHINE_HW_LIST_COUNT; ++list)
+        assert(!shine_hw_list_cursor(list));
+}
+
+// A failed stop of channel 2 outlasts shutdown. Initialization fails until the
+// channel stops.
+static void test_init_after_failed_stop(void)
+{
+    ShineHwConfig cfg = start_vga();
+    shine_hw_host_set_auto_progress(false);
+    shine_hw_host_set_dma_stuck(true);
+    shine_hw_set_wait_callback(blank_while_waiting, NULL);
+    shine_hw_begin_scene();
+    shine_hw_end_scene();
+    shine_hw_acquire_next_ta();
+    assert(shine_hw_dma_faulted());
+    shine_hw_shutdown();
+    assert(shine_hw_dma_faulted());
+    assert(!shine_hw_init(&cfg));
+    assert(shine_hw_dma_faulted());
+    shine_hw_host_set_dma_stuck(false);
+    assert(shine_hw_init(&cfg));
+    assert(!shine_hw_dma_faulted());
+    shine_hw_shutdown();
 }
 
 typedef struct {
@@ -2321,9 +3118,12 @@ static void test_host_hooks_and_cable_detect(void)
     assert(shine_hw_reconfigure(&comp));
     assert(st.installs == 1u && st.removes == 0u && st.isr == shine_hw_isr);
 
+    // Without a clock of its own, a mode change keeps the last one.
+    comp.host = (ShineHwHost){0};
+    assert(shine_hw_reconfigure(&comp));
+
     uint32_t wait_in = 0u, wait_out = 0u, release = 0u;
     shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
     shine_hw_end_scene();
     shine_hw_flip(&wait_in, &wait_out, &release);
     assert(clk_b.ticks > 0u);
@@ -2338,7 +3138,7 @@ static void test_host_hooks_and_cable_detect(void)
     shine_hw_close_opaque();
     clk_b.ticks += 500u;
     shine_hw_end_scene();
-    shine_hw_host_fire_irq(1u << 7, 0u);
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
     fire_blank_lists_done();
     assert(!stats->ta_busy);
     shine_hw_flip(&wait_in, &wait_out, &release);
@@ -2363,199 +3163,6 @@ static void test_host_hooks_and_cable_detect(void)
     assert(wait_in == 0u && wait_out == 0u && release == 0u);
 }
 
-static unsigned s_vsync_cb_hits;
-static bool s_compact_alloc_failed;
-
-static void reentrant_vsync_cb(void *arg)
-{
-    (void)arg;
-    s_vsync_cb_hits++;
-    // Reentrant blocking or lifecycle calls inside ISR are ignored safely.
-    shine_hw_wait_vsync();
-    shine_hw_shutdown();
-}
-
-static void compact_cb_check(uint32_t old_off, uint32_t new_off, void *user)
-{
-    (void)old_off;
-    (void)new_off;
-    (void)user;
-    if (shine_hw_vram_alloc(64u) == UINT32_MAX)
-        s_compact_alloc_failed = true;
-}
-
-static void test_astra_pro_regressions(void)
-{
-    enum {
-        IRQ_RENDER = 1u << 2,
-        IRQ_VBLANK = 1u << 3,
-        IRQ_OP     = 1u << 7,
-        IRQ_OM     = 1u << 8,
-        IRQ_TP     = 1u << 9,
-        IRQ_TM     = 1u << 10,
-        IRQ_DMA2   = 1u << 19,
-        IRQ_PT     = 1u << 21
-    };
-
-    // PVR_HW_PRO-02: reconfigure clears stale lists_done before mid-frame close.
-    shine_hw_host_reset_mock();
-    shine_hw_host_set_auto_progress(false);
-    ShineHwConfig cfg = default_vga_cfg();
-    assert(shine_hw_init(&cfg));
-    const uint32_t caps[SHINE_HW_LIST_COUNT] = {0u, 4096u, 4096u, 4096u, 4096u};
-    assert(shine_hw_set_list_buffers(align32_buf, sizeof(align32_buf), caps));
-
-    submit_empty_scene();
-    shine_hw_host_fire_irq(IRQ_RENDER, 0u);
-    assert(shine_hw_stats()->lists_done == 0x1fu);
-    assert(shine_hw_reconfigure(&cfg));
-    assert(shine_hw_stats()->lists_done == 0u && shine_hw_stats()->lists_sent == 0u);
-
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_close_opaque();
-    shine_hw_host_fire_irq(IRQ_OP, 0u);
-    shine_hw_end_scene();
-    shine_hw_host_fire_irq(IRQ_OM | IRQ_DMA2, 0u);
-    shine_hw_host_fire_irq(IRQ_TP | IRQ_DMA2, 0u);
-    shine_hw_host_fire_irq(IRQ_TM | IRQ_DMA2, 0u);
-    // Final DMA2 before PT list-end must NOT start CORE prematurely.
-    shine_hw_host_fire_irq(IRQ_DMA2, 0u);
-    assert(shine_hw_stats()->core_busy == 0u);
-    shine_hw_host_fire_irq(IRQ_PT, 0u);
-    assert(shine_hw_stats()->core_busy == 1u);
-    shine_hw_host_fire_irq(IRQ_RENDER | IRQ_VBLANK, 0u);
-    shine_hw_acquire_next_ta();
-
-    // PVR_HW_PRO-19: reconfigure rejects open scene instead of discarding it.
-    shine_hw_begin_scene();
-    assert(!shine_hw_reconfigure(&cfg));
-    shine_hw_end_scene();
-    shine_hw_host_fire_irq(IRQ_OP, 0u);
-    fire_blank_lists_done();
-    shine_hw_host_fire_irq(IRQ_RENDER | IRQ_VBLANK, 0u);
-    shine_hw_acquire_next_ta();
-
-    // PVR_HW_PRO-15: pure interlace only flips on field 0 (never field 1).
-    ShineHwConfig il = cfg;
-    il.video = SHINE_HW_VIDEO_NTSC;
-    il.cable = SHINE_HW_CABLE_COMPOSITE;
-    il.interlace = true;
-    il.pseudo_noninterlace = false;
-    assert(shine_hw_reconfigure(&il));
-    uint32_t shown_il = shine_hw_stats()->shown;
-    submit_empty_scene();
-    shine_hw_host_fire_irq(IRQ_RENDER, 0u);
-    assert(shine_hw_stats()->ready_count == 1u);
-    shine_hw_host_fire_irq(IRQ_VBLANK, 0u); // toggles field -> 1
-    assert(shine_hw_stats()->shown == shown_il);
-    assert(shine_hw_stats()->ready_count == 1u);
-    shine_hw_host_fire_irq(IRQ_VBLANK, 0u); // toggles field -> 0 -> flips!
-    assert(shine_hw_stats()->shown == shown_il + 1u);
-    assert(shine_hw_stats()->ready_count == 0u);
-    shine_hw_acquire_next_ta();
-
-    // PVR_HW_PRO-08 & 14: flicker-free clip bounds + RTT resets/restores scaler.
-    ShineHwConfig ff = il;
-    ff.interlace = false;
-    ff.pseudo_noninterlace = false;
-    assert(shine_hw_reconfigure(&ff));
-    shine_hw_set_pixel_clip(0u, 0u, 639u, 255u); // out of 240-line half-height
-    assert(shine_hw_host_read_pvr(0x06cu) == (239u << 16));
-    shine_hw_set_pixel_clip(10u, 20u, 319u, 200u);
-    assert(shine_hw_host_read_pvr(0x06cu) == (20u | (200u << 16)));
-    shine_hw_host_set_auto_progress(true);
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 1024u, 1024u,
-                                       SHINE_HW_TEX_RGB565, false));
-    take_trace();
-    assert(shine_hw_render_to_texture(TEXTURE_BASE, 128u, 128u,
-                                      SHINE_HW_TEX_RGB565, false));
-    take_trace();
-    bool saw_rtt_scaler = false;
-    for (uint32_t i = 0; i < trace_count; ++i) {
-        if (trace_reg[i] == 0x0f4u && trace_val[i] == 0x0400u)
-            saw_rtt_scaler = true;
-    }
-    assert(saw_rtt_scaler);
-    assert(shine_hw_host_read_pvr(0x0f4u) == 0x0800u);
-
-    // PVR_HW_PRO-16: 320x240 VGA enables pixel repeat and line doubling.
-    ShineHwConfig vga320 = default_vga_cfg();
-    vga320.width = 320u;
-    vga320.height = 240u;
-    assert(shine_hw_reconfigure(&vga320));
-    assert((shine_hw_host_read_pvr(0x0e8u) & 0x0100u) != 0u);
-    assert((shine_hw_host_read_pvr(0x044u) & 0x0002u) != 0u);
-
-    // PVR_HW_PRO-24: PAL-ext rejects absurd height before override.
-    ShineHwConfig bad_pal = default_vga_cfg();
-    bad_pal.video = SHINE_HW_VIDEO_PAL;
-    bad_pal.pal_ext = true;
-    bad_pal.height = 2000u;
-    assert(!shine_hw_reconfigure(&bad_pal));
-
-    // PVR_HW_PRO-26: compact requires on_move and blocks reentrant alloc.
-    assert(shine_hw_reconfigure(&cfg));
-    uint32_t b0 = shine_hw_vram_alloc(128u);
-    uint32_t b1 = shine_hw_vram_alloc(128u);
-    assert(shine_hw_vram_free(b0));
-    shine_hw_vram_compact(NULL, NULL);
-    assert(shine_hw_vram_free(b1)); // b1 stayed put without on_move
-    b0 = shine_hw_vram_alloc(128u);
-    b1 = shine_hw_vram_alloc(128u);
-    assert(shine_hw_vram_free(b0));
-    s_compact_alloc_failed = false;
-    shine_hw_vram_compact(compact_cb_check, NULL);
-    assert(s_compact_alloc_failed);
-
-    // PVR_HW_PRO-22: RTT TA-timeout restores TA_BANK_FILLING cleanly.
-    shine_hw_host_set_auto_progress(false);
-    shine_hw_set_wait_callback(vblank_only_wait, NULL);
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    assert(!shine_hw_render_to_texture(TEXTURE_BASE, 64u, 64u,
-                                       SHINE_HW_TEX_RGB565, false));
-    shine_hw_set_wait_callback(NULL, NULL);
-    assert(shine_hw_stats()->ta_timeouts >= 1u);
-    shine_hw_host_set_auto_progress(true);
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_end_scene();
-    shine_hw_flip(NULL, NULL, NULL);
-
-    // PVR_HW_PRO-11, 20, 27: callback reentry safe; shutdown clears state.
-    s_vsync_cb_hits = 0u;
-    shine_hw_set_vsync_callback(reentrant_vsync_cb, NULL);
-    shine_hw_wait_vsync();
-    assert(s_vsync_cb_hits == 1u);
-    shine_hw_shutdown();
-    assert(shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_POLY) == NULL);
-    assert(shine_hw_init(&cfg));
-    shine_hw_wait_vsync();
-    assert(s_vsync_cb_hits == 1u); // Callback cleared across shutdown.
-
-    // A failed stop leaves channel 2 holding the caller's list storage,
-    // even after shutdown. Initialization must prove that it can stop.
-    shine_hw_host_set_auto_progress(false);
-    shine_hw_host_set_dma_stuck(true);
-    shine_hw_set_wait_callback(vblank_only_wait, NULL);
-    shine_hw_begin_scene();
-    shine_hw_mark_opaque_written();
-    shine_hw_end_scene();
-    shine_hw_acquire_next_ta();
-    assert(shine_hw_dma_faulted());
-    shine_hw_shutdown();
-    assert(shine_hw_dma_faulted());
-    assert(!shine_hw_init(&cfg));
-    assert(shine_hw_dma_faulted());
-    shine_hw_host_set_dma_stuck(false);
-    assert(shine_hw_init(&cfg));
-    assert(!shine_hw_dma_faulted());
-    shine_hw_shutdown();
-}
-
 int main(void)
 {
     test_scanout();
@@ -2563,6 +3170,7 @@ int main(void)
     test_scanout_offsets();
     test_scanout_offsets_doubled(320u);
     test_scanout_offsets_doubled(640u);
+    test_fields_stay_in_framebuffer();
     test_discard_scene();
     test_discard_before_commit();
     test_yuv420();
@@ -2587,7 +3195,12 @@ int main(void)
     test_unaligned_palette();
     test_palette_size();
     test_loop_without_flip();
+    test_waits_ignore_timer();
+    test_waits_end_without_blanks();
+    test_waits_outlast_many_polls();
     test_hung_render_recovery();
+    test_ta_timeout_spares_render();
+    test_recovery_empties_ready_queue();
     test_region_order();
     test_trans_mod_tile_culling(false);
     test_trans_mod_tile_culling(true);
@@ -2595,11 +3208,53 @@ int main(void)
     test_acquire_next_ta_without_flip_and_with_rtt();
     test_unshared_modifier_tail();
     test_zero_copy_shared_trans_mod_dma();
-    test_driver_hardening();
+    test_vram_alloc_too_large();
+    test_vram_move();
+    test_vram_free_refuses_small_vq();
+    test_small_vq_page_needs_two_blocks();
+    test_compact_needs_callback();
+    test_no_alloc_while_compacting();
+    test_compact_around_small_vq_page();
+    test_compact_full_block_list();
+    test_compact_single_block();
+    test_list_buffers_too_large();
+    test_submitted_scene_owns_buffers();
+    test_marked_opaque_needs_no_header();
+    test_closed_opaque_list();
+    test_shared_span_excludes_direct_writes();
+    test_shared_span_needs_header();
+    test_uncommitted_span_rejects_scene();
+    test_texture_target_bounds();
+    test_texture_taller_than_binning();
+    test_rejected_texture_scene();
+    test_texture_binning_timeout();
+    test_texture_render_ends_in_wait_callback();
+    test_texture_render_timeout();
+    test_flicker_free_clip();
+    test_texture_render_scale();
+    test_refused_mode();
+    test_pal_extended_height();
+    test_vga_320x240();
+    test_reconfigure_refuses_open_scene();
+    test_reconfigure_waits_for_binned_scene();
+    test_reconfigure_clears_list_ends();
+    test_background_plane();
+    test_background_covers_rendered_size();
+    test_reconfigure_keeps_background_and_blanking();
+    test_init_resets_background_and_blanking();
+    test_interlace_shows_on_field_zero();
+    test_flip_without_picture(false);
+    test_flip_without_picture(true);
+    test_longest_flip_interval(false);
+    test_longest_flip_interval(true);
+    test_flip_after_blanks_return();
+    test_release_ignores_earlier_switch();
+    test_reentrant_callback();
+    test_shutdown_drops_callbacks();
+    test_shutdown_drops_list_buffers();
+    test_init_after_failed_stop();
     test_vram_and_small_vq();
     test_render_to_texture_and_regs();
-    test_round2_hardening();
     test_host_hooks_and_cable_detect();
-    test_astra_pro_regressions();
     return 0;
 }

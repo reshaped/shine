@@ -1,32 +1,23 @@
-// Block projection, directional lighting, seam reuse, and near-plane clipping.
+// Block projection, directional lighting, and near-plane clipping.
 // XMTRX holds the unscaled bound camera between blocks for AABB culling.
 // Vertex loops temporarily load focal-scaled projected_camera, then restore it.
-#include "seams_priv.h"
+#include "finite.h"
+#include "tint.h"
 #include <shine/geometry.h>
+#include <shine/pipeline.h>
 #include <sh4zam/shz_mem.h>
-#include <string.h>
 
 enum {
     CACHE_LINE_BYTES      = 32u,
     OCRAM_BUDGET_BYTES    = 8192u,
     PACKED_PREFETCH_VERTS = 4u,
-    FLOAT_PREFETCH_VERTS  = 2u,
-    ARGB_ALPHA_MASK       = 0xff000000u,
-    ARGB_CHAN_MASK        = 0xffu
+    FLOAT_PREFETCH_VERTS  = 2u
 };
 
 _Static_assert(sizeof(ShineProjected) == CACHE_LINE_BYTES,
                "one projected point per cache line");
 _Static_assert(sizeof(ShineWorkspace) <= OCRAM_BUDGET_BYTES,
                "block exceeds operand RAM");
-
-// Read IEEE-754 bits directly so -ffast-math cannot assume finiteness.
-static inline bool finite_pos(const float *p)
-{
-    uint32_t bits;
-    memcpy(&bits, p, sizeof bits);
-    return (bits - 1u) < 0x7f7fffffu;
-}
 
 bool shine_pipeline_init(ShinePipeline *p, const ShineView *view)
 {
@@ -79,8 +70,6 @@ void shine_pipeline_bind(ShinePipeline *p, const ShineMesh *mesh,
     p->mesh = mesh;
     p->local = transform || grid;
     p->eye_ready = false;
-    p->seams = NULL;
-    p->cache = NULL;
 
     // Decode packed normal units in the lights, once per instance.
     float scale = grid ? (1.0f / (float)SHINE_PACKED_NORMAL_SCALE) : 1.0f;
@@ -148,72 +137,24 @@ static bool backfacing(const ShineBlock *block, shz_vec4_t eye)
     return gap > 0 && gap * gap > block->spread_squared * shz_vec3_magnitude_sqr(v);
 }
 
-static inline uint32_t tint(uint32_t argb, shz_vec3_t rgb)
-{
-    uint32_t red = (uint32_t)(rgb.x * ((argb >> 16) & ARGB_CHAN_MASK));
-    uint32_t green = (uint32_t)(rgb.y * ((argb >> 8) & ARGB_CHAN_MASK));
-    uint32_t blue = (uint32_t)(rgb.z * (argb & ARGB_CHAN_MASK));
-    return (argb & ARGB_ALPHA_MASK) | (red << 16) | (green << 8) | blue;
-}
-
-// Shared inputs are sparse and sorted by vertex. Culling can make any block
-// the first visitor to a shared slot. Cache regions are byte-addressed.
-typedef struct {
-    const uint32_t *next, *end;
-    uint8_t *valid;
-    uint32_t entry;
-} SeamStream;
-
-typedef struct {
-    SeamStream positions, normals;
-    unsigned char *points;
-    unsigned char *view_xy;
-    unsigned char *light;
-} Shared;
-
-static inline SeamStream seam_stream(const uint32_t *begin, const uint32_t *end, uint8_t *valid)
-{
-    return (SeamStream){begin, end, valid, begin == end ? SHINE_SEAM_NO_SLOT : *begin};
-}
-
-SHZ_FORCE_INLINE uint32_t seam_slot(SeamStream *stream, unsigned i)
-{
-    uint32_t entry = stream->entry;
-    if ((entry >> SHINE_SEAM_VERTEX_SHIFT) != i)
-        return SHINE_SEAM_NO_SLOT;
-    ++stream->next;
-    stream->entry = stream->next == stream->end ? SHINE_SEAM_NO_SLOT : *stream->next;
-    return entry & SHINE_SEAM_SLOT_MASK;
-}
-
 SHZ_FORCE_INLINE shz_vec3_t shade(const ShinePipeline *p, const ShineVertex *v,
                                   const ShinePackedVertex *packed, unsigned i,
-                                  const uint8_t *map, shz_vec3_t *cache, bool single,
-                                  Shared *shared)
+                                  const uint8_t *map, shz_vec3_t *cache, bool single)
 {
     if (map && map[i] != i)
         return cache[map[i]];
 
-    uint32_t slot = shared ? seam_slot(&shared->normals, i) : SHINE_SEAM_NO_SLOT;
+    shz_vec3_t n = packed ? shz_vec3_init(packed[i].nx, packed[i].ny, packed[i].nz)
+                          : shine_load3(&v[i].nx);
     shz_vec3_t rgb;
-    if (slot != SHINE_SEAM_NO_SLOT && shared->normals.valid[slot]) {
-        memcpy(&rgb, shared->light + (size_t)slot * sizeof(shz_vec3_t), sizeof rgb);
+    if (single) {
+        float d = shz_fipr(p->sun.x, p->sun.y, p->sun.z, 0, n.x, n.y, n.z, 0);
+        rgb = shz_vec3_scale(p->view->lights[0].color, shz_saturatef(d));
     } else {
-        shz_vec3_t n = packed ? shz_vec3_init(packed[i].nx, packed[i].ny, packed[i].nz)
-                              : shine_load3(&v[i].nx);
-        if (single) {
-            float d = shz_fipr(p->sun.x, p->sun.y, p->sun.z, 0, n.x, n.y, n.z, 0);
-            rgb = shz_vec3_scale(p->view->lights[0].color, shz_saturatef(d));
-        } else {
-            shz_vec4_t dots = shz_xmtrx_transform_vec4(shz_vec3_vec4(n, 0));
-            rgb = shz_vec4_dot3(shz_vec4_saturate(dots), p->red, p->green, p->blue);
-        }
-        rgb = shz_vec3_saturate(shz_vec3_add(rgb, p->view->ambient));
-        if (slot != SHINE_SEAM_NO_SLOT) {
-            memcpy(shared->light + (size_t)slot * sizeof(shz_vec3_t), &rgb, sizeof rgb);
-            shared->normals.valid[slot] = 1;
-        }
+        shz_vec4_t dots = shz_xmtrx_transform_vec4(shz_vec3_vec4(n, 0));
+        rgb = shz_vec4_dot3(shz_vec4_saturate(dots), p->red, p->green, p->blue);
     }
+    rgb = shz_vec3_saturate(shz_vec3_add(rgb, p->view->ambient));
     if (map)
         cache[i] = rgb;
     return rgb;
@@ -225,7 +166,7 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
                                          const ShineVertex *v, const ShinePackedVertex *packed,
                                          const ShineGrid *grid, unsigned count,
                                          const uint8_t *positions, const uint8_t *normals,
-                                         bool unlit, Shared *shared)
+                                         bool unlit)
 {
     const ShineView *view = p->view;
     float cx = view->width * 0.5f, cy = view->height * 0.5f;
@@ -244,23 +185,15 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
 #if SHZ_BACKEND == SHZ_SH4 && !defined(SHINE_OCRAM)
         shz_dcache_alloc_line(dst);
 #endif
-        uint32_t slot = shared ? seam_slot(&shared->positions, i) : SHINE_SEAM_NO_SLOT;
         if (positions && positions[i] != i) {
             dst->point = work->points[positions[i]].point;
             work->view_xy[i] = work->view_xy[positions[i]];
-            behind += dst->point.inverse_z == 0;
-        } else if (slot != SHINE_SEAM_NO_SLOT && shared->positions.valid[slot]) {
-            memcpy(&dst->point, shared->points + (size_t)slot * sizeof(ShinePoint),
-                   sizeof(ShinePoint));
-            memcpy(&work->view_xy[i], shared->view_xy + (size_t)slot * sizeof(shz_vec2_t),
-                   sizeof(shz_vec2_t));
             behind += dst->point.inverse_z == 0;
         } else {
             shz_vec3_t pos = packed ? shz_vec3_init(packed[i].x, packed[i].y, packed[i].z)
                                     : shine_load3(&v[i].x);
             shz_vec3_t eye = shz_xmtrx_transform_point3(pos);
-            shz_vec2_t vxy = shz_vec2_init(eye.x, eye.y);
-            work->view_xy[i] = vxy;
+            work->view_xy[i] = shz_vec2_init(eye.x, eye.y);
             if (__builtin_expect(eye.z >= view->near_z, 1)) {
                 float inv = shz_invf_fsrra(eye.z);
                 shine_store4(&dst->point.x, shz_fmaf(eye.x, inv, cx),
@@ -270,13 +203,6 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
                 ++behind;
             }
             ++transformed;
-            if (slot != SHINE_SEAM_NO_SLOT) {
-                memcpy(shared->points + (size_t)slot * sizeof(ShinePoint),
-                       &dst->point, sizeof(ShinePoint));
-                memcpy(shared->view_xy + (size_t)slot * sizeof(shz_vec2_t),
-                       &vxy, sizeof(shz_vec2_t));
-                shared->positions.valid[slot] = 1;
-            }
         }
         uint32_t color;
         if (packed) {
@@ -290,7 +216,7 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
             color = v[i].argb;
         }
         if (lights == 1)
-            color = tint(color, shade(p, v, packed, i, normals, work->light, true, shared));
+            color = tint(color, shade(p, v, packed, i, normals, work->light, true));
         else if (ambient)
             color = tint(color, p->ambient);
         dst->argb = color;
@@ -307,7 +233,7 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
         shz_xmtrx_load_4x4(p->local ? &p->local_directions : &p->directions);
         for (unsigned i = 0; i < count; ++i) {
             ShineProjected *dst = work->points + i;
-            shz_vec3_t rgb = shade(p, v, packed, i, normals, work->light, false, shared);
+            shz_vec3_t rgb = shade(p, v, packed, i, normals, work->light, false);
             dst->argb = tint(dst->argb, rgb);
         }
     }
@@ -323,39 +249,7 @@ ShineBlockResult shine_project_dynamic_mesh(const ShinePipeline *p,
         mesh->vertex_count < 3 || mesh->vertex_count > SHINE_BLOCK_VERTICES)
         return SHINE_BLOCK_INVALID;
     return project(p, work, mesh->vertices, NULL, NULL, mesh->vertex_count,
-                   NULL, NULL, unlit, NULL);
-}
-
-SHZ_FORCE_INLINE ShineBlockResult project_vertices(const ShinePipeline *p, const ShineBlock *block,
-                                                  bool unlit, ShineWorkspace *work, Shared *shared)
-{
-    const ShineMesh *mesh = p->mesh;
-    const uint8_t *positions = shine_position_map(mesh, block);
-    const uint8_t *normals = shine_normal_map(mesh, block);
-    if (mesh->grid)
-        return project(p, work, NULL, shine_packed_vertices(mesh, block), mesh->grid,
-                       block->vertex_count, positions, normals, unlit, shared);
-    return project(p, work, shine_vertices(mesh, block), NULL, NULL,
-                   block->vertex_count, positions, normals, unlit, shared);
-}
-
-// Isolate the stream cursors from the ordinary projection loop.
-static SHZ_NO_INLINE ShineBlockResult project_shared(ShinePipeline *p, const ShineBlock *block,
-                                                    const uint32_t *offset, bool unlit,
-                                                    ShineWorkspace *work)
-{
-    const ShineSeams *seams = p->seams;
-    const uint32_t *entries = seams->entries;
-    unsigned char *raw = p->cache;
-    uint8_t *valid = raw + shine_seam_valid_offset(seams->positions, seams->normals);
-    Shared shared = {
-        .positions = seam_stream(entries + offset[0], entries + offset[1], valid),
-        .normals = seam_stream(entries + offset[1], entries + offset[2], valid + seams->positions),
-        .points = raw + shine_seam_points_offset(),
-        .view_xy = raw + shine_seam_viewxy_offset(seams->positions),
-        .light = raw + shine_seam_light_offset(seams->positions)
-    };
-    return project_vertices(p, block, unlit, work, &shared);
+                   NULL, NULL, unlit);
 }
 
 ShineBlockResult shine_project_block(ShinePipeline *p, unsigned index, bool double_sided,
@@ -380,13 +274,13 @@ ShineBlockResult shine_project_block(ShinePipeline *p, unsigned index, bool doub
             return SHINE_BLOCK_BACKFACING;
     }
 
-    if (p->seams) {
-        const uint32_t *offset = p->seams->offsets + SHINE_SEAM_OFFSET_STRIDE * index;
-        if (offset[0] != offset[1] ||
-            (!unlit && view->light_count && offset[1] != offset[2]))
-            return project_shared(p, block, offset, unlit, work);
-    }
-    return project_vertices(p, block, unlit, work, NULL);
+    const uint8_t *positions = shine_position_map(mesh, block);
+    const uint8_t *normals = shine_normal_map(mesh, block);
+    if (!mesh->grid)
+        return project(p, work, shine_vertices(mesh, block), NULL, NULL,
+                       block->vertex_count, positions, normals, unlit);
+    return project(p, work, NULL, shine_packed_vertices(mesh, block), mesh->grid,
+                   block->vertex_count, positions, normals, unlit);
 }
 
 static uint32_t mix_color(uint32_t a, uint32_t b, float t)
@@ -395,55 +289,55 @@ static uint32_t mix_color(uint32_t a, uint32_t b, float t)
     for (unsigned shift = 0; shift < 32; shift += 8) {
         float from = (a >> shift) & ARGB_CHAN_MASK;
         float to = (b >> shift) & ARGB_CHAN_MASK;
-        result |= (uint32_t)(from + t * (to - from) + 0.5f) << shift;
+        result |= channel(from + t * (to - from) + 0.5f) << shift;
     }
     return result;
 }
 
 // Always interpolate from back to front. Adjacent triangles visit their
 // shared edge in opposite directions but need identical rounding at the cut.
-static void crossing_xy(const ShineView *view, const ShineProjected *back,
-                        const ShineProjected *front, float fx, float fy,
-                        ShineProjected *out)
+static void crossing(const ShineView *view, const ShineWorkspace *work,
+                     const ShineProjected *back, const ShineProjected *front,
+                     ShineProjected *out)
 {
     const ShinePoint *a = &back->point, *b = &front->point;
+    // The front point holds rounded pixels. A cut worked back from them would move.
+    shz_vec2_t xy = work->view_xy[front - work->points];
     float cx = view->width * 0.5f, cy = view->height * 0.5f;
     float t = shz_saturatef(shz_divf(view->near_z - a->z, b->z - a->z));
     float inv = shz_invf_fsrra(view->near_z);
-    out->point = (ShinePoint){cx + (a->x + t * (fx - a->x)) * inv,
-                              cy + (a->y + t * (fy - a->y)) * inv, view->near_z, inv};
+    out->point = (ShinePoint){cx + (a->x + t * (xy.x - a->x)) * inv,
+                              cy + (a->y + t * (xy.y - a->y)) * inv, view->near_z, inv};
     out->u = back->u + t * (front->u - back->u);
     out->v = back->v + t * (front->v - back->v);
     out->argb = mix_color(back->argb, front->argb, t);
     out->oargb = (back->oargb | front->oargb) ? mix_color(back->oargb, front->oargb, t) : 0;
 }
 
-static unsigned clip_triangle_xy(const ShineView *view,
-                                 const ShineProjected *const input[3],
-                                 const shz_vec2_t *const xy[3],
-                                 ShineClip *clip)
+unsigned shine_clip_workspace_triangle(const ShineView *view,
+                                       const ShineWorkspace *work,
+                                       unsigned ia, unsigned ib, unsigned ic,
+                                       ShineClip *clip)
 {
-    float cx = view->width * 0.5f, cy = view->height * 0.5f;
-    unsigned prev_i = 2;
+    const ShineProjected *const corners[3] = {
+        &work->points[ia], &work->points[ib], &work->points[ic]
+    };
+    const ShineProjected *prev = corners[2];
     unsigned n = 0, hits = 0;
     for (unsigned i = 0; i < 3; ++i) {
-        const ShineProjected *p = input[i];
-        const ShineProjected *prev = input[prev_i];
+        const ShineProjected *p = corners[i];
         if ((p->point.inverse_z == 0) != (prev->point.inverse_z == 0)) {
-            bool p_front = p->point.inverse_z != 0;
-            const ShineProjected *back = p_front ? prev : p;
-            const ShineProjected *front = p_front ? p : prev;
-            const shz_vec2_t *fxy = p_front ? xy[i] : xy[prev_i];
+            const ShineProjected *back = p->point.inverse_z ? prev : p;
+            const ShineProjected *front = p->point.inverse_z ? p : prev;
+            // A front corner on the near plane is its own cut.
             if (front->point.z > view->near_z) {
-                float fx = fxy ? fxy->x : (front->point.x - cx) * front->point.z;
-                float fy = fxy ? fxy->y : (front->point.y - cy) * front->point.z;
-                crossing_xy(view, back, front, fx, fy, &clip->edge[hits]);
+                crossing(view, work, back, front, &clip->edge[hits]);
                 clip->vertices[n++] = &clip->edge[hits++];
             }
         }
         if (p->point.inverse_z)
             clip->vertices[n++] = p;
-        prev_i = i;
+        prev = p;
     }
     if (n < 3)
         return 0;
@@ -455,27 +349,4 @@ static unsigned clip_triangle_xy(const ShineView *view,
         clip->vertices[3] = tmp;
     }
     return n;
-}
-
-unsigned shine_clip_triangle(const ShineView *view, const ShineProjected *a,
-                             const ShineProjected *b, const ShineProjected *c,
-                             ShineClip *clip)
-{
-    const ShineProjected *const input[3] = {a, b, c};
-    const shz_vec2_t *const xy[3] = {NULL, NULL, NULL};
-    return clip_triangle_xy(view, input, xy, clip);
-}
-
-unsigned shine_clip_workspace_triangle(const ShineView *view,
-                                       const ShineWorkspace *work,
-                                       unsigned ia, unsigned ib, unsigned ic,
-                                       ShineClip *clip)
-{
-    const ShineProjected *const input[3] = {
-        &work->points[ia], &work->points[ib], &work->points[ic]
-    };
-    const shz_vec2_t *const xy[3] = {
-        &work->view_xy[ia], &work->view_xy[ib], &work->view_xy[ic]
-    };
-    return clip_triangle_xy(view, input, xy, clip);
 }

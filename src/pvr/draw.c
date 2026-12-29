@@ -41,6 +41,21 @@ static inline bool emit_run(Renderer *r, const ShineMaterial *mat,
     return true;
 }
 
+// A flat triangle takes the color of its last corner, and a cut can replace
+// that corner. End each clipped triangle on a copy with the corner's color.
+static __attribute__((noinline)) void color_flat(ShineClip *clip, unsigned count,
+                                                 const ShineProjected *corner,
+                                                 ShineProjected last[2])
+{
+    for (unsigned i = 2; i < count; ++i) {
+        ShineProjected *p = &last[i - 2];
+        *p = *clip->vertices[i];
+        p->argb = corner->argb;
+        p->oargb = corner->oargb;
+        clip->vertices[i] = p;
+    }
+}
+
 // Zero inverse depth marks a point behind the near plane. Send intact
 // runs as strips and clip only triangles with vertices on both sides.
 static bool clip_strip(Renderer *r, const ShineMaterial *mat,
@@ -64,8 +79,11 @@ static bool clip_strip(Renderer *r, const ShineMaterial *mat,
         }
         if (a->point.inverse_z || b->point.inverse_z || c->point.inverse_z) {
             ShineClip clip;
+            ShineProjected last[2];
             unsigned count = shine_clip_workspace_triangle(
                 &r->view, &work, i & 1 ? ib : ia, i & 1 ? ia : ib, ic, &clip);
+            if (mat->flags & SHINE_FLAT)
+                color_flat(&clip, count, c, last);
             ++r->stats.clipped_triangles;
             if (count) {
                 unsigned need_hdr = bind_cost(r, mat);
@@ -201,8 +219,6 @@ void shine_emit_geometry(Renderer *r, const Geometry *g, ShineList list)
         return;
     }
 
-    if (model && model->seams)
-        shine_pipeline_reuse(&r->pipeline, model->seams, model->cache, model->seams->cache_bytes);
     unsigned first = model ? model->span[list].first : 0;
     unsigned end = model ? model->span[list].end : mesh->block_count;
     if (end > mesh->block_count) {

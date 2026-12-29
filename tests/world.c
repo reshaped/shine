@@ -335,9 +335,9 @@ static void test_world_draw(void)
 
 static void test_shadow_field(void)
 {
-    // Unit cube [0,10]^3
+    // The box is the cube [0, 10]^3. The planes stop it at x = 8.
     const ShineShadowPlane planes[6] = {
-        {-1, 0, 0,  0}, { 1, 0, 0, -10},
+        {-1, 0, 0,  0}, { 1, 0, 0,  -8},
         { 0,-1, 0,  0}, { 0, 1, 0, -10},
         { 0, 0,-1,  0}, { 0, 0, 1, -10},
     };
@@ -347,6 +347,7 @@ static void test_shadow_field(void)
     };
     const ShineShadowField field = {&hull, planes, 1};
     assert(shine_shadow_field_test(&field, 5.0f, 5.0f, 5.0f));
+    assert(!shine_shadow_field_test(&field, 9.0f, 5.0f, 5.0f));
     assert(!shine_shadow_field_test(&field, -0.1f, 5.0f, 5.0f));
     assert(!shine_shadow_field_test(&field, 10.1f, 5.0f, 5.0f));
 }
@@ -593,7 +594,7 @@ static void test_crossing_run(void) {
     shine_world_scene_begin(&dscene);
     uint32_t *dend = (uint32_t *)shine_world_scene_draw_ex(
         &dscene, &dframe, &c0_id, 1, SHINE_WLIST_OPAQUE,
-        dbuf, false, 32, &active_hdr, &dstats);
+        dbuf, false, 16, &active_hdr, &dstats);
     // Block 0 shares active_hdr, emitting 1 header instead of 2.
     // Block 1 crosses near_z=1.0 and enters occs[].
     assert(dstats.headers_emitted == 1);
@@ -619,7 +620,7 @@ static void test_crossing_run(void) {
         occ_count = 0;
         shine_world_scene_begin(&dscene);
         assert(shine_world_scene_draw_ex(&dscene, &dframe, &c0_id, 1,
-                SHINE_WLIST_OPAQUE, repeat, false, 32, &active_hdr, NULL) == repeat + 64);
+                SHINE_WLIST_OPAQUE, repeat, false, 16, &active_hdr, NULL) == repeat + 64);
         assert(occ_count == 0);
         assert(!memcmp(dbuf, repeat, sizeof dbuf));
     }
@@ -740,7 +741,7 @@ static void test_wall_occlusion(void)
     ShineWorldStats stats = {0};
     shine_world_scene_begin(&scene);
     shine_world_scene_draw_prepared(&scene, &frame, &cid, 1, SHINE_WLIST_OPAQUE,
-                                    out, false, 64, &stats);
+                                    out, false, 16, &stats);
     assert(wall.area > 640.0f * 480.0f * 0.5f);
     assert(stats.blocks_tested == 4);
     assert(stats.blocks_frustum_culled == 1);
@@ -764,7 +765,7 @@ static void test_wall_occlusion(void)
     const float vis_lo[3] = {10.5f, -0.1f, 10.0f};
     const float vis_hi[3] = {10.75f, 0.1f, 10.2f};
     assert(!shine_pvr_wall_hides(&off_wall, vis_lo, vis_hi, &off_proj));
-    // x_view = 0.2 at z = 10 projects to x = 224 inside [0, 396] (hidden).
+    // x_view = 0.2 at z = 10 projects to x = 166.4 inside [0, 396] (hidden).
     const float hid_lo[3] = {0.1f, -0.1f, 10.0f};
     const float hid_hi[3] = {0.3f,  0.1f, 10.2f};
     assert(shine_pvr_wall_hides(&off_wall, hid_lo, hid_hi, &off_proj));
@@ -780,7 +781,7 @@ static void test_wall_occlusion(void)
     ShineWorldStats stats2 = {0};
     shine_world_scene_begin(&scene);
     shine_world_scene_draw_prepared(&scene, &frame, &cid, 1, SHINE_WLIST_OPAQUE,
-                                    out2, false, 64, &stats2);
+                                    out2, false, 16, &stats2);
     assert(stats2.corners_emitted == 10);
     assert(memcmp(out, out2, (stats2.headers_emitted + stats2.corners_emitted) * 32u) == 0);
 
@@ -800,28 +801,29 @@ static void test_wall_occlusion(void)
     void *bad_ret = shine_world_scene_draw_prepared(&scene, &frame, &cid, 1,
                                                     SHINE_WLIST_OPAQUE,
                                                     (uint8_t *)out2 + 4, false,
-                                                    64, &bad_stats);
+                                                    16, &bad_stats);
     assert(bad_ret == (uint8_t *)out2 + 4 && bad_stats.lists_full == 1);
 }
 
-static void test_round2_world(void)
-{
-    typedef struct {
-        ShineWorldHeader hdr;
-        ShineWorldMaterialDesc mat;
-        ShineWorldBlock block;
-        ShineWorldCell cell;
-        uint16_t ref;
-        uint16_t pad;
-        ShineWorldPos pos[3];
-        ShineWorldCorner32 c[3];
-    } OneBlockBlob;
+// A single opaque, textured triangle that faces both ways.
+typedef struct {
+    ShineWorldHeader hdr;
+    ShineWorldMaterialDesc mat;
+    ShineWorldBlock block;
+    ShineWorldCell cell;
+    uint16_t ref;
+    uint16_t pad;
+    ShineWorldPos pos[3];
+    ShineWorldCorner32 c[3];
+} OneBlockBlob;
 
-    OneBlockBlob blob;
-    memset(&blob, 0, sizeof blob);
-    blob.hdr = (ShineWorldHeader){
+static void build_one_block(OneBlockBlob *b, ShineWorldPos p0, ShineWorldPos p1,
+                            ShineWorldPos p2)
+{
+    memset(b, 0, sizeof *b);
+    b->hdr = (ShineWorldHeader){
         .magic = SHINE_WORLD_MAGIC, .version = SHINE_WORLD_VERSION,
-        .total_bytes = sizeof blob, .block_count = 1, .material_count = 1,
+        .total_bytes = sizeof *b, .block_count = 1, .material_count = 1,
         .cell_count = 1, .ref_count = 1,
         .blocks_offset = (uint32_t)offsetof(OneBlockBlob, block),
         .materials_offset = (uint32_t)offsetof(OneBlockBlob, mat),
@@ -829,35 +831,64 @@ static void test_round2_world(void)
         .refs_offset = (uint32_t)offsetof(OneBlockBlob, ref),
         .data_offset = (uint32_t)offsetof(OneBlockBlob, pos)
     };
-    // Two-sided opaque GREATER depth-writing UV32 textured material.
-    blob.mat = (ShineWorldMaterialDesc){
+    b->mat = (ShineWorldMaterialDesc){
         .pcw = 0x8080000au, .isp = 0x82800000u, .tsp_base = 0x22800000u,
         .tex_index = 1, .list = SHINE_WLIST_OPAQUE, .flags = SHINE_WFLAG_TEXTURED
     };
-    blob.cell.count[SHINE_WLIST_OPAQUE] = 1;
-    blob.c[0] = (ShineWorldCorner32){0, 0, 0.0f, 0.0f, 0xffffffffu};
-    blob.c[1] = (ShineWorldCorner32){16, 0, 1.0f, 0.0f, 0xffffffffu};
-    blob.c[2] = (ShineWorldCorner32){32, SHINE_CORNER_EOL, 0.5f, 1.0f, 0xffffffffu};
+    b->block = (ShineWorldBlock){
+        .low = {fminf(p0.x, fminf(p1.x, p2.x)), fminf(p0.y, fminf(p1.y, p2.y)),
+                fminf(p0.z, fminf(p1.z, p2.z))},
+        .high = {fmaxf(p0.x, fmaxf(p1.x, p2.x)), fmaxf(p0.y, fmaxf(p1.y, p2.y)),
+                 fmaxf(p0.z, fmaxf(p1.z, p2.z))},
+        .pos_count = 3, .corner_count = 3, .material = 0,
+        .list = SHINE_WLIST_OPAQUE, .flags = SHINE_WFLAG_TEXTURED,
+        .pos_offset = (uint32_t)offsetof(OneBlockBlob, pos),
+        .corner_offset = (uint32_t)offsetof(OneBlockBlob, c),
+        .tan_sq = -1.0f
+    };
+    b->cell.count[SHINE_WLIST_OPAQUE] = 1;
+    b->pos[0] = p0;
+    b->pos[1] = p1;
+    b->pos[2] = p2;
+    b->c[0] = (ShineWorldCorner32){0, 0, 0.0f, 0.0f, 0xffffffffu};
+    b->c[1] = (ShineWorldCorner32){16, 0, 1.0f, 0.0f, 0xffffffffu};
+    b->c[2] = (ShineWorldCorner32){32, SHINE_CORNER_EOL, 0.5f, 1.0f, 0xffffffffu};
+}
 
-    // HOT_WORLD-01: binary32 midpoint rounding on Z=[16777218, 16777220] with
-    // translation -16777218 and near_z=0.5 must use checked projection.
+static ShineWorldView one_block_view(float near_z)
+{
+    return (ShineWorldView){
+        .scale_x = 320.0f, .scale_y = -240.0f, .cx = 320.0f, .cy = 240.0f,
+        .near_z = near_z, .width = 640.0f, .height = 480.0f
+    };
+}
+
+static ShineWorldStats draw_one_block(ShineWorldScene *scene, const ShineWorldFrame *frame,
+                                      uint32_t out[8 * 8])
+{
+    ShineWorldStats st = {0};
+    uint16_t cid = 0;
+    shine_world_scene_begin(scene);
+    shine_world_scene_draw_prepared(scene, frame, &cid, 1, SHINE_WLIST_OPAQUE,
+                                    out, false, 8, &st);
+    return st;
+}
+
+// The middle of each depth range lies halfway between two floats. It rounds up
+// in the first range and down in the second. Either way the vertex at depth 0
+// must be clipped, so no inverse depth may exceed 1 / near_z.
+static void test_rounding_at_the_near_plane(void)
+{
     const float z_pairs[2][2] = {
         {16777218.0f, 16777220.0f},
         {16777216.0f, 16777218.0f}
     };
     for (unsigned d = 0; d < 2; ++d) {
         float zlo = z_pairs[d][0], zhi = z_pairs[d][1];
-        blob.pos[0] = (ShineWorldPos){-0.1f, -0.1f, zlo};
-        blob.pos[1] = (ShineWorldPos){ 0.1f, -0.1f, zhi};
-        blob.pos[2] = (ShineWorldPos){ 0.0f,  0.1f, zhi};
-        blob.block = (ShineWorldBlock){
-            .low = {-0.1f, -0.1f, zlo}, .high = {0.1f, 0.1f, zhi},
-            .pos_count = 3, .corner_count = 3, .material = 0,
-            .list = SHINE_WLIST_OPAQUE, .flags = SHINE_WFLAG_TEXTURED,
-            .pos_offset = (uint32_t)offsetof(OneBlockBlob, pos),
-            .corner_offset = (uint32_t)offsetof(OneBlockBlob, c),
-            .tan_sq = -1.0f
-        };
+        OneBlockBlob blob;
+        build_one_block(&blob, (ShineWorldPos){-0.1f, -0.1f, zlo},
+                        (ShineWorldPos){0.1f, -0.1f, zhi},
+                        (ShineWorldPos){0.0f, 0.1f, zhi});
         ShineWorldScene scene;
         ShinePvrHeader hdrs[1];
         uint16_t stamps[1];
@@ -866,21 +897,13 @@ static void test_round2_world(void)
 
         shz_mat4x4_t vm;
         shz_mat4x4_init_translation(&vm, 0.0f, 0.0f, -zlo);
-        ShineWorldView view = {
-            .scale_x = 320.0f, .scale_y = -240.0f, .cx = 320.0f, .cy = 240.0f,
-            .near_z = 0.5f, .width = 640.0f, .height = 480.0f
-        };
+        ShineWorldView view = one_block_view(0.5f);
         ShineWorldFrame frame;
         assert(shine_world_frame_prepare(&frame, &vm, &view));
-        alignas(32) uint32_t out[64] = {0};
-        ShineWorldStats st = {0};
-        uint16_t cid = 0;
-        shine_world_scene_begin(&scene);
-        shine_world_scene_draw_prepared(&scene, &frame, &cid, 1, SHINE_WLIST_OPAQUE,
-                                        out, false, 64, &st);
+        alignas(32) uint32_t out[8 * 8] = {0};
+        ShineWorldStats st = draw_one_block(&scene, &frame, out);
         assert(st.triangles_clipped == 1);
         assert(st.corners_emitted == 4);
-        // Every emitted vertex inv_z must be finite and <= 1/near_z = 2.0.
         for (unsigned v = 1; v <= 4; ++v) {
             uint32_t bits = out[v * 8 + 3];
             float inv_z;
@@ -889,13 +912,16 @@ static void test_round2_world(void)
                    inv_z > 0.0f && inv_z <= 2.001f);
         }
     }
+}
 
-    // HOT_WORLD-02: clearing near-plane bit (active_planes = 0x1e) still checks near_z.
-    blob.pos[0] = (ShineWorldPos){-0.1f, -0.1f, 0.5f};
-    blob.pos[1] = (ShineWorldPos){ 0.1f, -0.1f, 0.5f};
-    blob.pos[2] = (ShineWorldPos){ 0.0f,  0.1f, 0.5f};
-    blob.block.low[2] = 0.5f;
-    blob.block.high[2] = 0.5f;
+// A caller may drop the near plane from active_planes, but geometry nearer than
+// near_z must still be culled.
+static void test_near_plane_is_mandatory(void)
+{
+    OneBlockBlob blob;
+    build_one_block(&blob, (ShineWorldPos){-0.1f, -0.1f, 0.5f},
+                    (ShineWorldPos){0.1f, -0.1f, 0.5f},
+                    (ShineWorldPos){0.0f, 0.1f, 0.5f});
     ShineWorldScene scene;
     ShinePvrHeader hdrs[1];
     uint16_t stamps[1];
@@ -903,64 +929,178 @@ static void test_round2_world(void)
     assert(shine_world_scene_bind(&scene, test_resolve, NULL) == 1);
     shz_mat4x4_t id;
     shz_mat4x4_init_identity(&id);
-    ShineWorldView view = {
-        .scale_x = 320.0f, .scale_y = -240.0f, .cx = 320.0f, .cy = 240.0f,
-        .near_z = 1.0f, .width = 640.0f, .height = 480.0f
-    };
+    ShineWorldView view = one_block_view(1.0f);
     ShineWorldFrame frame;
     assert(shine_world_frame_prepare(&frame, &id, &view));
-    frame.active_planes = 0x1eu;
-    alignas(32) uint32_t out[64] = {0};
-    ShineWorldStats st = {0};
-    uint16_t cid = 0;
-    shine_world_scene_begin(&scene);
-    shine_world_scene_draw_prepared(&scene, &frame, &cid, 1, SHINE_WLIST_OPAQUE,
-                                    out, false, 64, &st);
+    frame.active_planes = 0x1eu; // every base plane but the near one
+    alignas(32) uint32_t out[8 * 8] = {0};
+    ShineWorldStats st = draw_one_block(&scene, &frame, out);
     assert(st.corners_emitted == 0 && st.blocks_frustum_culled == 1);
+}
 
-    // HOT_WORLD-03: near-axis cone cancellation (1, 0, -8192) must retain block.
-    blob.pos[0] = (ShineWorldPos){-1.0f, -1.0f, 0.0f};
-    blob.pos[1] = (ShineWorldPos){ 1.0f, -1.0f, 0.0f};
-    blob.pos[2] = (ShineWorldPos){ 0.0f,  1.0f, 0.0f};
-    blob.block.low[0] = -1.0f; blob.block.low[1] = -1.0f; blob.block.low[2] = 0.0f;
-    blob.block.high[0] = 1.0f; blob.block.high[1] = 1.0f; blob.block.high[2] = 0.0f;
-    blob.block.flags = SHINE_WFLAG_TEXTURED | SHINE_WFLAG_HAS_CONE;
-    blob.block.axis[0] = 0.0f; blob.block.axis[1] = 0.0f; blob.block.axis[2] = 1.0f;
+// The eye is 8192 units along the cone's axis and 1 unit off it. A float drops
+// the 1 from the squared distance, 2^26 + 1. The block must still be drawn.
+static void test_cone_near_its_axis(void)
+{
+    OneBlockBlob blob;
+    build_one_block(&blob, (ShineWorldPos){-1.0f, -1.0f, 0.0f},
+                    (ShineWorldPos){1.0f, -1.0f, 0.0f},
+                    (ShineWorldPos){0.0f, 1.0f, 0.0f});
+    blob.block.flags |= SHINE_WFLAG_HAS_CONE;
+    blob.block.axis[2] = 1.0f;
     blob.block.tan_sq = 268435456.0f;
     blob.block.r_over_cos = 1024.0f;
+    ShineWorldScene scene;
+    ShinePvrHeader hdrs[1];
+    uint16_t stamps[1];
     assert(shine_world_scene_open(&scene, &blob, sizeof blob, hdrs, stamps));
     assert(shine_world_scene_bind(&scene, test_resolve, NULL) == 1);
     shz_mat4x4_t eye_m;
     shz_mat4x4_init_translation(&eye_m, -1.0f, 0.0f, 8192.0f);
+    ShineWorldView view = one_block_view(1.0f);
     view.has_eye = true;
-    view.eye_x = 1.0f; view.eye_y = 0.0f; view.eye_z = -8192.0f;
+    view.eye_x = 1.0f;
+    view.eye_z = -8192.0f;
+    ShineWorldFrame frame;
     assert(shine_world_frame_prepare(&frame, &eye_m, &view));
-    st = (ShineWorldStats){0};
-    shine_world_scene_begin(&scene);
-    shine_world_scene_draw_prepared(&scene, &frame, &cid, 1, SHINE_WLIST_OPAQUE,
-                                    out, false, 64, &st);
+    alignas(32) uint32_t out[8 * 8] = {0};
+    ShineWorldStats st = draw_one_block(&scene, &frame, out);
     assert(st.blocks_cone_culled == 0 && st.blocks_drawn == 1);
+}
 
-    // HOT_WORLD-04: one-sided CW-culled header must not collect ground occluders.
-    blob.pos[0] = (ShineWorldPos){-4.0f, -2.0f, 0.5f};
-    blob.pos[1] = (ShineWorldPos){ 4.0f, -2.0f, 4.0f};
-    blob.pos[2] = (ShineWorldPos){ 0.0f, -2.0f, 4.0f};
-    blob.block.low[0] = -4.0f; blob.block.low[1] = -2.0f; blob.block.low[2] = 0.5f;
-    blob.block.high[0] = 4.0f; blob.block.high[1] = -2.0f; blob.block.high[2] = 4.0f;
-    blob.block.flags = SHINE_WFLAG_TEXTURED;
-    blob.block.tan_sq = -1.0f;
-    blob.mat.isp = 0x82800000u | (3u << 27); // CW backface culling
-    assert(shine_world_scene_open(&scene, &blob, sizeof blob, hdrs, stamps));
+// The hardware may cull a one-sided face, so only a two-sided floor counts as
+// hiding what lies behind it.
+static void test_culled_floor_hides_nothing(void)
+{
+    for (unsigned two_sided = 0; two_sided < 2; ++two_sided) {
+        OneBlockBlob blob;
+        build_one_block(&blob, (ShineWorldPos){-4.0f, -2.0f, 0.5f},
+                        (ShineWorldPos){4.0f, -2.0f, 16.0f},
+                        (ShineWorldPos){-4.0f, -2.0f, 16.0f});
+        if (!two_sided)
+            blob.mat.isp |= 3u << 27; // cull clockwise faces
+        ShineWorldScene scene;
+        ShinePvrHeader hdrs[1];
+        uint16_t stamps[1];
+        assert(shine_world_scene_open(&scene, &blob, sizeof blob, hdrs, stamps));
+        assert(shine_world_scene_bind(&scene, test_resolve, NULL) == 1);
+        shz_mat4x4_t id;
+        shz_mat4x4_init_identity(&id);
+        ShineWorldView view = one_block_view(1.0f);
+        ShineWorldFrame frame;
+        assert(shine_world_frame_prepare(&frame, &id, &view));
+        ShineOccluder occ[4];
+        unsigned occ_count = 0;
+        shine_world_frame_collect_occluders(&frame, occ, &occ_count, 4, 300.0f);
+        alignas(32) uint32_t out[8 * 8] = {0};
+        assert(draw_one_block(&scene, &frame, out).blocks_drawn == 1);
+        assert(occ_count == two_sided);
+    }
+}
+
+typedef struct {
+    ShineWorldHeader hdr;
+    ShineWorldMaterialDesc mat;
+    ShineWorldBlock block;
+    ShineWorldCell cell;
+    uint16_t ref;
+    uint16_t pad;
+    ShineWorldPos pos[7];
+    uint32_t corners[7 * 4]; // room for the widest layout
+} LayoutBlob;
+
+// Strips of three and four corners. A block takes seven at once, so pairs leave one over.
+// With seven positions each corner is transformed as it is sent. With four they are projected first.
+static void check_layout(ShineCornerMode mode, bool textured, unsigned positions)
+{
+    static const uint16_t rgb565[3] = {0xf800u, 0x07e0u, 0x001fu};
+    static const uint32_t argb[3] = {0xffff0000u, 0xff00ff00u, 0xff0000ffu};
+    bool uv16 = mode != SHINE_CORNER_UV32;
+    uint8_t flags = (uint8_t)((textured ? SHINE_WFLAG_TEXTURED : SHINE_WFLAG_PLAIN) |
+                              (uv16 ? SHINE_WFLAG_UV16 : 0));
+    LayoutBlob b = {
+        .hdr = {
+            .magic = SHINE_WORLD_MAGIC, .version = SHINE_WORLD_VERSION,
+            .total_bytes = sizeof b, .block_count = 1, .material_count = 1,
+            .cell_count = 1, .ref_count = 1,
+            .blocks_offset = (uint32_t)offsetof(LayoutBlob, block),
+            .materials_offset = (uint32_t)offsetof(LayoutBlob, mat),
+            .cells_offset = (uint32_t)offsetof(LayoutBlob, cell),
+            .refs_offset = (uint32_t)offsetof(LayoutBlob, ref),
+            .data_offset = (uint32_t)offsetof(LayoutBlob, pos)
+        },
+        .mat = {
+            .pcw = 0x80800002u | (textured ? 8u | uv16 : 0u),
+            .isp = 0x80800000u | (textured ? 0x02000000u | (uint32_t)uv16 << 22 : 0u),
+            .tsp_base = 0x22800000u, .list = SHINE_WLIST_OPAQUE, .flags = flags
+        },
+        .block = {
+            .low = {-1.0f, -1.0f, 2.0f}, .high = {1.0f, 1.0f, 4.0f},
+            .pos_count = (uint16_t)positions, .corner_count = 7,
+            .list = SHINE_WLIST_OPAQUE, .flags = flags,
+            .pos_offset = (uint32_t)offsetof(LayoutBlob, pos),
+            .corner_offset = (uint32_t)offsetof(LayoutBlob, corners),
+            .tan_sq = -1.0f, .corner_mode = mode
+        },
+        .cell.count[SHINE_WLIST_OPAQUE] = 1
+    };
+    for (unsigned i = 0; i < positions; ++i)
+        b.pos[i] = (ShineWorldPos){(float)i / 8.0f, i & 1 ? 1.0f : -1.0f, i & 2 ? 2.0f : 4.0f};
+    for (unsigned i = 0; i < 7; ++i) {
+        uint16_t offset = (uint16_t)(i % positions << SHINE_CORNER_POS_SHIFT);
+        uint16_t eol = i == 2 || i == 6 ? SHINE_CORNER_EOL : 0;
+        float u = (float)i / 4.0f, v = 1.0f - u;
+        uint32_t uv = shine_uv16_pack(u, v);
+        if (mode == SHINE_CORNER_UV32)
+            ((ShineWorldCorner32 *)b.corners)[i] =
+                (ShineWorldCorner32){offset, eol, u, v, argb[i % 3]};
+        else if (mode == SHINE_CORNER_UV16)
+            ((ShineWorldCorner16 *)b.corners)[i] =
+                (ShineWorldCorner16){offset, eol, uv, argb[i % 3]};
+        else
+            ((ShineWorldCorner8 *)b.corners)[i] = (ShineWorldCorner8){
+                offset | eol, mode == SHINE_CORNER_INDEXED ? (uint16_t)(i % 3) : rgb565[i % 3], uv};
+    }
+    if (mode == SHINE_CORNER_INDEXED) {
+        uint32_t *palette = b.corners + 7 * sizeof(ShineWorldCorner8) / sizeof *b.corners;
+        *palette = 3;
+        memcpy(palette + 1, argb, sizeof argb);
+    }
+
+    ShineWorldScene scene;
+    ShinePvrHeader hdrs[1];
+    uint16_t stamps[1];
+    assert(shine_world_scene_open(&scene, &b, sizeof b, hdrs, stamps));
     assert(shine_world_scene_bind(&scene, test_resolve, NULL) == 1);
-    view.has_eye = false;
+    shz_mat4x4_t id;
+    shz_mat4x4_init_identity(&id);
+    ShineWorldView view = one_block_view(1.0f);
+    ShineWorldFrame frame;
     assert(shine_world_frame_prepare(&frame, &id, &view));
-    ShineOccluder occ[4];
-    unsigned occ_count = 0;
-    shine_world_frame_collect_occluders(&frame, occ, &occ_count, 4, 300.0f);
-    shine_world_scene_begin(&scene);
-    shine_world_scene_draw_prepared(&scene, &frame, &cid, 1, SHINE_WLIST_OPAQUE,
-                                    out, false, 64, &st);
-    assert(occ_count == 0);
+    alignas(32) uint32_t out[8 * 8] = {0};
+    assert(draw_one_block(&scene, &frame, out).corners_emitted == 7);
+    for (unsigned i = 0; i < 7; ++i) {
+        const uint32_t *packet = out + 8 * (i + 1);
+        const ShineWorldPos *p = &b.pos[i % positions];
+        float point[3], uv[2] = {(float)i / 4.0f, 1.0f - (float)i / 4.0f};
+        memcpy(point, packet + 1, sizeof point);
+        assert(packet[0] == (i == 2 || i == 6 ? 0xf0000000u : 0xe0000000u));
+        assert(approx(point[0], 320.0f + 320.0f * p->x / p->z, 0.001f) &&
+               approx(point[1], 240.0f - 240.0f * p->y / p->z, 0.001f) &&
+               approx(point[2], 1.0f / p->z, 0.00001f));
+        if (textured && uv16)
+            assert(packet[4] == shine_uv16_pack(uv[0], uv[1]));
+        else if (textured)
+            assert(!memcmp(packet + 4, uv, sizeof uv));
+        assert(packet[6] == argb[i % 3]);
+    }
+}
+
+static void test_layouts(void)
+{
+    for (int mode = SHINE_CORNER_UV32; mode <= SHINE_CORNER_INDEXED; ++mode)
+        for (unsigned path = 0; path < 4; ++path)
+            check_layout((ShineCornerMode)mode, path & 1, path & 2 ? 4 : 7);
 }
 
 int main(int argc, char **argv)
@@ -972,7 +1112,11 @@ int main(int argc, char **argv)
     test_world_draw();
     test_shadow_field();
     test_wall_occlusion();
-    test_round2_world();
+    test_rounding_at_the_near_plane();
+    test_near_plane_is_mandatory();
+    test_cone_near_its_axis();
+    test_culled_floor_hides_nothing();
+    test_layouts();
     puts("world tests passed");
     return 0;
 }

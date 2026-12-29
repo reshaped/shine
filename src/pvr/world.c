@@ -318,9 +318,9 @@ project_positions_fast(const ShineWorldPos *src, unsigned count, float cx, float
     }
 }
 
-// Checked projection for near-crossing blocks. Points behind near_z store
-// (u, v, 0, z) for exact near-plane clipping. Pairs front vertices to overlap
-// XMTRX FTRV with reciprocal latency.
+// Checked projection for near-crossing blocks. A point behind near_z gets an
+// inverse depth of zero. view_xy keeps every point's X and Y for exact clipping.
+// Pairs front vertices to overlap XMTRX FTRV with reciprocal latency.
 static __attribute__((noinline)) unsigned
 project_positions_checked(const ShineWorldPos *src, unsigned count,
                           float cx, float cy, float near_z)
@@ -394,7 +394,8 @@ typedef struct {
 
 static inline uint32_t lerp_argb(uint32_t a, uint32_t b, float t)
 {
-    uint32_t ti = (uint32_t)(t * 256.0f + 0.5f);
+    // The SH-4 converts floats only to signed integers.
+    uint32_t ti = (uint32_t)(int32_t)(t * 256.0f + 0.5f);
     if (ti > 256u)
         ti = 256u;
     uint32_t it = 256u - ti;
@@ -576,382 +577,162 @@ static inline uint32_t unpack_rgb565(uint16_t c)
     return 0xff000000u | rb | ((rb >> 5) & 0x070007u) | g | ((g >> 6) & 0x000300u);
 }
 
-#define EMIT_C8_PLAIN(c, col) do {                                            \
-    uint32_t pf = (c)->pos_flags;                                             \
-    uint32_t cmd = SHINE_PVR_VERTEX | ((pf & SHINE_CORNER_EOL) << 16);        \
-    sq = shine_sq_emit_vtx_plain_pos(sq, cmd,                                 \
-                                     pos_base + (pf & SHINE_CORNER_POS_MASK), \
-                                     (col));                                  \
-} while (0)
-
-#define EMIT_C8_TEX(c, col) do {                                              \
-    uint32_t pf = (c)->pos_flags;                                             \
-    uint32_t cmd = SHINE_PVR_VERTEX | ((pf & SHINE_CORNER_EOL) << 16);        \
-    sq = shine_sq_emit_vtx16_pos(sq, cmd,                                     \
-                                 pos_base + (pf & SHINE_CORNER_POS_MASK),     \
-                                 (c)->uv16, (col));                           \
-} while (0)
-
-// Stream one unclipped 8-byte palette-indexed block (2 corners per SQ pair).
-static inline uint32_t *stream_corners_indexed(uint32_t *sq,
-                                               const ShineWorldCorner8 *corners,
-                                               unsigned count, bool plain,
-                                               const uint32_t *palette)
+static inline uint32_t corner_command(const uint8_t *raw, ShineCornerMode mode)
 {
-    const uint8_t *pos_base = (const uint8_t *)world_pos;
-    if (plain) {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 8)
-                SHZ_PREFETCH(corners + 8);
-            EMIT_C8_PLAIN(corners + 0, palette[corners[0].rgb565]);
-            EMIT_C8_PLAIN(corners + 1, palette[corners[1].rgb565]);
-        }
-        if (count)
-            EMIT_C8_PLAIN(corners, palette[corners->rgb565]);
-    } else {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 8)
-                SHZ_PREFETCH(corners + 8);
-            EMIT_C8_TEX(corners + 0, palette[corners[0].rgb565]);
-            EMIT_C8_TEX(corners + 1, palette[corners[1].rgb565]);
-        }
-        if (count)
-            EMIT_C8_TEX(corners, palette[corners->rgb565]);
-    }
-    return sq;
+    uint32_t word = world_corner_word(raw);
+    if (mode >= SHINE_CORNER_COMPACT)
+        word <<= 16;
+    return SHINE_PVR_VERTEX | (word & (SHINE_CORNER_EOL << 16));
 }
 
-// Stream one unclipped 8-byte compact RGB565+UV16 block (2 corners per SQ pair).
-static inline uint32_t *stream_corners_compact(uint32_t *sq,
-                                               const ShineWorldCorner8 *corners,
-                                               unsigned count, bool plain)
-{
-    const uint8_t *pos_base = (const uint8_t *)world_pos;
-    if (plain) {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 8)
-                SHZ_PREFETCH(corners + 8);
-            EMIT_C8_PLAIN(corners + 0, unpack_rgb565(corners[0].rgb565));
-            EMIT_C8_PLAIN(corners + 1, unpack_rgb565(corners[1].rgb565));
-        }
-        if (count)
-            EMIT_C8_PLAIN(corners, unpack_rgb565(corners->rgb565));
-    } else {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 8)
-                SHZ_PREFETCH(corners + 8);
-            EMIT_C8_TEX(corners + 0, unpack_rgb565(corners[0].rgb565));
-            EMIT_C8_TEX(corners + 1, unpack_rgb565(corners[1].rgb565));
-        }
-        if (count)
-            EMIT_C8_TEX(corners, unpack_rgb565(corners->rgb565));
-    }
-    return sq;
-}
-
-// Stream one unclipped 12-byte UV16 block straight to Store Queues.
-static inline uint32_t *stream_corners_uv16(uint32_t *sq,
-                                            const ShineWorldCorner16 *corners,
-                                            unsigned count, bool plain)
-{
-    const uint8_t *pos_base = (const uint8_t *)world_pos;
-    if (plain) {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 4)
-                SHZ_PREFETCH(corners + 4);
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx_plain_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                             corners[0].argb);
-            uint32_t c1 = SHINE_PVR_VERTEX | ((uint32_t)corners[1].flags << 16);
-            sq = shine_sq_emit_vtx_plain_pos(sq, c1, pos_base + corners[1].pos_offset,
-                                             corners[1].argb);
-        }
-        if (count) {
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx_plain_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                             corners[0].argb);
-        }
-    } else {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 4)
-                SHZ_PREFETCH(corners + 4);
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx16_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                         corners[0].uv16, corners[0].argb);
-            uint32_t c1 = SHINE_PVR_VERTEX | ((uint32_t)corners[1].flags << 16);
-            sq = shine_sq_emit_vtx16_pos(sq, c1, pos_base + corners[1].pos_offset,
-                                         corners[1].uv16, corners[1].argb);
-        }
-        if (count) {
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx16_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                         corners[0].uv16, corners[0].argb);
-        }
-    }
-    return sq;
-}
-
-// Stream one unclipped 16-byte float-UV block straight to Store Queues.
-static inline uint32_t *stream_corners_uv32(uint32_t *sq,
-                                            const ShineWorldCorner32 *corners,
-                                            unsigned count, bool plain)
-{
-    const uint8_t *pos_base = (const uint8_t *)world_pos;
-    if (plain) {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 4)
-                SHZ_PREFETCH(corners + 4);
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx_plain_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                             corners[0].argb);
-            uint32_t c1 = SHINE_PVR_VERTEX | ((uint32_t)corners[1].flags << 16);
-            sq = shine_sq_emit_vtx_plain_pos(sq, c1, pos_base + corners[1].pos_offset,
-                                             corners[1].argb);
-        }
-        if (count) {
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx_plain_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                             corners[0].argb);
-        }
-    } else {
-        for (; count >= 2; count -= 2, corners += 2) {
-            if (count > 4)
-                SHZ_PREFETCH(corners + 4);
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                       &corners[0].u, corners[0].argb);
-            uint32_t c1 = SHINE_PVR_VERTEX | ((uint32_t)corners[1].flags << 16);
-            sq = shine_sq_emit_vtx_pos(sq, c1, pos_base + corners[1].pos_offset,
-                                       &corners[1].u, corners[1].argb);
-        }
-        if (count) {
-            uint32_t c0 = SHINE_PVR_VERTEX | ((uint32_t)corners[0].flags << 16);
-            sq = shine_sq_emit_vtx_pos(sq, c0, pos_base + corners[0].pos_offset,
-                                       &corners[0].u, corners[0].argb);
-        }
-    }
-    return sq;
-}
-
-static SHINE_WORLD_NOINLINE_COMPACT uint32_t *
-whole_strip_cold(uint32_t *sq, ShineCornerMode mode, const void *corners,
-                 unsigned n, bool plain, const uint32_t *palette)
+static inline uint32_t corner_argb(const uint8_t *raw, ShineCornerMode mode,
+                                   const uint32_t *palette)
 {
     if (mode == SHINE_CORNER_INDEXED)
-        return stream_corners_indexed(sq, corners, n, true, palette);
+        return palette[((const ShineWorldCorner8 *)raw)->rgb565];
     if (mode == SHINE_CORNER_COMPACT)
-        return stream_corners_compact(sq, corners, n, plain);
+        return unpack_rgb565(((const ShineWorldCorner8 *)raw)->rgb565);
     if (mode == SHINE_CORNER_UV16)
-        return stream_corners_uv16(sq, corners, n, true);
-    return stream_corners_uv32(sq, corners, n, plain);
+        return ((const ShineWorldCorner16 *)raw)->argb;
+    return ((const ShineWorldCorner32 *)raw)->argb;
 }
 
-static __attribute__((noinline)) uint32_t *
-whole_strip(uint32_t *sq, ShineCornerMode mode, const void *corners,
-            unsigned n, bool plain, const uint32_t *palette)
+// Every layout but UV32 has packed UVs.
+static inline uint32_t corner_uv16(const uint8_t *raw, ShineCornerMode mode)
 {
-    if (SHZ_UNLIKELY(plain))
-        return whole_strip_cold(sq, mode, corners, n, true, palette);
-#ifdef __sh__
-    if (mode == SHINE_CORNER_INDEXED || mode == SHINE_CORNER_UV32)
-        return world_screen_span(sq, world_pos, corners, n, palette);
-#endif
-    if (mode == SHINE_CORNER_INDEXED)
-        return stream_corners_indexed(sq, corners, n, false, palette);
-    if (mode == SHINE_CORNER_COMPACT)
-        return stream_corners_compact(sq, corners, n, false);
-    if (mode == SHINE_CORNER_UV16)
-        return stream_corners_uv16(sq, corners, n, false);
-    return whole_strip_cold(sq, mode, corners, n, false, palette);
+    if (mode >= SHINE_CORNER_COMPACT)
+        return ((const ShineWorldCorner8 *)raw)->uv16;
+    return ((const ShineWorldCorner16 *)raw)->uv16;
 }
 
-static __attribute__((noinline)) uint32_t *
-stream_direct_block_cold(uint32_t *sq, const ShineWorldPos *pos,
-                         ShineCornerMode mode, const void *data, unsigned n,
-                         bool plain, const uint32_t *palette, float cx, float cy)
-{
-    if (mode == SHINE_CORNER_INDEXED) {
-        const ShineWorldCorner8 *c = (const ShineWorldCorner8 *)data;
-        for (unsigned i = 0; i < n; ++i, ++c) {
-            uint32_t pf = c->pos_flags;
-            const ShineWorldPos *wp = pos + ((pf & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(&wp->x));
-            float inv = world_inv_z(p.z);
-            uint32_t cmd = SHINE_PVR_VERTEX | ((pf & SHINE_CORNER_EOL) << 16);
-            sq = shine_sq_emit_vtx_plain(sq, cmd, shz_fmaf(inv, p.x, cx),
-                                         shz_fmaf(inv, p.y, cy), inv,
-                                         palette[c->rgb565]);
-        }
-    } else if (mode == SHINE_CORNER_UV16) {
-        const ShineWorldCorner16 *c = (const ShineWorldCorner16 *)data;
-        for (unsigned i = 0; i < n; ++i, ++c) {
-            const ShineWorldPos *wp = pos + (c->pos_offset >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(&wp->x));
-            float inv = world_inv_z(p.z);
-            uint32_t cmd = SHINE_PVR_VERTEX | ((uint32_t)c->flags << 16);
-            sq = shine_sq_emit_vtx_plain(sq, cmd, shz_fmaf(inv, p.x, cx),
-                                         shz_fmaf(inv, p.y, cy), inv, c->argb);
-        }
-    } else if (mode == SHINE_CORNER_COMPACT) {
-        const ShineWorldCorner8 *c = (const ShineWorldCorner8 *)data;
-        for (unsigned i = 0; i < n; ++i, ++c) {
-            uint32_t pf = c->pos_flags;
-            const ShineWorldPos *wp = pos + ((pf & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(&wp->x));
-            float inv = world_inv_z(p.z);
-            uint32_t col = unpack_rgb565(c->rgb565);
-            uint32_t cmd = SHINE_PVR_VERTEX | ((pf & SHINE_CORNER_EOL) << 16);
-            float sx = shz_fmaf(inv, p.x, cx);
-            float sy = shz_fmaf(inv, p.y, cy);
-            if (plain)
-                sq = shine_sq_emit_vtx_plain(sq, cmd, sx, sy, inv, col);
-            else
-                sq = shine_sq_emit_vtx16(sq, cmd, sx, sy, inv, c->uv16, col);
-        }
-    } else {
-        const ShineWorldCorner32 *c = (const ShineWorldCorner32 *)data;
-        for (unsigned i = 0; i < n; ++i, ++c) {
-            const ShineWorldPos *wp = pos + (c->pos_offset >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(&wp->x));
-            float inv = world_inv_z(p.z);
-            uint32_t cmd = SHINE_PVR_VERTEX | ((uint32_t)c->flags << 16);
-            float sx = shz_fmaf(inv, p.x, cx);
-            float sy = shz_fmaf(inv, p.y, cy);
-            if (plain)
-                sq = shine_sq_emit_vtx_plain(sq, cmd, sx, sy, inv, c->argb);
-            else
-                sq = shine_sq_emit_vtx(sq, cmd, sx, sy, inv, c->u, c->v, c->argb);
-        }
-    }
-    return sq;
-}
-
-// Direct XYZ -> XMTRX -> Store Queue writer for low-reuse unclipped blocks.
-// Skips the world_pos scratchpad completely.
-static __attribute__((noinline)) uint32_t *
-stream_direct_block(uint32_t *sq, const ShineWorldPos *pos, ShineCornerMode mode,
-                    const void *data, unsigned n, bool plain,
-                    const uint32_t *palette, float cx, float cy, bool linear)
-{
-    (void)linear;
-    if (SHZ_UNLIKELY(plain))
-        return stream_direct_block_cold(sq, pos, mode, data, n, true, palette, cx, cy);
-#ifdef __sh__
-    if (mode == SHINE_CORNER_INDEXED || mode == SHINE_CORNER_UV32)
-        return world_direct_span(sq, pos, data, n, palette, cx, cy, linear);
-#endif
-    if (mode == SHINE_CORNER_INDEXED) {
-        const ShineWorldCorner8 *c = (const ShineWorldCorner8 *)data;
-        for (; n >= 2; n -= 2, c += 2) {
-            if (n > 4) {
-                SHZ_PREFETCH(c + 4);
-                SHZ_PREFETCH(pos + ((c[4].pos_flags & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT));
-            }
-            uint32_t pf0 = c[0].pos_flags, pf1 = c[1].pos_flags;
-            const ShineWorldPos *wp0 = pos + ((pf0 & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            const ShineWorldPos *wp1 = pos + ((pf1 & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(&wp0->x));
-            float inv0 = world_inv_z(p0.z);
-            shz_vec3_t p1 = shz_xmtrx_transform_point3(shine_load3(&wp1->x));
-            uint32_t cmd0 = SHINE_PVR_VERTEX | ((pf0 & SHINE_CORNER_EOL) << 16);
-            float sx0 = shz_fmaf(inv0, p0.x, cx);
-            float sy0 = shz_fmaf(inv0, p0.y, cy);
-            float inv1 = world_inv_z(p1.z);
-            sq = shine_sq_emit_vtx16(sq, cmd0, sx0, sy0, inv0,
-                                     c[0].uv16, palette[c[0].rgb565]);
-            uint32_t cmd1 = SHINE_PVR_VERTEX | ((pf1 & SHINE_CORNER_EOL) << 16);
-            sq = shine_sq_emit_vtx16(sq, cmd1, shz_fmaf(inv1, p1.x, cx),
-                                     shz_fmaf(inv1, p1.y, cy), inv1,
-                                     c[1].uv16, palette[c[1].rgb565]);
-        }
-        if (n) {
-            uint32_t pf0 = c[0].pos_flags;
-            const ShineWorldPos *wp0 = pos + ((pf0 & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(&wp0->x));
-            float inv0 = world_inv_z(p0.z);
-            uint32_t cmd0 = SHINE_PVR_VERTEX | ((pf0 & SHINE_CORNER_EOL) << 16);
-            sq = shine_sq_emit_vtx16(sq, cmd0, shz_fmaf(inv0, p0.x, cx),
-                                     shz_fmaf(inv0, p0.y, cy), inv0,
-                                     c[0].uv16, palette[c[0].rgb565]);
-        }
-        return sq;
-    }
-    if (mode == SHINE_CORNER_COMPACT) {
-        const ShineWorldCorner8 *c = (const ShineWorldCorner8 *)data;
-        for (; n >= 2; n -= 2, c += 2) {
-            if (n > 4) {
-                SHZ_PREFETCH(c + 4);
-                SHZ_PREFETCH(pos + ((c[4].pos_flags & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT));
-            }
-            uint32_t pf0 = c[0].pos_flags, pf1 = c[1].pos_flags;
-            const ShineWorldPos *wp0 = pos + ((pf0 & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            const ShineWorldPos *wp1 = pos + ((pf1 & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(&wp0->x));
-            float inv0 = world_inv_z(p0.z);
-            shz_vec3_t p1 = shz_xmtrx_transform_point3(shine_load3(&wp1->x));
-            uint32_t cmd0 = SHINE_PVR_VERTEX | ((pf0 & SHINE_CORNER_EOL) << 16);
-            uint32_t col0 = unpack_rgb565(c[0].rgb565);
-            float sx0 = shz_fmaf(inv0, p0.x, cx);
-            float sy0 = shz_fmaf(inv0, p0.y, cy);
-            float inv1 = world_inv_z(p1.z);
-            sq = shine_sq_emit_vtx16(sq, cmd0, sx0, sy0, inv0, c[0].uv16, col0);
-            uint32_t cmd1 = SHINE_PVR_VERTEX | ((pf1 & SHINE_CORNER_EOL) << 16);
-            uint32_t col1 = unpack_rgb565(c[1].rgb565);
-            sq = shine_sq_emit_vtx16(sq, cmd1, shz_fmaf(inv1, p1.x, cx),
-                                     shz_fmaf(inv1, p1.y, cy), inv1,
-                                     c[1].uv16, col1);
-        }
-        if (n) {
-            uint32_t pf0 = c[0].pos_flags;
-            const ShineWorldPos *wp0 = pos + ((pf0 & SHINE_CORNER_POS_MASK) >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(&wp0->x));
-            float inv0 = world_inv_z(p0.z);
-            uint32_t cmd0 = SHINE_PVR_VERTEX | ((pf0 & SHINE_CORNER_EOL) << 16);
-            sq = shine_sq_emit_vtx16(sq, cmd0, shz_fmaf(inv0, p0.x, cx),
-                                     shz_fmaf(inv0, p0.y, cy), inv0,
-                                     c[0].uv16, unpack_rgb565(c[0].rgb565));
-        }
-        return sq;
-    }
-    if (mode == SHINE_CORNER_UV16) {
-        const ShineWorldCorner16 *c = (const ShineWorldCorner16 *)data;
-        for (; n >= 2; n -= 2, c += 2) {
-            if (n > 4) {
-                SHZ_PREFETCH(c + 4);
-                SHZ_PREFETCH(pos + (c[4].pos_offset >> SHINE_CORNER_POS_SHIFT));
-            }
-            const ShineWorldPos *wp0 = pos + (c[0].pos_offset >> SHINE_CORNER_POS_SHIFT);
-            const ShineWorldPos *wp1 = pos + (c[1].pos_offset >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(&wp0->x));
-            float inv0 = world_inv_z(p0.z);
-            shz_vec3_t p1 = shz_xmtrx_transform_point3(shine_load3(&wp1->x));
-            uint32_t cmd0 = SHINE_PVR_VERTEX | ((uint32_t)c[0].flags << 16);
-            float sx0 = shz_fmaf(inv0, p0.x, cx);
-            float sy0 = shz_fmaf(inv0, p0.y, cy);
-            float inv1 = world_inv_z(p1.z);
-            sq = shine_sq_emit_vtx16(sq, cmd0, sx0, sy0, inv0, c[0].uv16, c[0].argb);
-            uint32_t cmd1 = SHINE_PVR_VERTEX | ((uint32_t)c[1].flags << 16);
-            sq = shine_sq_emit_vtx16(sq, cmd1, shz_fmaf(inv1, p1.x, cx),
-                                     shz_fmaf(inv1, p1.y, cy), inv1,
-                                     c[1].uv16, c[1].argb);
-        }
-        if (n) {
-            const ShineWorldPos *wp0 = pos + (c[0].pos_offset >> SHINE_CORNER_POS_SHIFT);
-            shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(&wp0->x));
-            float inv0 = world_inv_z(p0.z);
-            uint32_t cmd0 = SHINE_PVR_VERTEX | ((uint32_t)c[0].flags << 16);
-            sq = shine_sq_emit_vtx16(sq, cmd0, shz_fmaf(inv0, p0.x, cx),
-                                     shz_fmaf(inv0, p0.y, cy), inv0,
-                                     c[0].uv16, c[0].argb);
-        }
-        return sq;
-    }
-    return stream_direct_block_cold(sq, pos, mode, data, n, false, palette, cx, cy);
-}
-
+// Read the same word as corner_command, so that one load serves both.
 static inline const ShineScreenPos *point_at(const uint8_t *raw)
 {
-    return (const ShineScreenPos *)((const uint8_t *)world_pos + world_position_offset(raw));
+    uint32_t offset = world_corner_word(raw) & SHINE_CORNER_POS_MASK;
+    return (const ShineScreenPos *)((const uint8_t *)world_pos + offset);
+}
+
+// A corner's offset counts bytes of 16-byte screen points.
+// Three quarters of it reaches the 12-byte position.
+static inline shz_vec3_t position_at(const ShineWorldPos *pos, const uint8_t *raw)
+{
+    unsigned offset = world_position_offset(raw);
+    return shine_load3((const uint8_t *)pos + (offset - offset / 4));
+}
+
+// The point must be in front of the near plane. One behind it holds no screen position.
+static inline uint32_t *emit_front_corner(uint32_t *sq, uint32_t cmd,
+                                          const uint32_t *palette,
+                                          const uint8_t *raw,
+                                          ShineCornerMode mode, bool plain)
+{
+    const ShineScreenPos *p = point_at(raw);
+    uint32_t argb = corner_argb(raw, mode, palette);
+    if (plain)
+        return shine_sq_emit_vtx_plain_pos(sq, cmd, p, argb);
+    if (mode == SHINE_CORNER_UV32)
+        return shine_sq_emit_vtx_pos(sq, cmd, p, &((const ShineWorldCorner32 *)raw)->u, argb);
+    return shine_sq_emit_vtx16_pos(sq, cmd, p, corner_uv16(raw, mode), argb);
+}
+
+// A strip has at least three corners. Two fill at most one cache line,
+// so one prefetch serves a pair.
+SHZ_FORCE_INLINE uint32_t *stream_projected(uint32_t *sq, ShineCornerMode mode,
+                                            const uint8_t *data, unsigned n, bool plain,
+                                            const uint32_t *palette)
+{
+    size_t stride = corner_stride_bytes(mode);
+    const uint8_t *end = data + n * stride;
+    do {
+        if (end - data > 64)
+            SHZ_PREFETCH(data + 64);
+        const uint8_t *next = data + stride;
+        sq = emit_front_corner(sq, corner_command(data, mode), palette, data, mode, plain);
+        sq = emit_front_corner(sq, corner_command(next, mode), palette, next, mode, plain);
+        data += 2 * stride;
+        n -= 2;
+    } while (n > 1);
+    if (n)
+        sq = emit_front_corner(sq, corner_command(data, mode), palette, data, mode, plain);
+    return sq;
+}
+
+// XMTRX includes the focal scales. The whole block must be in front of the near plane.
+SHZ_FORCE_INLINE uint32_t *stream_direct(uint32_t *sq, const ShineWorldPos *pos,
+                                         ShineCornerMode mode, const uint8_t *data,
+                                         unsigned n, bool plain, const uint32_t *palette,
+                                         float cx, float cy)
+{
+    size_t stride = corner_stride_bytes(mode);
+    const uint8_t *end = data + n * stride;
+    do {
+        shz_vec3_t p = shz_xmtrx_transform_point3(position_at(pos, data));
+        // Prefetch while FTRV works.
+        if (end - data > 64)
+            SHZ_PREFETCH(data + 64);
+        float inv = world_inv_z(p.z);
+        float x = shz_fmaf(inv, p.x, cx), y = shz_fmaf(inv, p.y, cy);
+        uint32_t cmd = corner_command(data, mode);
+        uint32_t argb = corner_argb(data, mode, palette);
+        if (plain) {
+            sq = shine_sq_emit_vtx_plain(sq, cmd, x, y, inv, argb);
+        } else if (mode == SHINE_CORNER_UV32) {
+            const ShineWorldCorner32 *c = (const ShineWorldCorner32 *)data;
+            sq = shine_sq_emit_vtx(sq, cmd, x, y, inv, c->u, c->v, argb);
+        } else {
+            sq = shine_sq_emit_vtx16(sq, cmd, x, y, inv, corner_uv16(data, mode), argb);
+        }
+        data += stride;
+    } while (data < end);
+    return sq;
+}
+
+// Each case passes its layout as a constant, so no loop tests it.
+static __attribute__((noinline)) uint32_t *
+whole_strip(uint32_t *sq, ShineCornerMode mode, const uint8_t *data,
+            unsigned n, bool plain, const uint32_t *palette)
+{
+#ifdef __sh__
+    if (!plain && (mode == SHINE_CORNER_INDEXED || mode == SHINE_CORNER_UV32))
+        return world_screen_span(sq, world_pos, data, n, palette);
+#endif
+    switch (mode) {
+    case SHINE_CORNER_UV32:
+        return stream_projected(sq, SHINE_CORNER_UV32, data, n, plain, palette);
+    case SHINE_CORNER_UV16:
+        return stream_projected(sq, SHINE_CORNER_UV16, data, n, plain, palette);
+    case SHINE_CORNER_COMPACT:
+        return stream_projected(sq, SHINE_CORNER_COMPACT, data, n, plain, palette);
+    case SHINE_CORNER_INDEXED:
+        return stream_projected(sq, SHINE_CORNER_INDEXED, data, n, plain, palette);
+    }
+    return sq;
+}
+
+// A block that repeats few positions is cheaper to transform corner by corner
+// than through world_pos.
+static __attribute__((noinline)) uint32_t *
+stream_direct_block(uint32_t *sq, const ShineWorldPos *pos, ShineCornerMode mode,
+                    const uint8_t *data, unsigned n, bool plain,
+                    const uint32_t *palette, float cx, float cy, bool linear)
+{
+#ifdef __sh__
+    if (!plain && (mode == SHINE_CORNER_INDEXED || mode == SHINE_CORNER_UV32))
+        return world_direct_span(sq, pos, data, n, palette, cx, cy, linear);
+#else
+    (void)linear;
+#endif
+    switch (mode) {
+    case SHINE_CORNER_UV32:
+        return stream_direct(sq, pos, SHINE_CORNER_UV32, data, n, plain, palette, cx, cy);
+    case SHINE_CORNER_UV16:
+        return stream_direct(sq, pos, SHINE_CORNER_UV16, data, n, plain, palette, cx, cy);
+    case SHINE_CORNER_COMPACT:
+        return stream_direct(sq, pos, SHINE_CORNER_COMPACT, data, n, plain, palette, cx, cy);
+    case SHINE_CORNER_INDEXED:
+        return stream_direct(sq, pos, SHINE_CORNER_INDEXED, data, n, plain, palette, cx, cy);
+    }
+    return sq;
 }
 
 static inline ShineWorldShade shade_at(const ShineWorldFrame *frame, uint32_t corner_argb)
@@ -967,17 +748,15 @@ static inline uint32_t *emit_shaded_corner(uint32_t *sq, uint32_t cmd,
                                            const uint8_t *raw, ShineCornerMode mode, bool plain)
 {
     const ShineScreenPos *p = point_at(raw);
-    const ShineWorldCorner16 *uv16 = (const void *)raw;
-    const ShineWorldCorner32 *uv32 = (const void *)raw;
-    bool packed = mode == SHINE_CORNER_UV16;
-    ShineWorldShade shade = shade_at(frame, packed ? uv16->argb : uv32->argb);
+    ShineWorldShade shade = shade_at(frame, corner_argb(raw, mode, NULL));
     if (plain)
         return shine_sq_emit_vtx_plain_pos(sq, cmd, p, shade.rgb);
-    if (packed)
+    if (mode == SHINE_CORNER_UV16)
         return shine_sq_emit_vtx16_offset(sq, cmd, p->x, p->y, p->inv_z,
-                                          uv16->uv16, shade.rgb, shade.offset);
+                                          corner_uv16(raw, mode), shade.rgb, shade.offset);
+    const ShineWorldCorner32 *c = (const ShineWorldCorner32 *)raw;
     return shine_sq_emit_vtx_offset(sq, cmd, p->x, p->y, p->inv_z,
-                                    uv32->u, uv32->v, shade.rgb, shade.offset);
+                                    c->u, c->v, shade.rgb, shade.offset);
 }
 
 static uint32_t *emit_projected_strip(uint32_t *sq, const ShineWorldFrame *frame,
@@ -986,10 +765,8 @@ static uint32_t *emit_projected_strip(uint32_t *sq, const ShineWorldFrame *frame
 {
     if (!frame->shades || mode >= SHINE_CORNER_COMPACT)
         return whole_strip(sq, mode, data, n, plain, palette);
-    for (unsigned i = 0; i < n; ++i, data += corner_stride_bytes(mode)) {
-        uint32_t cmd = corner_is_eol(data, mode) ? SHINE_PVR_EOL : SHINE_PVR_VERTEX;
-        sq = emit_shaded_corner(sq, cmd, frame, data, mode, plain);
-    }
+    for (unsigned i = 0; i < n; ++i, data += corner_stride_bytes(mode))
+        sq = emit_shaded_corner(sq, corner_command(data, mode), frame, data, mode, plain);
     return sq;
 }
 
@@ -997,21 +774,14 @@ static ClipVert corner(const ShineWorldFrame *frame, const uint32_t *palette, co
                        ShineCornerMode mode)
 {
     float u, v;
-    uint32_t color;
-    if (mode >= SHINE_CORNER_COMPACT) {
-        const ShineWorldCorner8 *vtx = (const ShineWorldCorner8 *)raw;
-        shine_uv16_unpack(vtx->uv16, &u, &v);
-        color = palette ? palette[vtx->rgb565] : unpack_rgb565(vtx->rgb565);
-    } else if (mode == SHINE_CORNER_UV16) {
-        const ShineWorldCorner16 *vtx = (const ShineWorldCorner16 *)raw;
-        shine_uv16_unpack(vtx->uv16, &u, &v);
-        color = vtx->argb;
+    if (mode == SHINE_CORNER_UV32) {
+        const ShineWorldCorner32 *c = (const ShineWorldCorner32 *)raw;
+        u = c->u;
+        v = c->v;
     } else {
-        const ShineWorldCorner32 *vtx = (const ShineWorldCorner32 *)raw;
-        u = vtx->u;
-        v = vtx->v;
-        color = vtx->argb;
+        shine_uv16_unpack(corner_uv16(raw, mode), &u, &v);
     }
+    uint32_t color = corner_argb(raw, mode, palette);
     ClipVert cv = make_clip_vert(point_at(raw), u, v, color);
     if (frame->shades && mode < SHINE_CORNER_COMPACT) {
         ShineWorldShade shade = shade_at(frame, color);
@@ -1097,32 +867,6 @@ classify_edges(unsigned count, const ShineWorldView *view)
 static inline unsigned edge_code(const uint8_t *raw)
 {
     return world_strip_code(edge_codes, raw);
-}
-
-// Emit one unclipped front-run corner straight from world_pos without UV16 round-trip.
-static inline uint32_t *emit_front_corner(uint32_t *sq, uint32_t cmd,
-                                          const uint32_t *palette,
-                                          const uint8_t *raw,
-                                          ShineCornerMode mode, bool plain)
-{
-    const uint8_t *pos_base = (const uint8_t *)world_pos;
-    if (mode >= SHINE_CORNER_COMPACT) {
-        const ShineWorldCorner8 *vtx = (const ShineWorldCorner8 *)raw;
-        const void *xyz = pos_base + (vtx->pos_flags & SHINE_CORNER_POS_MASK);
-        uint32_t col = palette ? palette[vtx->rgb565] : unpack_rgb565(vtx->rgb565);
-        return plain ? shine_sq_emit_vtx_plain_pos(sq, cmd, xyz, col)
-                     : shine_sq_emit_vtx16_pos(sq, cmd, xyz, vtx->uv16, col);
-    }
-    if (mode == SHINE_CORNER_UV16) {
-        const ShineWorldCorner16 *vtx = (const ShineWorldCorner16 *)raw;
-        const void *xyz = pos_base + vtx->pos_offset;
-        return plain ? shine_sq_emit_vtx_plain_pos(sq, cmd, xyz, vtx->argb)
-                     : shine_sq_emit_vtx16_pos(sq, cmd, xyz, vtx->uv16, vtx->argb);
-    }
-    const ShineWorldCorner32 *vtx = (const ShineWorldCorner32 *)raw;
-    const void *xyz = pos_base + vtx->pos_offset;
-    return plain ? shine_sq_emit_vtx_plain_pos(sq, cmd, xyz, vtx->argb)
-                 : shine_sq_emit_vtx_pos(sq, cmd, xyz, &vtx->u, vtx->argb);
 }
 
 // Consume exactly the projected vertices already emitted, across one

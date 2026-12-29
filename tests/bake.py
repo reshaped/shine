@@ -7,10 +7,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 BAKER = ROOT / 'tools/shine-bake'
@@ -60,6 +63,7 @@ def bake(source, *options, fail=False):
         assert result.returncode and 'Traceback' not in result.stderr, result.stderr
     elif result.returncode:
         raise RuntimeError(result.stderr)
+    return result.stdout
 
 
 def obj(root, world):
@@ -75,8 +79,9 @@ def obj(root, world):
     bake(source, '--cell-size', '0', fail=True)
     bake(source, '--sun', '1,2', fail=True)
     bake(source, '--index', plain, fail=True)
-    bake(source)
-    subprocess.run([world, plain], check=True)
+    for options in (['--fog', '--receive-shadows'], []):
+        bake(source, *options)
+        subprocess.run([world, plain], check=True)
 
     index = root / 'index.json'
     # The first two points are closer than the old 0.001 position grid.
@@ -242,6 +247,244 @@ def obj(root, world):
     return plain, court
 
 
+def surfaces(root):
+    """Bake opaque, cutout and blended grids with a coarse cell. The fog and
+    shadow options must set their own bits and change nothing else."""
+    import shnw
+    import world
+    n = 16
+    points = b''.join(struct.pack('<5f', x, 0, z, x, z)
+                      for z in range(n + 1) for x in range(n + 1))
+    corners = [z * (n + 1) + x + corner for z in range(n) for x in range(n)
+               for corner in (0, n + 1, n + 2, 0, n + 2, 1)]
+    indices = struct.pack(f'<{len(corners)}H', *corners)
+    uri = 'data:application/octet-stream;base64,' + base64.b64encode(points + indices).decode()
+    document = dict(
+        asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0, 1, 2])],
+        nodes=[dict(mesh=i, translation=[0, i, 0]) for i in range(3)],
+        meshes=[dict(primitives=[dict(attributes={'POSITION': 0, 'TEXCOORD_0': 1},
+                                      indices=2, material=i)]) for i in range(3)],
+        materials=[dict(name=name, alphaMode=mode,
+                        pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))
+                   for name, mode in (('ground', 'OPAQUE'), ('fence', 'MASK'), ('glass', 'BLEND'))],
+        textures=[{}],
+        buffers=[dict(byteLength=len(points + indices), uri=uri)],
+        bufferViews=[dict(buffer=0, byteLength=len(points), byteStride=20),
+                     dict(buffer=0, byteOffset=len(points), byteLength=len(indices))],
+        accessors=[dict(bufferView=0, componentType=5126, count=(n + 1) ** 2, type='VEC3',
+                        min=[0, 0, 0], max=[n, 0, n]),
+                   dict(bufferView=0, byteOffset=12, componentType=5126, count=(n + 1) ** 2,
+                        type='VEC2'),
+                   dict(bufferView=1, componentType=5123, count=len(corners), type='SCALAR')])
+    source, stage = root / 'surfaces.gltf', root / 'surfaces.shnw'
+    source.write_text(json.dumps(document))
+
+    cleared = set()
+    for fog, shadows in ((False, False), (True, False), (False, True), (True, True)):
+        options = ['--fog'] * fog + ['--receive-shadows'] * shadows
+        report = bake(source, '--stage', '--lod', '--report', '-o', stage, *options)
+        assert ('  cutouts without shadows: fence\n' in report) == shadows
+        data = bytearray(stage.read_bytes())
+        header = shnw.HEADER.unpack_from(data)
+        block_count, material_count, cell_count = header[4:7]
+        blocks, materials, cells = header[8:11]
+        # The second cell is the coarse one, with blocks on all three lists.
+        coarse = shnw.CELL.unpack_from(data, cells + shnw.CELL.size)
+        assert cell_count == 2 and coarse[6] == world.STAGE_LOD_VARIANT and all(coarse[3:6])
+        # In both records the list is one byte and the flags are the next.
+        list_flags = [blocks + i * shnw.BLOCK.size + 30 for i in range(block_count)]
+        for at in range(materials, materials + material_count * shnw.MATERIAL.size,
+                        shnw.MATERIAL.size):
+            list_flags.append(at + 22)
+            pcw, _, tsp = struct.unpack_from('<3I', data, at)
+            assert pcw >> 7 & 1 == (shadows and data[at + 22] != world.WLIST_PUNCH)
+            assert tsp >> 22 & 3 == (0 if fog else 2)
+            struct.pack_into('<I', data, at, pcw & ~(1 << 7))
+            struct.pack_into('<I', data, at + 8, tsp & ~(3 << 22))
+        for at in list_flags:
+            receives = bool(data[at + 1] & shnw.WFLAG_RECEIVE_SHADOW)
+            assert receives == (shadows and data[at] != world.WLIST_PUNCH)
+            assert bool(data[at + 1] & shnw.WFLAG_NO_FOG) != fog
+            data[at + 1] &= ~(shnw.WFLAG_RECEIVE_SHADOW | shnw.WFLAG_NO_FOG)
+        cleared.add(bytes(data))
+    assert len(cleared) == 1
+    return source
+
+
+def forms(root, surfaces):
+    """Blocks must carry each hint that is true of them, and no other. Their
+    corners must be indexed, with exact colors, wherever UVs fit in 16 bits."""
+    import shnw
+    import world
+    source, stage = root / 'forms.obj', root / 'forms.shnw'
+    quad = ('v 0 0 2\nv 0 1 2\nv 1 1 2\nv 1 0 2\n'
+            'vt 0 0\nvt 0 1\nvt 1 1\nvt 1 0\nf 1/1 2/2 3/3 4/4\n')
+    back = 'f 4/4 3/3 2/2 1/1\n'
+    no_occluder = shnw.BLOCK_NO_WALL | shnw.BLOCK_NO_GROUND
+
+    def blocks():
+        data = stage.read_bytes()
+        header = shnw.HEADER.unpack_from(data)
+        for i in range(header[4]):
+            block = shnw.BLOCK.unpack_from(data, header[8] + i * shnw.BLOCK.size)
+            yield data, block[7], block[9], block[12], block[-1]
+
+    # One face has a normal cone. Two back to back have none and share positions.
+    for text, options, expected in (
+            (quad, [], shnw.CORNER_INDEXED | shnw.BLOCK_LINEAR | no_occluder),
+            (quad, ['--double-sided'],
+             shnw.CORNER_INDEXED | shnw.BLOCK_LINEAR | shnw.BLOCK_EXTENTS),
+            (quad + back, [], shnw.CORNER_INDEXED | shnw.BLOCK_EXTENTS | no_occluder |
+             shnw.BLOCK_WHOLE),
+            (quad.replace('vt 1', 'vt 1.00390625'), [],
+             shnw.CORNER_UV32 | shnw.BLOCK_LINEAR | no_occluder)):
+        source.write_text(text)
+        bake(source, '--intensity', '0', *options)
+        (data, count, _, corners, mode), = blocks()
+        assert mode == expected, (options, hex(mode), hex(expected))
+        if mode & shnw.CORNER_MODE_MASK == shnw.CORNER_INDEXED:
+            # The default ambient light of 0.47 leaves white at 120 of 255.
+            assert struct.unpack_from('<2I', data, corners + 8 * count) == (1, 0xff787878)
+
+    # The runtime halves the sum of two bounds, so that sum mustn't overflow.
+    source.write_text(quad.replace(' 2\n', ' 2e38\n'))
+    for options in ([], ['--double-sided']):
+        bake(source, *options, fail=True)
+
+    bake(surfaces, '--stage', '--double-sided', '-o', stage)
+    modes = {(polygon_list, mode & (shnw.CORNER_MODE_MASK | no_occluder))
+             for _, _, polygon_list, _, mode in blocks()}
+    assert modes == {(world.WLIST_OPAQUE, shnw.CORNER_INDEXED),
+                     (world.WLIST_PUNCH, shnw.CORNER_INDEXED | no_occluder),
+                     (world.WLIST_TRANS, shnw.CORNER_INDEXED | no_occluder)}
+
+
+def replace(folder):
+    """A baked file must have the mode of any other new file. A bake that can't
+    write all its files must leave the old ones intact and nothing beside them."""
+    folder.mkdir()
+    source, stage, new = ROOT / 'examples/courtyard.obj', folder / 'stage.shnw', folder / 'new'
+    umask = os.umask(0)
+    for mask in (0o022, 0o077):
+        os.umask(mask)
+        bake(source, '-o', stage)
+        new.touch()
+        assert stage.stat().st_mode == new.stat().st_mode
+        new.unlink()
+    os.umask(umask)
+
+    try:
+        import resource
+    except ImportError:
+        print('Skipping failed writes (this system has no file size limit)')
+        return
+    index = folder / 'index.json'
+    bake(source, '-o', stage, '--index', index)
+    old = {path: path.read_bytes() for path in (stage, index)}
+    # Under this limit the new index still fits, but the new stage doesn't.
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(old[stage]) - 1, limits[1]))
+    bake(source, '-o', stage, '--index', index, '--cell-size', '64', fail=True)
+    resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert {path: path.read_bytes() for path in folder.iterdir()} == old
+
+
+def game(folder, *files):
+    """Return a function that packs files, baked through assets.mk, into a disc
+    image and counts the bakes. Return None without make."""
+    make = shutil.which('gmake') or shutil.which('make')
+    if not make:
+        print('Skipping asset rebuilds (install GNU make to enable)')
+        return None
+    (folder / 'assets/props').mkdir(parents=True)
+    (folder / 'Makefile').write_text(f'SHINE_PYTHON := {sys.executable}\n'
+                                     f'include {ROOT.as_posix()}/assets.mk\n'
+                                     f'game.img: {" ".join(files)}\n'
+                                     '\t@echo packed && touch $@\n')
+    # Under make check, the outer make's flags and level mustn't reach this one.
+    env = {name: value for name, value in os.environ.items() if not name.startswith('MAKE')}
+
+    def bakes(*options):
+        result = subprocess.run([make, *options], cwd=folder, env=env,
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        count = result.stdout.count('shine-bake')
+        assert count or 'packed' not in result.stdout
+        return count
+    return bakes
+
+
+def date(path, seconds):
+    """Move path's date by seconds from now."""
+    os.utime(path, (time.time() + seconds,) * 2)
+
+
+def rebuild_mesh(folder, document, positions, glb):
+    """Bake a glTF through assets.mk as its buffer, its options and then the
+    scene itself are replaced."""
+    bakes = game(folder, 'romdisk/props/cone.shn')
+    if not bakes:
+        return
+    props = folder / 'assets/props'
+
+    def write(name):
+        (props / name).write_bytes(positions)
+        document['buffers'][0]['uri'] = quote(name)
+        (props / 'cone.gltf').write_text(json.dumps(document))
+
+    write('cone.bin')
+    assert (bakes(), bakes()) == (1, 0)
+    date(props / 'cone.bin', 60)
+    assert bakes() == 1
+    (props / 'cone.bin').unlink()
+    write('a\\ b.bin')
+    assert (bakes(), bakes()) == (1, 0)
+    date(props / 'a\\ b.bin', 60)
+    assert bakes() == 1
+    date(props / 'a\\ b.bin', -60)
+
+    # The depfile records the options, quotes included.
+    compact = "SHINE_MESH_FLAGS=--compact '--report'"
+    assert (bakes(compact), bakes(compact), bakes(), bakes()) == (1, 0, 1, 0)
+    shutil.rmtree(folder / 'romdisk.d')
+    assert (bakes(), bakes()) == (1, 0)
+
+    # Each scene replaces the other, though older than the mesh.
+    gltf = (props / 'cone.gltf').rename(folder / 'cone.gltf')
+    date(shutil.copy(glb, props / 'cone.glb'), -60)
+    assert (bakes(), bakes()) == (1, 0)
+    (props / 'cone.glb').unlink()
+    date(gltf.rename(props / 'cone.gltf'), -60)
+    assert (bakes(), bakes()) == (1, 0)
+    assert [p.name for p in (folder / 'romdisk').rglob('*') if p.is_file()] == ['cone.shn']
+
+
+def rebuild_texture(folder, image):
+    """Bake a texture through assets.mk as its palettes go and its atlas changes."""
+    bakes = game(folder, 'romdisk/paint.sht', 'romdisk/paint.shp')
+    if not bakes:
+        return
+    image.save(folder / 'assets/paint.png')
+    flags = 'SHINE_TEXTURE_FLAGS=--format=pal4 --atlas atlas.json'
+    assert (bakes(flags), bakes(flags)) == (1, 0)
+    (folder / 'romdisk/paint.shp').unlink()
+    assert (bakes(flags), bakes(flags)) == (1, 0)
+    named = flags + ' --palette named.shp'
+    assert (bakes(named), bakes(named)) == (1, 0)
+    (folder / 'named.shp').unlink()
+    assert (bakes(named), bakes(named), bakes(flags)) == (1, 0, 1)
+    atlas = folder / 'atlas.json'
+    atlas.write_text('{"half": {"x": 0, "y": 0, "width": 4, "height": 8}}')
+    date(atlas, 60)
+    assert bakes(flags) == 1
+    assert json.loads(atlas.read_text())['regions']['half']['u1'] == 0.5
+    assert bakes(flags) == 0
+    # An atlas that is already right keeps its date.
+    date(atlas, 60)
+    before = atlas.stat()
+    assert bakes(flags) == 1 and atlas.stat().st_mtime_ns == before.st_mtime_ns
+
+
 def meshes(root):
     positions = struct.pack('<9f', -0.5, -0.5, -2, 0.5, -0.5, -2, 0, 0.5, -2)
     document = dict(asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0])],
@@ -256,6 +499,8 @@ def meshes(root):
     glb = root / 'float.glb'
     glb.write_bytes(struct.pack('<4sII', b'glTF', 2, 12 + len(chunks)) + chunks)
     bake(glb, '--mesh', '--report')
+    for option in ('--fog', '--receive-shadows'):
+        bake(glb, option, fail=True)
     gltf = root / 'packed.gltf'
     uri = 'data:application/octet-stream;base64,' + base64.b64encode(positions).decode()
     document['buffers'][0]['uri'] = uri
@@ -288,18 +533,19 @@ def meshes(root):
     gs_mat_off = struct.unpack_from('<I', gs, 36)[0]
     # Untextured glTF materials carrying TEXCOORD_0 must keep PCW_TEXTURE cleared.
     assert (struct.unpack_from('<I', gs, gs_mat_off)[0] & (1 << 3)) == 0
-    # BAKE-14: output aliasing external glTF buffer fails without corrupting it; depfile lists buffer.
-    ext_bin = root / 'ext_mesh.bin'
+    # An output can't replace an external buffer. The depfile names the buffer.
+    ext_bin = root / 'ext mesh.bin'
     ext_bin.write_bytes(positions)
-    ext_doc = dict(document)
-    ext_doc['buffers'] = [dict(byteLength=len(positions), uri='ext_mesh.bin')]
+    document['buffers'][0]['uri'] = 'ext%20mesh.bin'
     ext_gltf = root / 'ext_mesh.gltf'
-    ext_gltf.write_text(json.dumps(ext_doc))
+    ext_gltf.write_text(json.dumps(document))
     bake(ext_gltf, '-o', ext_bin, fail=True)
     assert ext_bin.read_bytes() == positions
-    dep_path = root / 'ext_mesh.shn.d'
-    bake(ext_gltf, '-o', root / 'ext_mesh.shn', '--depfile', dep_path)
-    assert 'ext_mesh.bin' in dep_path.read_text()
+    ext_shn, depfile = root / 'ext_mesh.shn', root / 'ext_mesh.d'
+    bake(ext_gltf, '-o', ext_shn, '--depfile', depfile)
+    escaped = [p.as_posix().replace(' ', '\\ ') for p in (ext_shn, ext_gltf, ext_bin)]
+    assert depfile.read_text() == '{0}: {1} {2}\n{1}:\n{2}:\n'.format(*escaped)
+    rebuild_mesh(root / 'mesh', document, positions, glb)
 
     return glb.with_suffix('.shn'), gltf.with_suffix('.shn')
 
@@ -323,6 +569,8 @@ def textures(root):
              *(['--vq'] if vq else []), '--report')
         assert output.read_bytes()[10] == vq
         yield output
+    for option in ('--fog', '--receive-shadows'):
+        bake(source, option, fail=True)
     for fmt in ('yuv422', 'bump', 'pal4', 'pal8'):
         output = root / f'{fmt}.sht'
         extra = ['--palette', root / f'{fmt}.shp'] if fmt.startswith('pal') else []
@@ -339,6 +587,8 @@ def textures(root):
     # Check 1x1 YUV422 red encoding, automatic .shp emission, and 1-px atlas fallback.
     red_png = root / 'red8.png'
     Image.new('RGBA', (8, 8), (255, 0, 0, 255)).save(red_png)
+    with Image.open(red_png) as red:
+        rebuild_texture(root / 'texture', red)
     red_yuv = root / 'red8.sht'
     bake(red_png, '-o', red_yuv, '--format', 'yuv422', '--mipmaps')
     ry = red_yuv.read_bytes()
@@ -374,4 +624,6 @@ if __name__ == '__main__':
     with TemporaryDirectory() as folder:
         root = Path(folder)
         worlds = obj(root, args.world.resolve())
+        forms(root, surfaces(root))
+        replace(root / 'replace')
         subprocess.run([args.runtime.resolve(), *meshes(root), *worlds, *textures(root)], check=True)

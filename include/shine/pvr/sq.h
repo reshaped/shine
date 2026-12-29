@@ -17,10 +17,10 @@
 extern "C" {
 #endif
 
-// 32-byte SH-4 Store Queue writers for TA, texture FIFO, and P2 staging RAM.
-// Cacheable pointers stay in place to keep L1 coherent and preserve QACR0/1.
-// Emitters require 32-byte-aligned slots and return the next slot.
-// Write the returned pointer back to stream->sq before shine_sq_cursor().
+// Bind a stream, then pass stream->sq through the emitters. Each fills one or
+// more 32-byte slots and returns the next. Store it back in stream->sq before
+// shine_sq_cursor. Writes to cached memory don't use the store queues. On SH-4
+// an emitter leaves words that the TA ignores unwritten.
 
 #define SHINE_SQ_APERTURE        0xe0000000u
 #define SHINE_SQ_MASK            0x03ffffe0u
@@ -44,7 +44,7 @@ extern "C" {
 typedef struct {
     uint32_t *sq;
     uintptr_t base;
-    uint32_t direct_ta; // Fixed 32-bit Boolean flag (0 or 1) for ABI stability.
+    bool direct_ta;
 } ShineSqStream;
 
 typedef struct {
@@ -64,8 +64,8 @@ _Static_assert(sizeof(ShinePvrVertex) == 32 && sizeof(ShinePvrVertex16) == 32 &&
                sizeof(float) == 4, "PVR vertex packets must be 32 bytes");
 #endif
 
-// Stall on SH-4 until both Store Queues drain by writing word 0 of SQ0/SQ1.
-// Do not call while another producer has a partial packet in either queue.
+// Wait until both store queues have been sent. Do not call while another
+// producer has a partial packet in either queue.
 SHINE_SQ_INLINE void shine_sq_wait(void)
 {
 #ifdef __sh__
@@ -78,7 +78,7 @@ SHINE_SQ_INLINE void shine_sq_wait(void)
 }
 
 // Save and restore QACR0 and QACR1 to lend both queues to another writer.
-// Finish the current packet first. The binding holds no packet data.
+// Finish the current packet first.
 typedef struct {
     uint32_t area0, area1;
 } ShineSqBinding;
@@ -123,12 +123,13 @@ SHINE_SQ_INLINE uintptr_t shine_sq_ta_cursor(const ShineSqStream *stream)
     return SHINE_SQ_TA_BASE | (addr & SHINE_SQ_TA_CURSOR_MASK);
 }
 
-// Bind dest (32-byte aligned). Caller owns SQ0/SQ1 and QACR0/1 until done.
-// Rebinding to a different QACR area invalidates earlier SQ bindings.
-// Non-direct SQ bursts must stay within one 64 MiB QACR area.
+// Point a stream at dest, on a 32-byte boundary. It uses both store queues
+// until the last packet, and a bind to another 64 MiB area breaks it. Unless
+// direct_ta is set, its packets and the address after them must stay within
+// one such area.
 SHINE_SQ_INLINE void shine_sq_bind(ShineSqStream *stream, void *dest, bool direct_ta)
 {
-    stream->direct_ta = direct_ta ? 1u : 0u;
+    stream->direct_ta = direct_ta;
 #ifdef __sh__
     uintptr_t addr = (uintptr_t)dest;
     if (direct_ta || (addr & SHINE_SQ_SEG_MASK) == SHINE_SQ_P2_SEG ||
@@ -151,8 +152,8 @@ SHINE_SQ_INLINE void shine_sq_bind(ShineSqStream *stream, void *dest, bool direc
     stream->sq = (uint32_t *)dest;
 }
 
-// Reconstruct destination address from stream->sq. Non-direct bursts and their
-// end cursor must fit within one 64 MiB area; rebind to cross areas.
+// Where the next packet goes, as an address of the kind given to
+// shine_sq_bind.
 SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
 {
 #ifdef __sh__
@@ -164,10 +165,8 @@ SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
     return (void *)stream->sq;
 }
 
-// Return the first slot of a burst. On SH-4 a direct TA burst starts
-// in the first 64 KiB of the FIFO and can cross that boundary. Limit it
-// to SHINE_SQ_TA_BURST_BYTES to stay clear of the YUV converter.
-// The logical cursor wraps separately at 8 MiB.
+// Start a run of packets and return its first slot. A run to the TA is at most
+// SHINE_SQ_TA_BURST_BYTES, to stay clear of the YUV converter.
 SHINE_SQ_INLINE uint32_t *shine_sq_prepare(ShineSqStream *stream)
 {
 #ifdef __sh__
@@ -177,7 +176,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_prepare(ShineSqStream *stream)
     return (uint32_t *)__builtin_assume_aligned(stream->sq, 32);
 }
 
-// Copy 8 disjoint 4-byte-aligned words into one 32-byte slot (burst on SH-4).
+// Send eight words, aligned to 4 bytes.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_words(uint32_t *sq, const uint32_t *words)
 {
     uint32_t *out = (uint32_t *)__builtin_assume_aligned(sq, 32);
@@ -301,8 +300,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_slots(uint32_t *sq, const uint32_t *word
 #endif
 }
 
-// One intensity header without offset color. Keep the four face channels
-// in floating-point registers until the packet reaches the store queue.
+// An intensity header with its face color as floats, and no offset color.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_intensity_header(uint32_t *sq,
     uint32_t pcw, uint32_t isp, uint32_t tsp, uint32_t tcw,
     float a, float r, float g, float b)
@@ -332,7 +330,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_intensity_header(uint32_t *sq,
 #endif
 }
 
-// Emit polygon/sprite header words 0..4; words 5..7 are unspecified on SH-4.
+// A polygon or sprite header with a packed color.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_header_color(uint32_t *sq, uint32_t pcw,
                                                      uint32_t isp, uint32_t tsp,
                                                      uint32_t tcw, uint32_t color)
@@ -358,7 +356,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_header_color(uint32_t *sq, uint32_t pcw,
 #endif
 }
 
-// Emit header words 0..3; words 4..7 are unspecified on SH-4.
+// A polygon header.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_header(uint32_t *sq, uint32_t pcw,
                                                uint32_t isp, uint32_t tsp,
                                                uint32_t tcw)
@@ -380,8 +378,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_header(uint32_t *sq, uint32_t pcw,
 #endif
 }
 
-// Float-UV vertex writers interleave integer and FP pre-decrement SQ stores
-// without toggling FPSCR.SZ or pinning fixed FP registers.
+// A vertex with float UVs and both colors.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_offset(uint32_t *sq, uint32_t cmd,
                                                    float x, float y, float inv_z,
                                                    float u, float v,
@@ -413,7 +410,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_offset(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Emit float-UV vertex words 0..6; word 7 (oargb) is unspecified on SH-4.
+// A vertex with float UVs and one color.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx(uint32_t *sq, uint32_t cmd,
                                             float x, float y, float inv_z,
                                             float u, float v, uint32_t argb)
@@ -440,7 +437,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Emit intensity-UV vertex words 0..7 directly from FP registers.
+// A vertex with float UVs, an intensity and an offset intensity.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_intens(uint32_t *sq, uint32_t cmd,
                                                    float x, float y, float inv_z,
                                                    float u, float v,
@@ -472,7 +469,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_intens(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Emit UV16 vertex words 0..4 and 6; words 5 and 7 are unspecified on SH-4.
+// A vertex with 16-bit UVs and one color.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16(uint32_t *sq, uint32_t cmd,
                                               float x, float y, float inv_z,
                                               uint32_t uv16, uint32_t argb)
@@ -500,8 +497,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Emit a textured UV16 vertex with both packed colors. On SH-4 the
-// padding word between the UV pair and the colors is unspecified.
+// A vertex with 16-bit UVs and both colors.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_offset(uint32_t *sq, uint32_t cmd,
                                                      float x, float y, float inv_z,
                                                      uint32_t uv16, uint32_t argb,
@@ -531,7 +527,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_offset(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Emit plain vertex words 0..3 and 6; words 4, 5, and 7 are unspecified on SH-4.
+// A vertex without UVs.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain(uint32_t *sq, uint32_t cmd,
                                                   float x, float y, float inv_z,
                                                   uint32_t argb)
@@ -558,7 +554,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Copy pre-projected (x, y, inv_z) words straight into SQ without FP registers.
+// As shine_sq_emit_vtx16, with x, y and 1/z read from memory.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_pos(uint32_t *sq, uint32_t cmd,
                                                   const void *xyz, uint32_t uv16,
                                                   uint32_t argb)
@@ -588,7 +584,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_pos(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
-// Copy pre-projected (x, y, inv_z) words into a plain SQ vertex without FP regs.
+// As shine_sq_emit_vtx_plain, with x, y and 1/z read from memory.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain_pos(uint32_t *sq, uint32_t cmd,
                                                       const void *xyz, uint32_t argb)
 {
@@ -616,9 +612,8 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain_pos(uint32_t *sq, uint32_t cmd
 #endif
 }
 
-// A modifier triangle straddles two queue slots. The three points each
-// supply three word-aligned floats (x, y, inv_z). Finish SQ0 or SQ1 before
-// writing its partner, whose last six lanes the TA ignores.
+// One triangle of a shadow volume, in two slots. a, b and c each point to x, y
+// and 1/z.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier(uint32_t *sq,
     const void *a, const void *b, const void *c)
 {
@@ -664,11 +659,10 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier(uint32_t *sq,
 #endif
 }
 
-// Projected extrusion quad in perimeter order A-C-D-B, A-B on the near
-// ring. The TA bins each face by its bounding rectangle. Use the shorter
-// diagonal in X + Y and keep the winding. A nonzero last_pcw inserts the
-// terminal modifier header between faces. Reserve four or five SQ slots.
-// All points supply three consecutive, word-aligned floats (x, y, inv_z).
+// One side of a shadow volume, as two triangles. ab lies on the near ring and
+// cd on the far. It is cut along the shorter diagonal, which touches fewer
+// tiles. If last_pcw isn't 0, the header that ends the volume goes before the
+// second triangle. Takes four slots, or five. Each point is x, y and 1/z.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
     const void *a, const void *b, const void *c, const void *d,
     uint32_t last_pcw, uint32_t last_isp)
@@ -777,7 +771,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
 #endif
 }
 
-// Copy pre-projected (x, y, inv_z) and float (u, v) words into SQ without FP regs.
+// As shine_sq_emit_vtx, with x, y, 1/z and the UVs read from memory.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_pos(uint32_t *sq, uint32_t cmd,
                                                 const void *xyz, const void *uv,
                                                 uint32_t argb)

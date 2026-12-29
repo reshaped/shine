@@ -113,7 +113,8 @@ void *shine_stream_send(const ShineStreamRun *runs, void *sq, const void *shades
 //
 // Set XMTRX with shine_stream_camera. Only its first row may change.
 size_t shine_points_project(const float *points, size_t stride, const void *shades, size_t count,
-                            ShinePointsPlace *places, float near_z);
+                            ShinePointsPlace *places, float near_z)
+    SHINE_TAKES_FLOATS(shine_points_project);
 
 // Write one indexed mesh to an open store queue and return the next
 // free packet. Pass this mesh's first projected point as places. All

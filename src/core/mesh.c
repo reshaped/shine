@@ -1,8 +1,8 @@
 // SHN1 stores the directory before the per-block data. Validate the exact
 // layout emitted by tools/mesh.py before exposing pointers into the file.
+#include "finite.h"
 #include <shine/mesh.h>
 #include <float.h>
-#include <string.h>
 
 typedef struct {
     uint8_t magic[4];
@@ -30,29 +30,22 @@ static size_t align_line(size_t end)
     return (end + SHINE_MESH_LINE_BYTES - 1) & ~(size_t)(SHINE_MESH_LINE_BYTES - 1);
 }
 
-static bool finite_float(const float *value)
+static bool valid_axis(const float *origin, const float *scale)
 {
-    uint32_t bits;
-    memcpy(&bits, value, sizeof bits);
-    return (bits & 0x7f800000u) != 0x7f800000u;
-}
-
-static bool valid_axis(float origin, float scale)
-{
-    float lo = origin - (float)INT16_MAX * scale;
-    float hi = origin + (float)INT16_MAX * scale;
-    return finite_float(&origin) && finite_float(&scale) && scale >= FLT_MIN &&
-           finite_float(&lo) && finite_float(&hi);
+    if (!finite_float(origin) || !finite_float(scale) || *scale < FLT_MIN)
+        return false;
+    float reach = (float)INT16_MAX * *scale;
+    return finite_result(*origin - reach) && finite_result(*origin + reach);
 }
 
 static bool valid_grid(const ShineGrid *grid)
 {
     for (unsigned i = 0; i < 3; ++i) {
-        if (!valid_axis(grid->origin[i], grid->scale[i]))
+        if (!valid_axis(&grid->origin[i], &grid->scale[i]))
             return false;
     }
     for (unsigned i = 0; i < 2; ++i) {
-        if (!valid_axis(grid->uv_origin[i], grid->uv_scale[i]))
+        if (!valid_axis(&grid->uv_origin[i], &grid->uv_scale[i]))
             return false;
     }
     for (unsigned i = 0; i < 6; ++i) {

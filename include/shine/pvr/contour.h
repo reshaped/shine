@@ -4,8 +4,8 @@
 #include <limits.h>
 #include <shine/project.h>
 
-// Compile-once connectivity for a closed manifold where every edge has one
-// opposite edge. Light direction may change on every draw.
+// Finds the silhouette of a closed mesh of up to 32 faces. Compile the mesh
+// once, then draw it under any light.
 enum {
     SHINE_CONTOUR_POINTS    = 18,
     SHINE_CONTOUR_FACES     = 32,
@@ -18,17 +18,17 @@ static_assert(SHINE_CONTOUR_FACES <= 32, "contour masks fit uint32_t");
 _Static_assert(SHINE_CONTOUR_FACES <= 32, "contour masks fit uint32_t");
 #endif
 
-// Facing tests use byte offsets. Cap and side emission still need point indices.
 typedef struct {
-    // Byte offsets into packed view-space XYZ float triples.
+    // a, b and c again, as byte offsets into packed XYZ floats, for the facing
+    // test
     int16_t offset_a, offset_b, offset_c;
     int16_t a, b, c;
     uint32_t cb, ba, ac; // opposite face bits in back-face winding
 } ShineContourFace;
 
-// Compile length int16_t strip elements (allowing one trailing pad halfword)
-// into up to SHINE_CONTOUR_FACES records. Negative strip lengths reverse the
-// first triangle. Returns face count on success; on 0 discard all records.
+// p holds strips: a count, then that many point indices. A negative count
+// reverses the winding. One spare value may follow. Returns the number of
+// faces, or 0, with faces undefined, if the mesh isn't closed or is too big.
 static inline unsigned shine_contour_compile(ShineContourFace *faces, unsigned points,
     const int16_t *p, unsigned length, unsigned strips)
 {
@@ -85,7 +85,7 @@ static inline shz_vec3_t shine_contour_point(const float *points, int byte_offse
 }
 
 // Front-facing iff cross(b - a, c - b) . light < 0 (strict; zero is back).
-// Keeps products rounded before subtraction, even with FMA enabled.
+// Rounds each product, so that neighbors agree on a shared edge.
 static inline int shine_contour_facing(shz_vec3_t a, shz_vec3_t b,
                                        shz_vec3_t c, shz_vec3_t light)
 {
@@ -104,21 +104,17 @@ static inline int shine_contour_front(const ShineContourFace *face,
                                 shine_contour_point(points, face->offset_c), light);
 }
 
-// Offline format from tools/contour.py. Opposite-face indices allow larger
-// meshes than the single-word masks of the runtime compiler. All six
-// indices are nonnegative and validated by the baker.
+// The same for up to 64 faces, compiled ahead by tools/contour.py, which
+// checks the indices.
 enum { SHINE_LINK_POINTS = 32, SHINE_LINK_FACES = 64 };
 
-// Each reversed edge (cb, ba, ac) names the face across that edge.
+// cb, ba and ac are the faces across those edges.
 typedef struct {
     int8_t a, b, c;
     int8_t cb, ba, ac;
 } ShineContourLink;
 
-// Pass a complete baked array, disjoint XYZ triples and 6*count writable
-// shorts. A zero far_offset omits the far cap. Otherwise it is the number
-// of points in the near ring. Return triangle count and side halfwords in
-// exactly the same order as shine_contour_indices.
+// As shine_contour_indices below, with the same output.
 static inline unsigned shine_contour_links(const ShineContourLink *links,
     unsigned count, unsigned far_offset, const float *points, const float *direction,
     int16_t *indices, unsigned *side_count)
@@ -174,12 +170,13 @@ static inline unsigned shine_contour_links(const ShineContourLink *links,
     return *side_count ? (unsigned)(first_side - indices) / 3 + *side_count : 0;
 }
 
-// Pass the complete compiled face array (face_count == compile return).
-// Supply packed XYZ positions and light direction in the same space.
-// far_offset is in vertex slots (far_offset + max_vertex <= INT16_MAX).
-// Reserve 6*face_count int16_t indices. Sets *side_index_count to side halfwords
-// (2 per edge = side triangle count). Returns total triangles, or 0 on failure
-// or empty silhouette (ignore indices on 0).
+// Write the shadow volume's triangles for a light, whose direction is in the
+// space of points. First come the caps, three indices to a triangle, then the
+// sides, two points to a silhouette edge. far_offset is the number of points
+// in the near ring, or 0 for no far cap. The highest index plus far_offset
+// must fit an int16_t. indices needs 6 * face_count entries. *side_index_count
+// counts the side entries. Returns the number of triangles, or 0 if there is
+// no silhouette.
 static inline unsigned shine_contour_indices(const ShineContourFace *face,
     unsigned face_count, unsigned far_offset, const float *points,
     const float *direction, int16_t *indices, unsigned *side_index_count)

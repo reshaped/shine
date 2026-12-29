@@ -5,17 +5,16 @@
 #include <shine/pvr/sq.h>
 #include <shine/pvr/uv16.h>
 
-// Separate corner attributes from the points projected by shine_project_lit.
-// A joint can share its transformed position across strips and UV seams.
+// A corner names a point from shine_project_lit, so that strips and UV seams
+// can share it.
 // command is the upper half of SHINE_PVR_VERTEX or SHINE_PVR_EOL.
 typedef struct ShineLitCorner {
     uint16_t point, command;
     int16_t u, v;
 } ShineLitCorner;
 
-// The baker validates indices, strip endings and signed UV range. The caller
-// reserves one 32-byte packet per corner and binds the intensity header.
-// Each projected point contains x, y, inverse z and diffuse intensity.
+// Send count corners, one packet each, after an intensity header. Points hold
+// x, y, 1/z and intensity. Nothing is checked.
 static inline uint32_t *shine_sq_emit_lit_corners(uint32_t *sq, const float *points,
                                                   const ShineLitCorner *corners,
                                                   unsigned count, float uv_scale)
@@ -30,9 +29,9 @@ static inline uint32_t *shine_sq_emit_lit_corners(uint32_t *sq, const float *poi
     return sq;
 }
 
-// Packing is lossless when both UVs have 12 low bits clear.
-// U holds the byte offset of a 16-byte point. V holds the packet command.
-// Every k/1024 with |k| < 4096 fits.
+// A ShineLitCorner in 8 bytes with float UVs. The low 12 bits of u hold the
+// point's byte offset and those of v the command, so a UV must leave them
+// clear. Every k/1024 with |k| < 4096 does.
 typedef struct ShineLitSample {
     uint32_t u_point, v_command;
 } ShineLitSample;
@@ -110,11 +109,9 @@ static inline uint32_t *shine_sq_emit_lit_samples(uint32_t *sq, const float *poi
     return sq;
 }
 
-// Zero-copy strips for animated meshes. Each signed length is followed by
-// abs(length) unsigned point indices, each optionally followed by two signed
-// UV halfwords. The compiler validates all extents and reserves one packet
-// per corner. The intensity path preserves the incoming point order for
-// either winding. Clipped geometry is submitted separately.
+// src holds strips: a count, then that many point indices, each followed by
+// two int16_t UVs if textured. The sign of a count is ignored. One packet a
+// corner. Points must be past the near plane.
 static inline uint32_t *shine_sq_emit_lit_strips(uint32_t *sq, const float *points,
                                                  const int16_t *src, unsigned strips,
                                                  bool textured, float uv_scale)
@@ -199,10 +196,9 @@ static inline uint32_t *shine_sq_gloss_corner(uint32_t *sq, const ShineGlossPoin
                                     i < ambient ? ambient : i, p->spec);
 }
 
-// Single-sided untextured strips of unclipped glossy points. The signed
-// lengths establish winding before mirroring. Reopen a strip on the first
-// front-facing triangle after a back face. Reserve at most three packets
-// per triangle, including restarts.
+// Send untextured strips of glossy points, past the near plane. A negative
+// count reverses the winding, and so does mirror = -1. Back faces are dropped,
+// which splits strips. Allow three packets a triangle.
 static inline uint32_t *shine_sq_emit_gloss_strips(uint32_t *sq,
     const ShineGlossPoint *points, const int16_t *src, unsigned strips,
     float ambient, float mirror)

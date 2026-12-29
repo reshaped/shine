@@ -1,8 +1,14 @@
+# A project with a lower minimum would get a CMP0116 warning for each asset.
+cmake_policy(VERSION 3.20)
+
 # Generate one asset. Add the output to a target or ROM disk dependency.
+# The .shp palette of a pal4 or pal8 texture is an output too.
+# The Xcode and Visual Studio generators need CMake 3.21 for DEPFILE.
 function(shine_bake output input)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     cmake_parse_arguments(BAKE "" "INDEX" "OPTIONS;DEPENDS" ${ARGN})
     set(tools "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools")
+    file(GLOB modules CONFIGURE_DEPENDS "${tools}/*.py")
     get_filename_component(source "${input}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
     get_filename_component(dest "${output}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
     set(outputs "${dest}")
@@ -11,9 +17,20 @@ function(shine_bake output input)
         list(APPEND BAKE_OPTIONS --index "${index}")
         list(APPEND outputs "${index}")
     endif()
+    if(BAKE_OPTIONS MATCHES "--format[;=]pal[48]")
+        cmake_path(REPLACE_EXTENSION dest LAST_ONLY .shp OUTPUT_VARIABLE palette)
+        if(BAKE_OPTIONS MATCHES "--palette[;=]([^;]+)")
+            get_filename_component(palette "${CMAKE_MATCH_1}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+        list(APPEND outputs "${palette}")
+    endif()
+    # The output's folder may become the ROM disk, so keep the depfile out of it.
+    string(SHA1 name "${dest}")
+    set(depfile "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/shine/${name}.d")
     add_custom_command(OUTPUT ${outputs}
-        COMMAND "${Python3_EXECUTABLE}" "${tools}/shine-bake" "${source}" -o "${dest}" ${BAKE_OPTIONS}
-        DEPENDS "${source}" "${tools}/shine-bake" "${tools}/mesh.py"
-                "${tools}/texture.py" "${tools}/world.py" "${tools}/shnw.py" ${BAKE_DEPENDS}
+        COMMAND "${Python3_EXECUTABLE}" "${tools}/shine-bake" "${source}" -o "${dest}"
+                --depfile "${depfile}" ${BAKE_OPTIONS}
+        DEPENDS "${source}" "${tools}/shine-bake" ${modules} ${BAKE_DEPENDS}
+        DEPFILE "${depfile}"
         VERBATIM)
 endfunction()

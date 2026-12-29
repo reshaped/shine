@@ -128,47 +128,48 @@ const ShineSkin *shine_skin_prepare(void *storage, size_t bytes,
     return skin;
 }
 
-// Base transfers on whole-struct offsets to avoid stepping past scalar members.
-static inline const void *vertex_field(const ShineVertex *v, size_t offset)
-{
-    return (const uint8_t *)v + offset;
-}
+// A record is a vertex or a point, which is a vertex cut short before its UV.
+_Static_assert(offsetof(ShineVertex, u) == SHINE_SKIN_POINT_FLOATS * sizeof(float),
+               "A point must match the start of a vertex");
 
-static inline void *vertex_field_mut(ShineVertex *v, size_t offset)
+// Stride and phase are constants at every call, so their tests fold away.
+// Only the last contribution needs to normalize the sum. If the normals
+// cancel, keep that bone's normal.
+SHZ_FORCE_INLINE void transform(const uint8_t *bind, uint8_t *out, size_t stride,
+                                unsigned index, float weight, enum Phase phase)
 {
-    return (uint8_t *)v + offset;
-}
-
-// Each loop supplies a constant phase. Only the last contribution needs
-// to normalize the sum. If the normals cancel, keep that bone's normal.
-SHZ_FORCE_INLINE void transform(const ShineVertex *src, ShineVertex *dst,
-                                float weight, enum Phase phase)
-{
-    shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(vertex_field(src, offsetof(ShineVertex, x))));
-    shz_vec3_t n = shz_xmtrx_transform_vec3(shine_load3(vertex_field(src, offsetof(ShineVertex, nx))));
-    if (phase == RIGID || phase == FIRST) {
-        shz_vec2_t uv = shine_load2(vertex_field(src, offsetof(ShineVertex, u)));
-        shine_store2(vertex_field_mut(dst, offsetof(ShineVertex, u)), uv.x, uv.y);
-        dst->argb = src->argb;
+    enum {
+        NORMAL = offsetof(ShineVertex, nx),
+        UV = offsetof(ShineVertex, u),
+        ARGB = offsetof(ShineVertex, argb)
+    };
+    const uint8_t *src = bind + index * stride;
+    uint8_t *dst = out + index * stride;
+    shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(src));
+    shz_vec3_t n = shz_xmtrx_transform_vec3(shine_load3(src + NORMAL));
+    if (stride == sizeof(ShineVertex) && (phase == RIGID || phase == FIRST)) {
+        shz_vec2_t uv = shine_load2(src + UV);
+        shine_store2(dst + UV, uv.x, uv.y);
+        *(uint32_t *)(dst + ARGB) = *(const uint32_t *)(src + ARGB);
     }
     if (phase != RIGID) {
         shz_vec3_t fallback = n;
         p = shz_vec3_scale(p, weight);
         n = shz_vec3_scale(n, weight);
         if (phase != FIRST) {
-            p = shz_vec3_add(p, shine_load3(vertex_field(dst, offsetof(ShineVertex, x))));
-            n = shz_vec3_add(n, shine_load3(vertex_field(dst, offsetof(ShineVertex, nx))));
+            p = shz_vec3_add(p, shine_load3(dst));
+            n = shz_vec3_add(n, shine_load3(dst + NORMAL));
         }
         if (phase == LAST)
             n = shz_vec3_normalize_or(n, fallback);
     }
-    shine_store3(vertex_field_mut(dst, offsetof(ShineVertex, x)), p.x, p.y, p.z);
-    shine_store3(vertex_field_mut(dst, offsetof(ShineVertex, nx)), n.x, n.y, n.z);
+    shine_store3(dst, p.x, p.y, p.z);
+    shine_store3(dst + NORMAL, n.x, n.y, n.z);
 }
 
-bool shine_skin(const ShineSkin *skin, const shz_mat4x4_t *pose,
-                size_t bone_count, const ShineVertex *restrict bind,
-                ShineVertex *restrict out)
+SHZ_FORCE_INLINE bool pose_records(const ShineSkin *skin, const shz_mat4x4_t *pose,
+                                   size_t bone_count, const uint8_t *restrict bind,
+                                   uint8_t *restrict out, size_t stride)
 {
     if (!skin || !pose || !bind || !out || bind == out ||
         skin->bones > bone_count)
@@ -185,22 +186,30 @@ bool shine_skin(const ShineSkin *skin, const shz_mat4x4_t *pose,
             continue;
 
         shz_xmtrx_load_4x4(&pose[b]);
-        for (; r < run->end[RIGID]; ++r) {
-            unsigned v = rigid[r];
-            transform(bind + v, out + v, 1.0f, RIGID);
-        }
-        for (; i < run->end[FIRST]; ++i) {
-            unsigned v = blended[i];
-            transform(bind + v, out + v, factors[i], FIRST);
-        }
-        for (; i < run->end[ADD]; ++i) {
-            unsigned v = blended[i];
-            transform(bind + v, out + v, factors[i], ADD);
-        }
-        for (; i < run->end[LAST]; ++i) {
-            unsigned v = blended[i];
-            transform(bind + v, out + v, factors[i], LAST);
-        }
+        for (; r < run->end[RIGID]; ++r)
+            transform(bind, out, stride, rigid[r], 1.0f, RIGID);
+        for (; i < run->end[FIRST]; ++i)
+            transform(bind, out, stride, blended[i], factors[i], FIRST);
+        for (; i < run->end[ADD]; ++i)
+            transform(bind, out, stride, blended[i], factors[i], ADD);
+        for (; i < run->end[LAST]; ++i)
+            transform(bind, out, stride, blended[i], factors[i], LAST);
     }
     return true;
+}
+
+bool shine_skin(const ShineSkin *skin, const shz_mat4x4_t *pose,
+                size_t bone_count, const ShineVertex *restrict bind,
+                ShineVertex *restrict out)
+{
+    return pose_records(skin, pose, bone_count, (const uint8_t *)bind,
+                        (uint8_t *)out, sizeof(ShineVertex));
+}
+
+bool shine_skin_points(const ShineSkin *skin, const shz_mat4x4_t *pose,
+                       size_t bone_count, const float *restrict bind,
+                       float *restrict out)
+{
+    return pose_records(skin, pose, bone_count, (const uint8_t *)bind,
+                        (uint8_t *)out, SHINE_SKIN_POINT_FLOATS * sizeof(float));
 }

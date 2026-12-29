@@ -1,8 +1,9 @@
 // The caster keeps its edge pairs across poses. A change of light or pose
 // can move the silhouette, so each draw classifies faces before extrusion.
+#include "finite.h"
+#include <shine/transfer.h>
 #include <shine/volume.h>
 #include <sh4zam/shz_xmtrx.h>
-#include <string.h>
 
 typedef struct {
     uint16_t vertex[3], adjacent[3];
@@ -25,13 +26,6 @@ enum {
     VOLUME_CLIP_TRIS_FACE   = 9,
     VOLUME_UNCLIP_TRIS_FACE = 4
 };
-
-static bool finite_pos(const float *p)
-{
-    uint32_t bits;
-    memcpy(&bits, p, sizeof bits);
-    return (bits - 1u) < 0x7f7fffffu;
-}
 
 size_t shine_caster_size(size_t vertices, size_t triangles)
 {
@@ -282,14 +276,15 @@ SHZ_FORCE_INLINE bool extrude(const ShineCaster *caster, const uint8_t *lit,
 }
 
 bool shine_volume(ShineShadow *out, void *storage, size_t bytes,
-                  const ShineCaster *caster, const ShineVertex *vertices,
-                  const shz_mat4x4_t *transform, const ShineView *view,
-                  shz_vec3_t to_light, float distance)
+                  const ShineCaster *caster, const void *positions,
+                  size_t stride, const shz_mat4x4_t *transform,
+                  const ShineView *view, shz_vec3_t to_light, float distance)
 {
     float mag_sq = shz_vec3_magnitude_sqr(to_light);
-    if (!out || !caster || !storage || ((uintptr_t)storage & 3) || !vertices ||
-        !view || !finite_pos(&view->near_z) || !finite_pos(&distance) ||
-        !finite_pos(&mag_sq))
+    if (!out || !caster || !storage || !positions || !view ||
+        (((uintptr_t)storage | (uintptr_t)positions | stride) & 3) ||
+        !finite_pos(&view->near_z) || !finite_pos_result(distance) ||
+        !finite_pos_result(mag_sq))
         return false;
 
     unsigned n = caster->vertices, f = caster->triangles;
@@ -308,14 +303,13 @@ bool shine_volume(ShineShadow *out, void *storage, size_t bytes,
 
     bool clipping = false, visible = false;
     for (unsigned i = 0; i < n; ++i) {
-        const ShineVertex *src = vertices + i;
-        shz_vec3_t p = shz_xmtrx_transform_point3(
-            shz_vec3_init(src->x, src->y, src->z));
+        const uint8_t *src = (const uint8_t *)positions + i * stride;
+        shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(src));
         shz_vec3_t q = shz_vec3_add(p, offset);
         volume.points[i] = (ShineShadowPoint){p.x, p.y, p.z};
         volume.points[i + n] = (ShineShadowPoint){q.x, q.y, q.z};
-        clipping |= p.z < view->near_z || q.z < view->near_z;
-        visible |= p.z >= view->near_z || q.z >= view->near_z;
+        clipping |= p.z < volume.near_z || q.z < volume.near_z;
+        visible |= p.z >= volume.near_z || q.z >= volume.near_z;
     }
     if (!visible) {
         *out = (ShineShadow){0};

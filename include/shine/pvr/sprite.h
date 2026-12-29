@@ -4,9 +4,8 @@
 #include <shine/pvr/packet.h>
 #include <sh4zam/shz_cdefs.h>
 
-// A native sprite emits 64 bytes of vertex data. It needs a 32-byte header
-// unless the active control words and tint match. PowerVR infers the fourth
-// corner's depth and UVs from the first three.
+// A hardware sprite is a header and these two packets. The PowerVR works out
+// the fourth corner's depth and UVs from the other three.
 typedef struct {
     uint32_t flags;
     float ax, ay, az, bx, by, bz, cx;
@@ -29,9 +28,8 @@ _Static_assert(sizeof(ShinePvrSpriteHead) == 32 && sizeof(ShinePvrSpriteTail) ==
 // Align out to 32 bytes for each call. On SH-4, clear FPSCR.PR and FPSCR.SZ
 // before either call. The reserved word in the tail is unspecified.
 //
-// A, B and C are (x0, y1), (x0, y0) and (x1, y0). Pack auv, buv and cuv
-// with the high 16 bits of U above the high 16 bits of V. Use a polygon
-// strip to retain full UV precision.
+// A, B and C are (x0, y1), (x0, y0) and (x1, y0). Pack auv, buv and cuv with
+// shine_uv16_pack. Use a polygon strip to retain full UV precision.
 SHZ_FORCE_INLINE void shine_pvr_sprite_head(uint32_t *out, float x0, float y0,
                                             float x1, float y1, float depth)
 {

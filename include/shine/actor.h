@@ -11,22 +11,21 @@ extern "C" {
 
 typedef struct ShineActor ShineActor;
 
-// Byte size needed to pack bone runs and shared weights for mesh.
-// Returns 0 on invalid mesh or weights. Does not check bone_count or material.
+// Storage for an actor, in bytes. Zero if mesh or weights is invalid.
 size_t shine_actor_size(const ShineDynamicMesh *mesh, const ShineWeights *weights,
                         size_t weight_count);
 
-// Pack an actor in max-aligned storage disjoint from mesh, weights, and
-// material. Copies *mesh and consumes weights; borrows mesh arrays and
-// optional material through the last draw. Rejection leaves storage intact.
+// Build an actor in storage, which must be aligned as malloc's is and overlap
+// no other argument. The actor copies *mesh. It borrows the mesh's arrays and
+// the material until the last draw. weights can go after the call. material
+// can be NULL, but shine_draw_actor needs one. Returns NULL on failure, and
+// leaves storage unchanged.
 ShineActor *shine_actor_prepare(void *storage, size_t bytes,
                                 const ShineDynamicMesh *mesh,
                                 const ShineWeights *weights, size_t weight_count,
                                 size_t bone_count, const ShineMaterial *material);
 
-// The first light drives the 0xRRGGBB highlight. Textured draws use
-// offset color. Untextured draws add it to the base RGB with saturation.
-// The setter ignores alpha. Pass zero to disable. The getter returns zero for NULL.
+// Add a 0xRRGGBB highlight where the first light falls. Zero turns it off.
 void shine_actor_set_highlight(ShineActor *actor, uint32_t rgb);
 uint32_t shine_actor_highlight(const ShineActor *actor);
 
@@ -34,11 +33,11 @@ uint32_t shine_actor_highlight(const ShineActor *actor);
 const ShineMaterial *shine_actor_material(const ShineActor *actor);
 const ShineDynamicMesh *shine_actor_mesh(const ShineActor *actor);
 
-// Skin, light, and project bind vertices into workspace->points. Clobbers XMTRX.
-// Pass NULL for identity, or a rigid/uniformly scaled instance transform.
-// Pose holds bone_count rigid bind-to-posed matrices; use unit normals.
-// INVALID leaves workspace untouched. CULLED means all vertices are behind
-// near_z. Both CULLED and VISIBLE write points at original indices and counters.
+// Skin, light and project the mesh into workspace->points, in vertex order.
+// transform may be NULL, or a rigid or evenly scaled matrix. pose holds
+// bone_count rigid matrices from bind to posed space. Normals must be unit
+// length. SHINE_BLOCK_CULLED means that every vertex is behind near_z.
+// SHINE_BLOCK_INVALID leaves workspace untouched. Clobbers XMTRX.
 ShineBlockResult shine_project_actor(const ShineView *view,
                                      const ShineActor *actor,
                                      const shz_mat4x4_t *transform,

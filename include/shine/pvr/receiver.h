@@ -4,7 +4,7 @@
 #include <shine/project.h>
 #include <shine/pvr/tiles.h>
 
-// Fast-path depth bounds and rounding allowances for view-space receiver boxes.
+// Depths that shine_pvr_receiver_cover accepts, and its padding.
 #define SHINE_RECEIVER_MIN_Z_EXCL    2.0f
 #define SHINE_RECEIVER_MAX_Z_RATIO   2.0f
 #define SHINE_RECEIVER_MAX_Z_INCL    1024.0f
@@ -12,13 +12,12 @@
 #define SHINE_RECEIVER_GUARD_PER_Z   0x1p-13f
 #define SHINE_RECEIVER_JOINT_REL_PAD 0x1p-20f
 
-// View-space axis-aligned bounding box for one or more shadow-receiving joints.
+// A box in view space around something that takes shadows.
 typedef struct {
     shz_vec3_t low, high;
 } ShineReceiver;
 
-// Transform a model-space box (center, half-extents) via active XMTRX into a
-// view-space ShineReceiver, padded for binary32 sum rounding.
+// The receiver around a model-space box, which XMTRX takes to view space.
 static inline ShineReceiver shine_pvr_receiver_joint(shz_vec3_t center,
                                                      shz_vec3_t half)
 {
@@ -34,8 +33,7 @@ static inline ShineReceiver shine_pvr_receiver_joint(shz_vec3_t center,
     return (ShineReceiver){shz_vec3_sub(p, radius), shz_vec3_add(p, radius)};
 }
 
-// Union another joint into an initialized view-space ShineReceiver.
-// Seed *bounds from the first joint rather than zero-initializing.
+// Grow *bounds to hold another box. Start from the first box, not from zero.
 static inline void shine_pvr_receiver_extend(ShineReceiver *bounds,
                                               ShineReceiver joint)
 {
@@ -43,9 +41,12 @@ static inline void shine_pvr_receiver_extend(ShineReceiver *bounds,
     bounds->high = shz_vec3_maxv(bounds->high, joint.high);
 }
 
-// Project a view-space receiver box and OR its tiles via shine_pvr_cover.
-// Returns false without modifying *tiles on out-of-range or invalid bounds,
-// asking the caller to cover emitted vertices instead.
+// Project a view-space box and add the tiles under it to *tiles. scale_y is
+// negative in a view where Y points up. Return false and leave *tiles
+// unchanged if scale_x isn't positive, scale_y is zero, the box is inverted or
+// breaks a depth limit above, or shine_pvr_cover refuses its edges. The
+// receiver may still be on the picture then, so pass the pixel bounds of its
+// drawn vertices to shine_pvr_cover instead.
 static inline bool shine_pvr_receiver_cover(ShinePvrTiles *tiles,
     const ShineProjection *view, ShineReceiver bounds)
 {
@@ -54,7 +55,7 @@ static inline bool shine_pvr_receiver_cover(ShinePvrTiles *tiles,
           hi.z <= lo.z * SHINE_RECEIVER_MAX_Z_RATIO &&
           hi.z <= SHINE_RECEIVER_MAX_Z_INCL &&
           lo.x <= hi.x && lo.y <= hi.y &&
-          view->scale_x > 0 && view->scale_y > 0))
+          view->scale_x > 0 && view->scale_y != 0))
         return false;
     float guard = SHINE_RECEIVER_GUARD_BASE + hi.z * SHINE_RECEIVER_GUARD_PER_Z;
     float near_z = lo.z - guard;
@@ -64,8 +65,9 @@ static inline bool shine_pvr_receiver_cover(ShinePvrTiles *tiles,
     float inv_far_z = near_z * inv_prod;
     float l = (lo.x - guard) * view->scale_x;
     float r = (hi.x + guard) * view->scale_x;
-    float t = (lo.y - guard) * view->scale_y;
-    float b = (hi.y + guard) * view->scale_y;
+    bool y_up = view->scale_y < 0;
+    float t = (y_up ? hi.y + guard : lo.y - guard) * view->scale_y;
+    float b = (y_up ? lo.y - guard : hi.y + guard) * view->scale_y;
     return shine_pvr_cover(tiles, view->cx + l * (l < 0 ? inv_near_z : inv_far_z),
                            view->cy + t * (t < 0 ? inv_near_z : inv_far_z),
                            view->cx + r * (r > 0 ? inv_near_z : inv_far_z),

@@ -22,13 +22,15 @@ _Static_assert(sizeof(ShineStreamChunk) == 64 && offsetof(ShineStreamChunk, corn
 ShineStreamRun *shine_stream_clusters(const ShineStreamPlane *planes, unsigned clusters,
                                       const ShineStreamCorner *corners, ShineStreamRun *runs,
                                       float eye_x, float eye_y, float eye_z, float eye_w,
-                                      float above);
+                                      float above)
+    SHINE_TAKES_FLOATS(shine_stream_clusters);
 
 // Read n, n << 10 and n << 20 as signed 32-bit components of a packed
 // normal. For their dot product a with (x, y, z), write ambient + a + |a|.
 // Pass 0.0f for zero.
 void shine_stream_light_doubled(const uint32_t *normals, float *shades, size_t count,
-                                float x, float y, float z, float zero, float ambient);
+                                float x, float y, float z, float zero, float ambient)
+    SHINE_TAKES_FLOATS(shine_stream_light_doubled);
 
 void shine_stream_light(const uint32_t *normals, float *shades, size_t count,
                         shz_vec3_t light, float ambient)

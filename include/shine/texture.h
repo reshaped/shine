@@ -29,19 +29,22 @@ typedef struct {
     bool vq;        // A 256-entry codebook precedes the 2x2 indices.
 } ShineImage;
 
-// Upload size in bytes for a 16-bit format, or zero for an invalid layout.
-// Valid dimensions are powers of two in 8..1024. Results are multiples of 32.
-// Mipmapped images must be square and include every level down to 1x1.
-size_t shine_image_size(unsigned width, unsigned height, unsigned levels, bool vq);
-
-// Format-aware upload size in bytes (always a multiple of 32 when nonzero).
-// Rejects VQ with SHINE_PAL4 or SHINE_PAL8 and dimensions outside 8..1024.
+// Upload size in bytes, a multiple of 32, or zero for an invalid layout.
+// Valid dimensions are powers of two in 8..1024. Mipmapped images must be
+// square and include every level down to 1x1. SHINE_PAL4 and SHINE_PAL8
+// can't be VQ.
 size_t shine_image_format_size(ShineTextureFormat format, unsigned width,
                                unsigned height, unsigned levels, bool vq);
 
 // Open a complete SHT1 file in place. Keep the file unchanged until upload
-// finishes. The 32-byte header preserves the file's alignment for transfers.
-// On failure the old view survives.
+// finishes. data starts 32 bytes into the file, so a file on a 32-byte
+// boundary can go by DMA. A failed call leaves *image unchanged.
+//
+// Copy data_size bytes from data to VRAM, then copy format, width, height,
+// levels and vq to a ShineTexture.
+//
+// A .shp palette is a 32-byte header, then its colors. The header starts with
+// "SHP1", a uint16_t count and a uint16_t format, which is 3 for ARGB8888.
 bool shine_texture_open(ShineImage *image, const void *data, size_t size);
 
 #ifdef __cplusplus

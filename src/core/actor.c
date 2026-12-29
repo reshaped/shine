@@ -1,113 +1,45 @@
 // Packed actor bone runs and single-pass bind-to-workspace projection.
 // Preparation owns the packed layout; projection scatters to original indices.
+#include "finite.h"
+#include "tint.h"
 #include <shine/actor.h>
 #include <sh4zam/shz_mem.h>
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
 #include <stdalign.h>
-#include <string.h>
 
-enum {
-    ACTOR_SECTION_ALIGN = 4u,
-    ACTOR_RGB_MASK      = 0x00ffffffu,
-    ACTOR_ALPHA_MASK    = 0xff000000u,
-    ACTOR_CHAN_MASK     = 0xffu,
-    GROUP_RIGID         = -1,
-    GROUP_RARE          = -2
-};
+enum { ACTOR_RGB_MASK = 0x00ffffffu };
 
 static const float HIGHLIGHT_CUTOFF = 0.5f;
 static const float HIGHLIGHT_SCALE  = 1.0f / (1.0f - 0.5f);
 
-typedef struct {
-    uint16_t first, count;
-} Span;
-
+// The vertices posed by one weighted sum of bone matrices.
 typedef struct {
     float factor[SHINE_MAX_WEIGHTS];
-    uint8_t bone[SHINE_MAX_WEIGHTS];
-    uint16_t first, count;
+    uint8_t bone[SHINE_MAX_WEIGHTS]; // ascending
     uint8_t active;
-    uint8_t pad[3];
-} TupleRun;
+    uint16_t count;
+} Blend;
 
-typedef struct {
-    float factor[SHINE_MAX_WEIGHTS];
-    uint8_t bone[SHINE_MAX_WEIGHTS];
-    uint16_t vertex;
-    uint8_t active;
-    uint8_t pad;
-} BlendedVertex;
-
+// Two uint16_t arrays follow the blends: the number of rigid vertices on each
+// bone, then the vertex indices, bone by bone and then blend by blend.
 struct ShineActor {
     ShineDynamicMesh mesh;
     const ShineMaterial *material;
     uint32_t highlight_rgb;
-    uint16_t bone_count;
-    uint16_t tuple_count;
-    uint16_t blended_count;
-    uint16_t pad;
+    uint16_t bone_count, blend_count;
+    Blend blends[];
 };
 
 _Static_assert(SHINE_BLOCK_VERTICES <= UINT16_MAX,
                "actor vertex counts fit in uint16_t");
-_Static_assert(alignof(Span) <= ACTOR_SECTION_ALIGN &&
-               alignof(TupleRun) <= ACTOR_SECTION_ALIGN &&
-               alignof(BlendedVertex) <= ACTOR_SECTION_ALIGN &&
-               alignof(uint16_t) <= ACTOR_SECTION_ALIGN &&
-               alignof(ShineActor) >= ACTOR_SECTION_ALIGN,
-               "packed actor sections fit ACTOR_SECTION_ALIGN");
 
 typedef struct {
     uint16_t weight[SHINE_MAX_WEIGHTS];
     uint8_t bone[SHINE_MAX_WEIGHTS];
     uint8_t active;
+    uint16_t first; // the first vertex of the blend, or this one if rigid
 } CanonWeight;
-
-typedef struct {
-    size_t bones_off;
-    size_t tuples_off;
-    size_t rare_off;
-    size_t indices_off;
-    size_t total;
-} ActorOffsets;
-
-static inline size_t align_section(size_t off)
-{
-    return (off + (ACTOR_SECTION_ALIGN - 1u)) & ~(size_t)(ACTOR_SECTION_ALIGN - 1u);
-}
-
-static inline ActorOffsets actor_offsets(unsigned bones, unsigned tuples,
-                                         unsigned rare, unsigned indexed)
-{
-    ActorOffsets o;
-    o.bones_off = align_section(sizeof(ShineActor));
-    o.tuples_off = align_section(o.bones_off + (size_t)bones * sizeof(Span));
-    o.rare_off = align_section(o.tuples_off + (size_t)tuples * sizeof(TupleRun));
-    o.indices_off = align_section(o.rare_off + (size_t)rare * sizeof(BlendedVertex));
-    o.total = align_section(o.indices_off + (size_t)indexed * sizeof(uint16_t));
-    return o;
-}
-
-static inline const Span *actor_bone_spans_c(const ShineActor *a, const ActorOffsets *o)
-{
-    return (const Span *)((const uint8_t *)a + o->bones_off);
-}
-
-static inline const TupleRun *actor_tuples_c(const ShineActor *a, const ActorOffsets *o)
-{
-    return (const TupleRun *)((const uint8_t *)a + o->tuples_off);
-}
-
-static inline const BlendedVertex *actor_blended_c(const ShineActor *a, const ActorOffsets *o)
-{
-    return (const BlendedVertex *)((const uint8_t *)a + o->rare_off);
-}
-
-static inline const uint16_t *actor_indices_c(const ShineActor *a, const ActorOffsets *o)
-{
-    return (const uint16_t *)((const uint8_t *)a + o->indices_off);
-}
 
 static unsigned gcd_u(unsigned a, unsigned b)
 {
@@ -174,7 +106,7 @@ static bool canonicalize(const ShineWeights *w, CanonWeight *out, unsigned *max_
     return true;
 }
 
-static bool same_tuple(const CanonWeight *a, const CanonWeight *b)
+static bool same_blend(const CanonWeight *a, const CanonWeight *b)
 {
     if (a->active != b->active)
         return false;
@@ -186,71 +118,41 @@ static bool same_tuple(const CanonWeight *a, const CanonWeight *b)
 }
 
 typedef struct {
-    unsigned bones, tuples, rigid_verts, tuple_verts, rare_verts;
-    ActorOffsets offsets;
+    CanonWeight vertex[SHINE_BLOCK_VERTICES];
+    unsigned bones, blends;
 } ActorLayout;
 
-// Classify every vertex once: rigid, shared multi-bone tuple, or rare vertex.
-static size_t measure_actor(const ShineDynamicMesh *mesh, const ShineWeights *weights,
-                            size_t count, CanonWeight *canon,
-                            int16_t *group, ActorLayout *L)
+// Kept out of line so that its two callers, both cold, share one copy.
+static __attribute__((noinline)) size_t
+measure_actor(const ShineDynamicMesh *mesh, const ShineWeights *weights,
+              size_t count, ActorLayout *L)
 {
     if (!mesh || !mesh->vertices || !mesh->strips || !weights ||
         mesh->vertex_count < 3 || mesh->vertex_count > SHINE_BLOCK_VERTICES ||
         count != mesh->vertex_count)
         return 0;
 
-    *L = (ActorLayout){0};
-    for (size_t i = 0; i < count; ++i) {
-        if (!canonicalize(&weights[i], &canon[i], &L->bones))
+    L->bones = L->blends = 0;
+    for (unsigned v = 0; v < count; ++v) {
+        CanonWeight *w = &L->vertex[v];
+        if (!canonicalize(&weights[v], w, &L->bones))
             return 0;
-        group[i] = GROUP_RARE;
+        unsigned first = w->active == 1 ? v : 0;
+        while (first < v && !same_blend(&L->vertex[first], w))
+            ++first;
+        w->first = (uint16_t)first;
+        if (w->active > 1 && first == v)
+            ++L->blends;
     }
-
-    bool claimed[SHINE_BLOCK_VERTICES] = {false};
-    for (size_t i = 0; i < count; ++i) {
-        if (canon[i].active == 1) {
-            ++L->rigid_verts;
-            group[i] = GROUP_RIGID;
-            claimed[i] = true;
-            continue;
-        }
-        if (claimed[i])
-            continue;
-        unsigned matches = 1;
-        for (size_t j = i + 1; j < count; ++j) {
-            if (!claimed[j] && same_tuple(&canon[i], &canon[j]))
-                ++matches;
-        }
-        // Two or more vertices sharing a multi-bone tuple amortize one 3x4 blend.
-        if (matches >= 2) {
-            int16_t tid = (int16_t)L->tuples++;
-            L->tuple_verts += matches;
-            for (size_t j = i; j < count; ++j) {
-                if (!claimed[j] && same_tuple(&canon[i], &canon[j])) {
-                    claimed[j] = true;
-                    group[j] = tid;
-                }
-            }
-        } else {
-            ++L->rare_verts;
-            group[i] = GROUP_RARE;
-            claimed[i] = true;
-        }
-    }
-
-    L->offsets = actor_offsets(L->bones, L->tuples, L->rare_verts,
-                               L->rigid_verts + L->tuple_verts);
-    return L->offsets.total;
+    return sizeof(ShineActor) + L->blends * sizeof(Blend) +
+           (L->bones + count) * sizeof(uint16_t);
 }
 
 size_t shine_actor_size(const ShineDynamicMesh *mesh, const ShineWeights *weights,
                         size_t weight_count)
 {
-    CanonWeight canon[SHINE_BLOCK_VERTICES];
-    int16_t group[SHINE_BLOCK_VERTICES];
     ActorLayout L;
-    return measure_actor(mesh, weights, weight_count, canon, group, &L);
+    return measure_actor(mesh, weights, weight_count, &L);
 }
 
 ShineActor *shine_actor_prepare(void *storage, size_t bytes,
@@ -258,82 +160,53 @@ ShineActor *shine_actor_prepare(void *storage, size_t bytes,
                                 const ShineWeights *weights, size_t weight_count,
                                 size_t bone_count, const ShineMaterial *material)
 {
-    CanonWeight canon[SHINE_BLOCK_VERTICES];
-    int16_t group[SHINE_BLOCK_VERTICES];
     ActorLayout L;
-    size_t need = measure_actor(mesh, weights, weight_count, canon, group, &L);
+    size_t need = measure_actor(mesh, weights, weight_count, &L);
     if (!need || !storage || ((uintptr_t)storage & (alignof(ShineActor) - 1u)) ||
         bytes < need || L.bones > bone_count || (material && !material->header[0]))
         return NULL;
 
-    uint8_t *base = (uint8_t *)storage;
-    memset(base, 0, need);
-    ShineActor *a = (ShineActor *)base;
-    a->mesh = *mesh;
-    a->material = material;
-    a->bone_count = (uint16_t)L.bones;
-    a->tuple_count = (uint16_t)L.tuples;
-    a->blended_count = (uint16_t)L.rare_verts;
-
-    Span *bones = (Span *)(base + L.offsets.bones_off);
-    TupleRun *tuples = (TupleRun *)(base + L.offsets.tuples_off);
-    BlendedVertex *rare = (BlendedVertex *)(base + L.offsets.rare_off);
-    uint16_t *idx = (uint16_t *)(base + L.offsets.indices_off);
+    ShineActor *a = storage;
+    *a = (ShineActor){
+        .mesh = *mesh,
+        .material = material,
+        .bone_count = (uint16_t)L.bones,
+        .blend_count = (uint16_t)L.blends,
+    };
+    uint16_t *rigid_count = (uint16_t *)(a->blends + L.blends);
+    uint16_t *index = rigid_count + L.bones;
 
     // Only the indices change order. Strips and projected points still
     // refer to the original bind vertices.
-    uint16_t cursor = 0;
     for (unsigned b = 0; b < L.bones; ++b) {
-        bones[b].first = cursor;
-        for (unsigned v = 0; v < mesh->vertex_count; ++v) {
-            if (group[v] == GROUP_RIGID && canon[v].bone[0] == b)
-                idx[cursor++] = (uint16_t)v;
+        const uint16_t *run = index;
+        for (unsigned v = 0; v < weight_count; ++v) {
+            if (L.vertex[v].active == 1 && L.vertex[v].bone[0] == b)
+                *index++ = (uint16_t)v;
         }
-        bones[b].count = (uint16_t)(cursor - bones[b].first);
+        rigid_count[b] = (uint16_t)(index - run);
     }
 
-    // Every member has the same weight ratios, so the first supplies
-    // the normalized factors for the entire run.
-    for (unsigned t = 0; t < L.tuples; ++t) {
-        TupleRun *tr = &tuples[t];
-        tr->first = cursor;
-        bool seeded = false;
-        for (unsigned v = 0; v < mesh->vertex_count; ++v) {
-            if (group[v] != (int16_t)t)
-                continue;
-            if (!seeded) {
-                unsigned sum = 0;
-                for (unsigned k = 0; k < canon[v].active; ++k)
-                    sum += canon[v].weight[k];
-                float inv_sum = 1.0f / (float)sum;
-                tr->active = canon[v].active;
-                for (unsigned k = 0; k < canon[v].active; ++k) {
-                    tr->bone[k] = canon[v].bone[k];
-                    tr->factor[k] = (float)canon[v].weight[k] * inv_sum;
-                }
-                seeded = true;
-            }
-            idx[cursor++] = (uint16_t)v;
-        }
-        tr->count = (uint16_t)(cursor - tr->first);
-    }
-
-    // A unique blend carries its vertex index directly, saving a run descriptor.
-    unsigned ri = 0;
-    for (unsigned v = 0; v < mesh->vertex_count; ++v) {
-        if (group[v] != GROUP_RARE)
+    Blend *blend = a->blends;
+    for (unsigned v = 0; v < weight_count; ++v) {
+        const CanonWeight *w = &L.vertex[v];
+        if (w->active == 1 || w->first != v)
             continue;
-        unsigned sum = 0;
-        for (unsigned k = 0; k < canon[v].active; ++k)
-            sum += canon[v].weight[k];
-        float inv_sum = 1.0f / (float)sum;
-        BlendedVertex *bv = &rare[ri++];
-        bv->vertex = (uint16_t)v;
-        bv->active = canon[v].active;
-        for (unsigned k = 0; k < canon[v].active; ++k) {
-            bv->bone[k] = canon[v].bone[k];
-            bv->factor[k] = (float)canon[v].weight[k] * inv_sum;
+        const uint16_t *run = index;
+        for (unsigned i = v; i < weight_count; ++i) {
+            if (L.vertex[i].first == v)
+                *index++ = (uint16_t)i;
         }
+        *blend = (Blend){.active = w->active, .count = (uint16_t)(index - run)};
+        unsigned sum = 0;
+        for (unsigned k = 0; k < w->active; ++k)
+            sum += w->weight[k];
+        float inv_sum = 1.0f / (float)sum;
+        for (unsigned k = 0; k < w->active; ++k) {
+            blend->bone[k] = w->bone[k];
+            blend->factor[k] = (float)w->weight[k] * inv_sum;
+        }
+        ++blend;
     }
     return a;
 }
@@ -359,35 +232,13 @@ const ShineDynamicMesh *shine_actor_mesh(const ShineActor *actor)
     return actor ? &actor->mesh : NULL;
 }
 
-// Read IEEE-754 bits directly so -ffast-math cannot assume finiteness.
-static inline bool finite_pos(const float *p)
-{
-    uint32_t bits;
-    memcpy(&bits, p, sizeof bits);
-    return (bits - 1u) < 0x7f7fffffu;
-}
-
+// Scale each channel by f in [0, 1] and round to the nearest integer.
 static inline uint32_t scale_rgb(uint32_t rgb, float f)
 {
-    if (!(f > 0.0f))
-        return 0;
-    if (f > 1.0f)
-        f = 1.0f;
-    uint32_t r = (uint32_t)(((rgb >> 16) & ACTOR_CHAN_MASK) * f + 0.5f);
-    uint32_t g = (uint32_t)(((rgb >> 8) & ACTOR_CHAN_MASK) * f + 0.5f);
-    uint32_t b = (uint32_t)((rgb & ACTOR_CHAN_MASK) * f + 0.5f);
-    if (r > ACTOR_CHAN_MASK) r = ACTOR_CHAN_MASK;
-    if (g > ACTOR_CHAN_MASK) g = ACTOR_CHAN_MASK;
-    if (b > ACTOR_CHAN_MASK) b = ACTOR_CHAN_MASK;
+    uint32_t r = channel(((rgb >> 16) & ARGB_CHAN_MASK) * f + 0.5f);
+    uint32_t g = channel(((rgb >> 8) & ARGB_CHAN_MASK) * f + 0.5f);
+    uint32_t b = channel((rgb & ARGB_CHAN_MASK) * f + 0.5f);
     return (r << 16) | (g << 8) | b;
-}
-
-static inline uint32_t tint_argb(uint32_t argb, shz_vec3_t rgb)
-{
-    uint32_t r = (uint32_t)(rgb.x * ((argb >> 16) & ACTOR_CHAN_MASK));
-    uint32_t g = (uint32_t)(rgb.y * ((argb >> 8) & ACTOR_CHAN_MASK));
-    uint32_t b = (uint32_t)(rgb.z * (argb & ACTOR_CHAN_MASK));
-    return (argb & ACTOR_ALPHA_MASK) | (r << 16) | (g << 8) | b;
 }
 
 typedef struct {
@@ -400,14 +251,6 @@ typedef struct {
     uint32_t highlight_rgb;
     bool tint_amb;
 } ActorLighting;
-
-// When blended normals cancel, fall back to the highest active bone ID,
-// matching shine_skin's sorted-bone finish order.
-static inline uint8_t fallback_bone_index(const uint8_t bones[SHINE_MAX_WEIGHTS],
-                                          unsigned active)
-{
-    return bones[active - 1u];
-}
 
 // Project and shade one run from bind vertices. NULL fallback_bone selects
 // rigid bone-local shading; non-NULL supplies the blended fallback bone.
@@ -496,7 +339,7 @@ static void project_run(const ShineView *view, const shz_mat4x4_t *cam_model,
                 if (d > 0.0f)
                     sum = shz_vec3_add(sum, shz_vec3_scale(L->colors[li], d));
             }
-            color = tint_argb(color, shz_vec3_saturate(sum));
+            color = tint(color, shz_vec3_saturate(sum));
             if (L->highlight_rgb && d0 > 0.0f) {
                 float h = shz_fipr(half_eval.x, half_eval.y, half_eval.z, 0.0f,
                                    n_eval.x, n_eval.y, n_eval.z, 0.0f);
@@ -510,29 +353,26 @@ static void project_run(const ShineView *view, const shz_mat4x4_t *cam_model,
                 }
             }
         } else if (L->tint_amb) {
-            color = tint_argb(color, L->ambient);
+            color = tint(color, L->ambient);
         }
         dst->argb = color;
         dst->oargb = oargb;
     }
 }
 
-static void blend_matrix(shz_mat4x4_t *out, const shz_mat4x4_t *pose,
-                         const uint8_t bones[SHINE_MAX_WEIGHTS],
-                         const float factors[SHINE_MAX_WEIGHTS],
-                         unsigned active)
+static void blend_matrix(shz_mat4x4_t *out, const shz_mat4x4_t *pose, const Blend *blend)
 {
-    const shz_mat4x4_t *m0 = &pose[bones[0]];
-    float w0 = factors[0];
+    const shz_mat4x4_t *m0 = &pose[blend->bone[0]];
+    float w0 = blend->factor[0];
     for (unsigned c = 0; c < 4; ++c) {
         out->col[c].x = m0->col[c].x * w0;
         out->col[c].y = m0->col[c].y * w0;
         out->col[c].z = m0->col[c].z * w0;
         out->col[c].w = c == 3 ? 1.0f : 0.0f;
     }
-    for (unsigned k = 1; k < active; ++k) {
-        const shz_mat4x4_t *mk = &pose[bones[k]];
-        float wk = factors[k];
+    for (unsigned k = 1; k < blend->active; ++k) {
+        const shz_mat4x4_t *mk = &pose[blend->bone[k]];
+        float wk = blend->factor[k];
         for (unsigned c = 0; c < 4; ++c) {
             out->col[c].x = shz_fmaf(mk->col[c].x, wk, out->col[c].x);
             out->col[c].y = shz_fmaf(mk->col[c].y, wk, out->col[c].y);
@@ -596,37 +436,28 @@ ShineBlockResult shine_project_actor(const ShineView *view,
         L.half_dir = shz_vec3_normalize_safe(shz_vec3_add(L.dirs[0], view_dir));
     }
 
-    ActorOffsets off = actor_offsets(actor->bone_count, actor->tuple_count,
-                                     actor->blended_count, 0);
-    const Span *bones = actor_bone_spans_c(actor, &off);
-    const TupleRun *tuples = actor_tuples_c(actor, &off);
-    const BlendedVertex *rare = actor_blended_c(actor, &off);
-    const uint16_t *idx = actor_indices_c(actor, &off);
     const ShineVertex *bind = actor->mesh.vertices;
+    const uint16_t *rigid_count = (const uint16_t *)(actor->blends + actor->blend_count);
+    const uint16_t *run = rigid_count + actor->bone_count;
     unsigned behind = 0;
 
     for (unsigned b = 0; b < actor->bone_count; ++b) {
-        if (!bones[b].count)
+        if (!rigid_count[b])
             continue;
         project_run(view, &cam_model, &pose[b], NULL, bind,
-                    idx + bones[b].first, bones[b].count, &L, work, &behind);
+                    run, rigid_count[b], &L, work, &behind);
+        run += rigid_count[b];
     }
 
     shz_mat4x4_t blended_mtx;
-    for (unsigned t = 0; t < actor->tuple_count; ++t) {
-        const TupleRun *tr = &tuples[t];
-        blend_matrix(&blended_mtx, pose, tr->bone, tr->factor, tr->active);
-        const shz_mat4x4_t *fb = &pose[fallback_bone_index(tr->bone, tr->active)];
-        project_run(view, &cam_model, &blended_mtx, fb, bind,
-                    idx + tr->first, tr->count, &L, work, &behind);
-    }
-
-    for (unsigned r = 0; r < actor->blended_count; ++r) {
-        const BlendedVertex *bv = &rare[r];
-        blend_matrix(&blended_mtx, pose, bv->bone, bv->factor, bv->active);
-        const shz_mat4x4_t *fb = &pose[fallback_bone_index(bv->bone, bv->active)];
-        project_run(view, &cam_model, &blended_mtx, fb, bind,
-                    &bv->vertex, 1, &L, work, &behind);
+    for (unsigned i = 0; i < actor->blend_count; ++i) {
+        const Blend *blend = &actor->blends[i];
+        blend_matrix(&blended_mtx, pose, blend);
+        // If a blended normal cancels, use the highest bone's, as shine_skin does.
+        const shz_mat4x4_t *fallback_bone = &pose[blend->bone[blend->active - 1]];
+        project_run(view, &cam_model, &blended_mtx, fallback_bone, bind,
+                    run, blend->count, &L, work, &behind);
+        run += blend->count;
     }
 
     work->behind = behind;
