@@ -17,6 +17,7 @@
 #include <shine/pvr/sprite.h>
 #include <shine/pvr/uv16.h>
 #include <shine/pvr/wall.h>
+#include "../src/pvr/draw.h"
 
 typedef struct {
     const ShineTexture *slots;
@@ -1645,6 +1646,40 @@ static void test_lent_sq(void)
     assert((uintptr_t)shine_writer_next_sq(&w) == 0xe0000000u);
 }
 
+static void test_sq_batch_cursor(void)
+{
+    ShineView v = front_view();
+    uint32_t last = SHINE_SQ_APERTURE;
+    ShineWriter w = shine_writer_sq(&last);
+    ShinePvr pvr;
+    assert(shine_pvr_begin(&pvr, &v, &w));
+
+    PacketBatch b;
+    assert(batch_begin(&b, &pvr, 3));
+    uintptr_t s0 = (uintptr_t)batch_slot(&b);
+    uintptr_t s1 = (uintptr_t)batch_slot(&b);
+    uintptr_t s2 = (uintptr_t)batch_slot(&b);
+    assert((s0 & 32u) == 32u && s1 == s0 + 32u && s2 == s0 + 64u);
+    batch_end(&b, &pvr);
+    assert(shine_valid_sq_cursor(last) && last == (uint32_t)s2);
+    assert((uintptr_t)shine_writer_next_sq(&w) == SHINE_SQ_APERTURE);
+
+    // An empty batch keeps the last queue and stays inside the TA window.
+    assert(batch_begin(&b, &pvr, 0));
+    batch_end(&b, &pvr);
+    assert(shine_valid_sq_cursor(last) && (last & 32u) == 32u);
+
+    // Even at the end of the 8 MiB window, the next batch restarts near its base.
+    last = SHINE_SQ_APERTURE + SHINE_SQ_TA_WINDOW - SHINE_PACKET_ALIGN;
+    assert(batch_begin(&b, &pvr, 2));
+    uintptr_t n0 = (uintptr_t)batch_slot(&b);
+    uintptr_t n1 = (uintptr_t)batch_slot(&b);
+    assert(n0 <= SHINE_SQ_APERTURE + 2u * SHINE_PACKET_ALIGN);
+    assert(!(n0 & 32u) && n1 == n0 + 32u);
+    batch_end(&b, &pvr);
+    assert(shine_valid_sq_cursor(last) && (last & 32u) == 32u);
+}
+
 // Both boxes reach into the view. Their coordinates are so large that they
 // round by a unit or more, which must not cull them.
 static void test_large_box_rounding(void)
@@ -2276,6 +2311,7 @@ int main(int argc, char **argv)
     test_texture_past_vram();
     test_sq_cursor_range();
     test_lent_sq();
+    test_sq_batch_cursor();
     test_large_box_rounding();
     test_deep_box_at_wall();
     test_contour();

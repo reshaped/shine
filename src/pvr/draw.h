@@ -81,14 +81,13 @@ SHZ_FORCE_INLINE bool renderer_reserve(Renderer *r, size_t packets)
     return true;
 }
 
-// Unified batch cursor across SQ-toggle, direct TA FIFO, and P2/P1 RAM writers.
-// Stepping via (cur + add_step) ^ xor_step keeps inner vertex loops branchless.
+// Every writer steps cur by 32 bytes a packet. In the store queues that flips
+// bit 5, which picks the queue. Store-queue and direct-TA batches restart in
+// the first 64 KiB, so a batch to the TA must fit in SHINE_SQ_TA_BURST_BYTES.
 typedef struct {
     ShineSqStream stream;
     uintptr_t start_cur;
     uintptr_t cur;
-    uintptr_t add_step;
-    uintptr_t xor_step;
 } PacketBatch;
 
 SHZ_FORCE_INLINE void batch_open_reserved(PacketBatch *b, Renderer *r, size_t packets)
@@ -96,9 +95,8 @@ SHZ_FORCE_INLINE void batch_open_reserved(PacketBatch *b, Renderer *r, size_t pa
     if (__builtin_expect(r->cursor != NULL, 1)) {
         b->stream = (ShineSqStream){0};
         b->start_cur = 0u;
-        b->cur = (uintptr_t)*r->cursor ^ 32u;
-        b->add_step = 0u;
-        b->xor_step = 32u;
+        b->cur = SHINE_SQ_APERTURE + SHINE_PACKET_ALIGN +
+                 (*r->cursor & SHINE_PACKET_ALIGN);
         return;
     }
     ShineWriter *w = r->writer;
@@ -107,8 +105,6 @@ SHZ_FORCE_INLINE void batch_open_reserved(PacketBatch *b, Renderer *r, size_t pa
         w->max_packets -= packets;
     b->cur = (uintptr_t)shine_sq_prepare(&b->stream);
     b->start_cur = b->cur;
-    b->add_step = 32u;
-    b->xor_step = 0u;
 }
 
 SHZ_FORCE_INLINE bool batch_begin(PacketBatch *b, Renderer *r, size_t packets)
@@ -122,16 +118,16 @@ SHZ_FORCE_INLINE bool batch_begin(PacketBatch *b, Renderer *r, size_t packets)
 SHZ_FORCE_INLINE uint32_t *batch_slot(PacketBatch *b)
 {
     uint32_t *dst = (uint32_t *)__builtin_assume_aligned((void *)b->cur, 32);
-    b->cur = (b->cur + b->add_step) ^ b->xor_step;
+    b->cur += SHINE_PACKET_ALIGN;
     return dst;
 }
 
-// The toggle cursor remembers the last queue used. Linear writers
-// publish the next free address, even for a partially filled batch.
+// Store the last queue address in *r->cursor, or advance r->writer->dest past
+// the slots taken. Unused packets reserved from max_packets are not returned.
 SHZ_FORCE_INLINE void batch_end(PacketBatch *b, Renderer *r)
 {
-    if (__builtin_expect(b->xor_step != 0u, 1)) {
-        *r->cursor = (uint32_t)(b->cur ^ 32u);
+    if (__builtin_expect(r->cursor != NULL, 1)) {
+        *r->cursor = (uint32_t)(b->cur - SHINE_PACKET_ALIGN);
         return;
     }
     if (b->stream.direct_ta) {
