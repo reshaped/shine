@@ -426,7 +426,8 @@ static unsigned check_cuts(const uint32_t *from, const uint32_t *end, const shz_
 {
     // Each corner can form an edge with each of the next two corners.
     enum { MAX_EDGES = 2 * CORNERS };
-    static uint32_t sent[CORNERS * 8], cut_at[MAX_EDGES][2];
+    static _Alignas(32) uint32_t sent[CORNERS * 8];
+    static uint32_t cut_at[MAX_EDGES][2];
     static const ShineStreamCorner *edges[MAX_EDGES][2];
     unsigned edge_count = 0, cut_count = 0;
     uint32_t *sent_end = sent;
@@ -985,6 +986,33 @@ static void test_empty_lists(void)
     assert(shine_points_send_near(cut, packets, NULL, NEAR_Z) == packets);
 }
 
+// Narrow horizontal lens half_x must not drop z <= 0 strips into unclipped runs.
+static void test_narrow_lens_near_cull(void)
+{
+    const ShineWorldView narrow = {
+        .scale_x = 320.0f, .scale_y = -240.0f, .cx = 320.0f, .cy = 240.0f,
+        .width = 0.02f, .height = 480.0f, .near_z = 0.01f,
+    };
+    const ShineStreamLens lens = shine_stream_lens(&narrow);
+    static const ShineStreamCorner strip[3] = {
+        {0, -100, -100, 0, 0},
+        {0, 100, -100, 0, 0},
+        {0, 0, 100, 10, -4},
+    };
+    const ShineStreamPlane plane = {0.0f, 0.0f, 0.0f, shine_bits_f32(3u)};
+    const ShineStreamChunk chunk = {
+        .header = {SHINE_PCW_POLY | SHINE_PCW_GOURAUD}, .corners = strip, .planes = &plane,
+        .clusters = 1, .center = {0, 0, 5}, .radius = 200.0f,
+    };
+    const ShineStreamChunk *const crossing[2] = {&chunk, NULL};
+    const shz_mat4x4_t camera = {.elem2D = {
+        {1e-4f, 0, 0, 0}, {0, 1e-4f, 0, 0}, {0, 0, 1e-4f, 0}, {100.0f, 0, 0, 1},
+    }};
+    const ShineStreamView view = shine_stream_view(&camera, &lens, 0.0f, 0.0f);
+    shine_stream_cull_near(crossing, &view, runs, cut);
+    assert(!runs[0].first);
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < SHADES; ++i)
@@ -1002,5 +1030,6 @@ int main(void)
     test_edge_along_plane();
     test_crossing_edges();
     test_empty_lists();
+    test_narrow_lens_near_cull();
     return 0;
 }

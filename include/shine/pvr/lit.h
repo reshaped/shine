@@ -196,9 +196,10 @@ static inline uint32_t *shine_sq_gloss_corner(uint32_t *sq, const ShineGlossPoin
                                     i < ambient ? ambient : i, p->spec);
 }
 
-// Send untextured strips of glossy points, past the near plane. A negative
-// count reverses the winding, and so does mirror = -1. Back faces are dropped,
-// which splits strips. Allow three packets a triangle.
+// Send untextured strips of glossy points, past the near plane, under a header
+// without hardware winding culling (SHINE_DOUBLE_SIDED). A negative count
+// reverses the winding, and so does mirror = -1. Back faces are dropped in
+// software, which splits strips. Allow three packets a triangle.
 static inline uint32_t *shine_sq_emit_gloss_strips(uint32_t *sq,
     const ShineGlossPoint *points, const int16_t *src, unsigned strips,
     float ambient, float mirror)

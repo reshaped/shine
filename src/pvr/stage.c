@@ -439,7 +439,7 @@ unsigned shine_stage_rebind_slot(ShineStage *stage, uint16_t tex_slot,
 void shine_stage_set_detail(ShineStage *stage, float detail_pixels)
 {
     if (stage)
-        stage->detail_pixels = detail_pixels >= 0.0f ? detail_pixels : 0.0f;
+        stage->detail_pixels = finite_pos_result(detail_pixels) ? detail_pixels : 0.0f;
 }
 
 ShineWorldScene *shine_stage_scene(ShineStage *stage)
@@ -505,9 +505,9 @@ static bool prepare_stage_camera(ShineStage *stage, const ShineView *view,
 
     stage->focal_max = view->focal_x >= view->focal_y ? view->focal_x : view->focal_y;
     // The longest axis keeps detail if the camera scales unevenly.
-    stage->camera_scale = shz_sqrtf_fsrra(shz_fmaxf(shz_vec3_magnitude_sqr(x),
-                                          shz_fmaxf(shz_vec3_magnitude_sqr(y),
-                                                    shz_vec3_magnitude_sqr(z))));
+    stage->camera_scale = shz_sqrtf_fsrra_safe(shz_fmaxf(shz_vec3_magnitude_sqr(x),
+                                               shz_fmaxf(shz_vec3_magnitude_sqr(y),
+                                                         shz_vec3_magnitude_sqr(z))));
     stage->stats = (ShineWorldStats){0};
     stage->last_frame_id = frame_id;
     shine_world_scene_begin(&stage->scene);
@@ -551,7 +551,7 @@ static inline uint16_t pick_cell_lod(const ShineStage *stage, const ShineStageNo
     float dx = n->high[0] - n->low[0];
     float dy = n->high[1] - n->low[1];
     float dz = n->high[2] - n->low[2];
-    float diameter = stage->camera_scale * shz_sqrtf_fsrra(dx * dx + dy * dy + dz * dz);
+    float diameter = stage->camera_scale * shz_sqrtf_fsrra_safe(dx * dx + dy * dy + dz * dz);
 
     const ShineWorldPlane *near_p = &stage->frame.planes[0];
     float depth = shz_fipr(near_p->a, near_p->b, near_p->c, near_p->d,
@@ -658,18 +658,17 @@ static bool emit_stage_cells_list(ShineStage *stage, const StageSlice *slice,
                                   ShineWorldList list, ShineWriter *writer,
                                   ShinePvrHeader *active_header)
 {
-    if (!stage || !stage->prepared || !writer || (unsigned)list >= SHINE_WORLD_LISTS)
+    if (!stage || !stage->prepared || !writer || !shine_valid_writer(writer) ||
+        (unsigned)list >= SHINE_WORLD_LISTS)
         return false;
     if (!(slice->lists & (1u << list)))
         return true;
 
     ShineWorldStats local = {0};
-    unsigned cap = writer->max_packets > UINT_MAX
+    unsigned cap = writer->mode == SHINE_WRITE_SQ
         ? UINT_MAX
-        : (unsigned)writer->max_packets;
+        : (writer->max_packets > UINT_MAX ? UINT_MAX : (unsigned)writer->max_packets);
     if (writer->mode == SHINE_WRITE_SQ) {
-        if (!writer->dest)
-            return false;
         // The world writer names the queue by an address in the TA's window.
         void *next_ta = (void *)(SHINE_SQ_TA_BASE | ((uintptr_t)shine_writer_next_sq(writer) & 32u));
         void *end = shine_world_scene_draw_ex(
@@ -678,15 +677,11 @@ static bool emit_stage_cells_list(ShineStage *stage, const StageSlice *slice,
             list, next_ta, true, cap, active_header, &local);
         shine_writer_set_next_sq(writer, end);
     } else if (writer->mode == SHINE_WRITE_TA) {
-        if (!writer->dest || ((uintptr_t)writer->dest & 31u))
-            return false;
         writer->dest = shine_world_scene_draw_ex(
             &stage->scene, &stage->frame,
             slice->cells, slice->count,
             list, writer->dest, true, cap, active_header, &local);
-    } else if (writer->mode == SHINE_WRITE_RAM) {
-        if ((!writer->dest && writer->max_packets) || ((uintptr_t)writer->dest & 31u))
-            return false;
+    } else {
         uint8_t *start = (uint8_t *)writer->dest;
         if (!start) {
             alignas(32) uint32_t dummy[8];
@@ -700,11 +695,9 @@ static bool emit_stage_cells_list(ShineStage *stage, const StageSlice *slice,
                 slice->cells, slice->count,
                 list, start, false, cap, active_header, &local);
         }
-    } else {
-        return false;
     }
 
-    if (writer->max_packets != SIZE_MAX)
+    if (writer->mode != SHINE_WRITE_SQ && writer->max_packets != SIZE_MAX)
         writer->max_packets -= (size_t)local.headers_emitted + local.corners_emitted;
     stage->stats.blocks_tested += local.blocks_tested;
     stage->stats.blocks_deduped += local.blocks_deduped;

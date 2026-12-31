@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sh4zam/shz_matrix.h>
+#include <shine/floats.h>
 #include <shine/mesh.h>
 
 #ifdef __cplusplus

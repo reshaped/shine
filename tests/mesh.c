@@ -53,4 +53,36 @@ int main(void)
             assert(!opens(grid));
         }
     }
+
+    // Compact bounds outside INT16_MAX and float bounds whose span overflows fail.
+    File bad_compact = {
+        .magic = {'S', 'H', 'N', '1'}, .size = sizeof bad_compact, .blocks = 1,
+        .materials = 1, .compact = 1, .grid = good,
+        .block = {.high = {40000.0f, 1, 0}, .vertex_count = 3, .strip_bytes = 4,
+                  .spread_squared = -1, .vertex_offset = offsetof(File, vertices),
+                  .strip_offset = offsetof(File, strips)},
+        .vertices = {{.x = 0}, {.x = 1}, {.y = 1}},
+        .strips = {3, 0, 1, 2},
+    };
+    ShineMesh mesh;
+    assert(!shine_mesh_open(&mesh, &bad_compact, sizeof bad_compact));
+
+    typedef struct {
+        char magic[4];
+        uint32_t size, blocks, materials, compact, reserved[3];
+        ShineBlock block;
+        ShineVertex vertices[3];
+        uint8_t strips[32];
+    } FloatFile;
+    FloatFile bad_float = {
+        .magic = {'S', 'H', 'N', '1'}, .size = sizeof bad_float, .blocks = 1,
+        .materials = 1, .compact = 0,
+        .block = {.low = {-0x1.8p127f, 0, 0}, .high = {0x1.8p127f, 1, 0},
+                  .vertex_count = 3, .strip_bytes = 4, .spread_squared = -1,
+                  .vertex_offset = offsetof(FloatFile, vertices),
+                  .strip_offset = offsetof(FloatFile, strips)},
+        .vertices = {{.x = 0}, {.x = 1}, {.y = 1}},
+        .strips = {3, 0, 1, 2},
+    };
+    assert(!shine_mesh_open(&mesh, &bad_float, sizeof bad_float));
 }

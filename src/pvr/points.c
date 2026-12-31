@@ -18,7 +18,13 @@ size_t shine_points_project(const float *points, size_t stride, const void *shad
 {
     const unsigned char *shade = shades;
     size_t too_near = 0;
-    assert(count && (uintptr_t)places % 32 == 0);
+#ifndef NDEBUG
+    uint32_t near_bits;
+    memcpy(&near_bits, &near_z, sizeof(near_bits));
+    assert(count && (uintptr_t)places % 32 == 0 && (uintptr_t)points % 4 == 0 &&
+           (uintptr_t)shades % 4 == 0 && stride % 4 == 0 &&
+           near_z > 0.0f && (near_bits & 0x7f800000u) != 0x7f800000u);
+#endif
     for (size_t i = 0; i < count; ++i) {
         const float *at = (const float *)((const char *)points + i * stride);
         // Only the last three rows matter here, giving (px * z, py * z, z).
@@ -40,6 +46,7 @@ size_t shine_points_project(const float *points, size_t stride, const void *shad
 void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places)
 {
     uint32_t *packet = sq;
+    assert((uintptr_t)sq % 32 == 0 && (uintptr_t)places % 16 == 0);
     for (; runs->first; ++runs) {
         if (!runs->end) {
             const uint32_t *header = runs->first;
@@ -53,6 +60,7 @@ void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsP
         assert(c < end && (uintptr_t)c % 8 == 0);
         for (; c < end; ++c, packet += 8) {
             // The TA ignores the signed byte offset from places in the low half.
+            assert(((int16_t)c->control & 15) == 0);
             const ShinePointsPlace *p = places + (int16_t)c->control / 16;
             packet[0] = c->control;
             packet[1] = shine_f32_bits(p->x);

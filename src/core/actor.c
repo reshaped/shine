@@ -3,6 +3,7 @@
 #include "finite.h"
 #include "tint.h"
 #include <shine/actor.h>
+#include <shine/project.h>
 #include <sh4zam/shz_mem.h>
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
@@ -282,14 +283,18 @@ static void project_run(const ShineView *view, const shz_mat4x4_t *cam_model,
 
     float cx = view->width * 0.5f, cy = view->height * 0.5f;
     float near_z = view->near_z;
+#if SHZ_BACKEND == SHZ_SH4
+    const bool alloc_lines = shine_project_p1_aligned((const float *)work->points);
+#endif
     for (unsigned i = 0; i < count; ++i) {
         if (i + 2 < count)
             SHZ_PREFETCH(&bind[indices[i + 2]]);
         unsigned vi = indices[i];
         const ShineVertex *src = &bind[vi];
         ShineProjected *dst = &work->points[vi];
-#if SHZ_BACKEND == SHZ_SH4 && !defined(SHINE_OCRAM)
-        shz_dcache_alloc_line(dst);
+#if SHZ_BACKEND == SHZ_SH4
+        if (alloc_lines)
+            shz_dcache_alloc_line(dst);
 #endif
 
         shz_vec3_t eye = shz_xmtrx_transform_point3(shine_load3(&src->x));
@@ -337,8 +342,11 @@ static void project_run(const ShineView *view, const shz_mat4x4_t *cam_model,
                                    n_eval.x, n_eval.y, n_eval.z, 0.0f);
                 if (li == 0)
                     d0 = d;
-                if (d > 0.0f)
+                if (d > 0.0f) {
+                    if (d > 1.0f)
+                        d = 1.0f;
                     sum = shz_vec3_add(sum, shz_vec3_scale(L->colors[li], d));
+                }
             }
             color = tint(color, shz_vec3_saturate(sum));
             if (L->highlight_rgb && d0 > 0.0f) {

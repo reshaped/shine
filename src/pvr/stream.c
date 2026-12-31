@@ -81,6 +81,7 @@ void shine_stream_light(const uint32_t *normals, float *shades, size_t count,
 void *shine_stream_send(const ShineStreamRun *runs, void *sq, const void *shades)
 {
     uint32_t *packet = sq;
+    assert((uintptr_t)sq % 32 == 0);
     for (; runs->first; ++runs) {
         if (!runs->end) {
             const uint32_t *header = runs->first;

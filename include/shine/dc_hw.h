@@ -89,7 +89,7 @@ typedef struct {
     ShineHwVideo video;
     ShineHwCable cable;
     ShineHwFbFormat fb_format;
-    uint16_t width;        // 320 or 640, also 704 or 832 at 480p
+    uint16_t width;        // 320 or 640, also 832 at 480p
     uint16_t height;       // 240 or 480, before pal_ext
     // VGA ignores the next two flags. On TV, 240 lines are progressive if both
     // are false. With either flag, both fields show all 240. At 480 lines or
@@ -258,6 +258,9 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
 // the first commit or mark, call shine_hw_begin_scene before writing.
 void shine_hw_begin_scene(void);
 bool shine_hw_scene_open(void);
+// True when the TA input bus is idle and clean for direct texture SQ bursts
+// (call with interrupts masked alongside !shine_hw_scene_open()).
+bool shine_hw_ta_input_ready(void);
 
 // Drop the open scene without advancing the flip interval. The driver waits
 // for the previous render before resetting the TA. A timeout drops that

@@ -44,8 +44,11 @@ static inline bool axis_tiles(int *first, int *last, const float *a, const float
     float high = shz_fmaxf(*a, shz_fmaxf(*b, *c)) + SHINE_PVR_COVER_PAD;
     if (high < 0 || low >= size)
         return false;
-    *first = (int)shz_fmaxf(low, 0) >> SHINE_PVR_TILE_SHIFT;
-    *last = (int)shz_fminf(high, size - 1) >> SHINE_PVR_TILE_SHIFT;
+    // Cap pixel bounds below 2^20 so (int) conversion and tile area never overflow.
+    float lo = shz_fminf(shz_fmaxf(low, 0.0f), 0x1p20f - 1.0f);
+    float hi = shz_fminf(shz_fminf(high, size - 1.0f), 0x1p20f - 1.0f);
+    *first = (int)lo >> SHINE_PVR_TILE_SHIFT;
+    *last = (int)hi >> SHINE_PVR_TILE_SHIFT;
     return true;
 }
 

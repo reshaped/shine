@@ -6,33 +6,10 @@ _Static_assert(sizeof(ShinePvrVertex) == SHINE_PACKET_ALIGN, "Packed vertex size
 _Static_assert(sizeof(ShinePvrIntensity) == SHINE_PACKET_ALIGN, "Intensity vertex size");
 _Static_assert(sizeof(ShineMaterial) == SHINE_PACKET_ALIGN, "A material fits in one cache line");
 
-static bool valid_sq_cursor(uint32_t value)
-{
-    return !(value & SHINE_PACKET_ALIGN_MASK) &&
-           value - SHINE_SQ_APERTURE < SHINE_SQ_TA_WINDOW;
-}
-
-static bool valid_writer(const ShineWriter *writer)
-{
-    uintptr_t dest = (uintptr_t)writer->dest;
-    if (writer->mode == SHINE_WRITE_SQ)
-        return dest && !(dest & 3u) && valid_sq_cursor(*(uint32_t *)writer->dest);
-    if ((writer->mode != SHINE_WRITE_RAM && writer->mode != SHINE_WRITE_TA) ||
-        (!dest && (writer->mode == SHINE_WRITE_TA || writer->max_packets)) ||
-        (dest & SHINE_PACKET_ALIGN_MASK))
-        return false;
-#ifdef __sh__
-    if (writer->mode == SHINE_WRITE_TA &&
-        dest - SHINE_SQ_TA_BASE >= SHINE_SQ_TA_WINDOW)
-        return false;
-#endif
-    return true;
-}
-
 bool shine_pvr_begin(ShinePvr *pvr, const ShineView *view, ShineWriter *writer)
 {
     ShinePipeline pipeline;
-    if (!pvr || !view || !writer || !valid_writer(writer) ||
+    if (!pvr || !view || !writer || !shine_valid_writer(writer) ||
         !shine_pipeline_init(&pipeline, view))
         return false;
     pvr->view = *view;

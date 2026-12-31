@@ -143,7 +143,6 @@
 #define VIDEO_BLANK_BIT      0x08u
 #define SCALER_UNITY         0x0400u
 #define SCALER_INTERLACE     0x00020000u
-#define SCALER_FIELD         0x00040000u
 #define SYNC_LINE_MASK       0x03ffu
 #define SYNC_FIELD_BIT       0x0400u
 #define SHADOW_ENABLE_BIT    0x0100u
@@ -389,7 +388,20 @@ static inline void hw_cache_wb_range(const void *ptr, size_t bytes)
     uintptr_t end = ((uintptr_t)ptr + bytes + 31u) & ~(uintptr_t)31u;
     __asm__ volatile("" : : : "memory");
     for (; line < end; line += 32u)
-        __asm__ volatile("ocbwb @%0" : : "r"(line));
+        __asm__ volatile("ocbwb @%0" : : "r"(line) : "memory");
+    __asm__ volatile("" : : : "memory");
+}
+
+static inline void hw_cache_inv_range(const void *ptr, size_t bytes)
+{
+    if (!bytes)
+        return;
+    uintptr_t base = 0x80000000u | ((uintptr_t)ptr & 0x1fffffffu);
+    uintptr_t line = base & ~(uintptr_t)31u;
+    uintptr_t end = (base + bytes + 31u) & ~(uintptr_t)31u;
+    __asm__ volatile("" : : : "memory");
+    for (; line < end; line += 32u)
+        __asm__ volatile("ocbi @%0" : : "r"(line) : "memory");
     __asm__ volatile("" : : : "memory");
 }
 
@@ -409,11 +421,12 @@ static inline void hw_sq_retire(void)
 static __attribute__((noipa)) void hw_enable_ocram_p2(void)
 {
     uint32_t cur = SH4_CCR;
-    if ((cur & (1u << 5)) && !(cur & (1u << 7)))
+    if ((cur & 0x21u) == 0x21u && !(cur & (1u << 7)))
         return;
-    // Keep existing CCR policy bits; clear OIX and set ORA in one
-    // register-only sequence so no stack traffic runs mid-transition.
-    uint32_t ccr_new = (cur & ~(1u << 7)) | (1u << 5);
+    // Keep existing CCR policy bits; clear OIX and set OCE|ORA|OCI|ICI in one
+    // CCR store followed by 8 NOPs so no stack traffic runs mid-transition.
+    // SH7750 prohibits ORA=1 with OCE=0.
+    uint32_t ccr_new = (cur & ~(1u << 7)) | 0x21u | 0x808u;
     volatile uint32_t *ccr_reg = (volatile uint32_t *)0xff00001cu;
     uint32_t tag_ptr = 0xf4000000u;
     uint32_t idx = 0u;
@@ -478,13 +491,6 @@ static __attribute__((noipa)) void hw_enable_ocram_p2(void)
         "add    #32, %[idx]\n"
         "4:\n\t"
         "mov.l  %[cnew], @%[ccr]\n\t"
-        "mov    #8, %[r0]\n\t"
-        "shll8  %[r0]\n\t"
-        "or     %[cnew], %[r0]\n\t"
-        "mov.l  %[r0], @%[ccr]\n\t"
-        "mov    #8, %[r0]\n\t"
-        "or     %[cnew], %[r0]\n\t"
-        "mov.l  %[r0], @%[ccr]\n\t"
         ".rept 8\n\tnop\n\t.endr"
         : [tag] "+&r"(tag_ptr), [idx] "+&r"(idx), [cnt] "+&r"(count),
           [r0] "=&z"(r0), [t1] "=&r"(t1)
@@ -514,16 +520,32 @@ static inline bool hw_g2_fifo_wait(void)
 static __attribute__((noipa)) bool hw_set_aica_cable_p2(uint32_t cable_bits)
 {
     volatile uint32_t *g2 = (volatile uint32_t *)G2_DMA_BASE;
-    uint8_t was_active[4] = {0, 0, 0, 0};
+    uint32_t saved_tsel[4];
+    unsigned suspended = 0u;
+    bool ok = true;
     for (unsigned ch = 0; ch < 4u; ++ch) {
+        volatile uint32_t *tsel = g2 + ch * 8u + 4u;
+        volatile uint32_t *st = g2 + ch * 8u + 6u;
         volatile uint32_t *susp = g2 + ch * 8u + 7u;
         if (!(*susp & 1u)) {
+            saved_tsel[ch] = *tsel;
+            *tsel = saved_tsel[ch] | 4u; // Enable software suspend on running G2 DMA.
             *susp = 1u;
-            was_active[ch] = 1u;
+            suspended |= 1u << ch;
         }
+        bool stopped = false;
+        for (uint32_t guard = 0u; guard < 65536u; ++guard) {
+            if (!(*st & 1u) || (*susp & 0x10u)) {
+                stopped = true;
+                break;
+            }
+        }
+        if (!stopped)
+            ok = false;
     }
     // Wait for SH-4/G2/AICA FIFOs to drain before PIO to AICA_VIDEO_REG.
-    bool ok = hw_g2_fifo_wait();
+    if (ok)
+        ok = hw_g2_fifo_wait();
     if (ok) {
         uint32_t val = AICA_VIDEO_REG;
         val = (val & ~0x300u) | ((cable_bits & 3u) << 8);
@@ -535,8 +557,10 @@ static __attribute__((noipa)) bool hw_set_aica_cable_p2(uint32_t cable_bits)
         __asm__ volatile(".rept 8\n\tnop\n\t.endr" : : : "memory");
     }
     for (unsigned ch = 0; ch < 4u; ++ch) {
-        if (was_active[ch])
+        if (suspended & (1u << ch)) {
             *(g2 + ch * 8u + 7u) = 0u;
+            *(g2 + ch * 8u + 4u) = saved_tsel[ch];
+        }
     }
     return ok;
 }
@@ -675,7 +699,8 @@ static inline void sb_write(uint32_t off, uint32_t val)
 
 static inline volatile uint32_t *vram32_ptr(uint32_t offset_32)
 {
-    return &mock_vram32[(offset_32 & (VRAM_TOTAL_BYTES - 1u)) >> 2];
+    assert(offset_32 < VRAM_TOTAL_BYTES && (offset_32 & 3u) == 0u);
+    return &mock_vram32[offset_32 >> 2];
 }
 
 static inline volatile uint8_t *vram64_ptr(uint32_t offset_64)
@@ -893,6 +918,7 @@ static struct {
     bool opaque_written;
     bool opaque_closed;
     bool direct_frame;
+    bool direct_list_open;
     ShineHwList direct_list;
     bool scene_open;
     bool scene_submitted;
@@ -939,6 +965,8 @@ static struct {
     bool vram_ready;
     bool compacting;
 } g_hw;
+
+static ShineWriter direct_writer = {SHINE_WRITE_RAM, NULL, 0};
 
 static inline uint32_t hw_timer_now(void)
 {
@@ -1258,6 +1286,8 @@ static void reset_list_cursors(void)
     g_hw.opaque_written = false;
     g_hw.opaque_closed = false;
     g_hw.direct_frame = false;
+    g_hw.direct_list_open = false;
+    direct_writer = (ShineWriter){SHINE_WRITE_RAM, NULL, 0};
     g_hw.ta_sealed = false;
     g_hw.scene_rejected = false;
     g_hw.tm_span_count = 0u;
@@ -1388,13 +1418,6 @@ static void try_start_core_locked(void)
     pvr_write(PVR_FB_WRITE_STRIDE, g_hw.fb_write_stride);
     pvr_write(PVR_FB_WRITE_CTRL, g_hw.fb_write_ctrl);
 
-    if (g_hw.flicker_free) {
-        uint32_t sc = g_hw.scaler_ctrl | SCALER_INTERLACE;
-        if (g_hw.field_toggle)
-            sc |= SCALER_FIELD;
-        pvr_write(PVR_SCALER_CTRL, sc);
-    }
-
     uint32_t next = (uint32_t)ready_bank ^ 1u;
     bool in_phase = ((uint32_t)fb == next);
     // Flush any pending TA reset while CORE is still idle.
@@ -1420,17 +1443,18 @@ static void try_start_core_locked(void)
 
 static void grow_ta_limits_locked(bool grow_isp)
 {
-    const uint32_t gap = BG_COPY_WORDS * 4u;
+    const uint32_t gap = ISP_SPARE_BYTES;
     for (unsigned b = 0; b < 2u; ++b) {
         TaBank *bank = &g_hw.ta_bank[b];
         if (grow_isp) {
             if (bank->isp_limit + 0x2000u + 0x4000u <= bank->ol_base) {
                 bank->isp_limit += 0x2000u;
-                bank->ol_limit = bank->isp_limit + gap;
+                bank->ol_limit = (bank->isp_limit + gap) & ~63u;
+                bank->isp_limit = bank->ol_limit - gap;
             }
         } else {
             if (bank->ol_limit > bank->isp_base + 0x2800u) {
-                bank->ol_limit -= 0x800u;
+                bank->ol_limit = (bank->ol_limit - 0x800u) & ~63u;
                 bank->isp_limit = bank->ol_limit - gap;
             }
         }
@@ -1487,7 +1511,7 @@ static void finalize_ta_locked(void)
     TaBank *bank = &g_hw.ta_bank[bank_idx];
     uint32_t isp_dst = pvr_read(PVR_TA_ISP_CURRENT);
     if (isp_dst < bank->isp_base ||
-        isp_dst + BG_COPY_WORDS * 4u > bank->ol_base)
+        isp_dst + BG_COPY_WORDS * 4u > bank->ol_limit)
         isp_dst = bank->isp_limit;
 
     g_hw.stats.vertex_bytes = isp_dst - bank->isp_base;
@@ -1495,6 +1519,12 @@ static void finalize_ta_locked(void)
     if (opb >= bank->ol_limit && opb < bank->ol_base &&
         bank->ol_base - opb > g_hw.stats.opb_overflow_bytes)
         g_hw.stats.opb_overflow_bytes = bank->ol_base - opb;
+
+    if (!g_hw.texture_render && g_hw.scene_rejected) {
+        g_hw.scene_rejected = false;
+        g_hw.ta_bank_state[bank_idx] = TA_BANK_FREE;
+        return;
+    }
 
     // SKIP = 1 word past x,y,z (packed ARGB).
     bank->bg_tag = (1u << 24) | (((isp_dst - bank->isp_base) << 1) & 0x00fffff8u);
@@ -1508,12 +1538,6 @@ static void finalize_ta_locked(void)
 
     if (g_hw.texture_render)
         return;
-
-    if (g_hw.scene_rejected) {
-        g_hw.scene_rejected = false;
-        g_hw.ta_bank_state[bank_idx] = TA_BANK_FREE;
-        return;
-    }
 
     g_hw.bank_serial[bank_idx] = ++g_hw.submitted_serial;
     g_hw.ta_bank_state[bank_idx] = TA_BANK_READY;
@@ -1621,6 +1645,9 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
 {
     if (!cfg)
         return false;
+    if ((unsigned)cfg->video > SHINE_HW_VIDEO_PAL ||
+        (unsigned)cfg->cable > SHINE_HW_CABLE_COMPOSITE)
+        return false;
     if (cfg->width && cfg->width != 320u && cfg->width != 640u && cfg->width != 832u)
         return false;
     uint32_t width = cfg->width ? cfg->width : 640u;
@@ -1633,10 +1660,13 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
         return false;
     bool is_pal = (cfg->video == SHINE_HW_VIDEO_PAL);
     static const uint16_t pal_heights[5] = {496u, 512u, 528u, 544u, 560u};
-    uint8_t ratio = (cfg->pal_ext_ratio <= 4u) ? cfg->pal_ext_ratio : 1u;
-    if (is_pal && cfg->pal_ext)
+    if (is_pal && cfg->pal_ext) {
+        if (cfg->pal_ext_ratio > 4u)
+            return false;
+        uint8_t ratio = cfg->pal_ext_ratio;
         height = (height >= 480u) ? pal_heights[ratio]
                                   : (uint32_t)(pal_heights[ratio] / 2u);
+    }
     if (height < 32u || height > 576u)
         return false;
 
@@ -1834,7 +1864,8 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
     g_hw.fb_read_size = (line_longs & 0x3ffu) | ((read_lines & 0x3ffu) << 10) |
                         ((modulus & 0x3ffu) << 20);
     g_hw.y_coeff = 64u | (128u << 8);
-    g_hw.scaler_ctrl = (vscale & 0xffffu) | (hscale << 16);
+    g_hw.scaler_ctrl = (vscale & 0xffffu) | (hscale << 16) |
+                       (flicker_free ? SCALER_INTERLACE : 0u);
     g_hw.fb_write_stride = (width * bpp_bits / 64u) & 0x1ffu;
     g_hw.fb_write_ctrl =
         (write_fmt & 7u) | (((cfg->dither && bpp_bits == 16u) ? 1u : 0u) << 3);
@@ -1876,9 +1907,9 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
         uint32_t isp_bytes = (bank->size >> 2) * 3u;
         bank->region_base = (bank->start + bank->size - region_bytes) & ~31u;
         bank->ol_base = (bank->region_base - opb_area) & ~127u;
-        bank->ol_limit = (bank->start + isp_bytes) & ~31u;
-        if (bank->ol_limit + BG_COPY_WORDS * 4u >= bank->ol_base)
-            bank->ol_limit = (bank->ol_base - 0x4000u) & ~31u;
+        bank->ol_limit = (bank->start + isp_bytes) & ~63u;
+        if (bank->ol_limit + ISP_SPARE_BYTES >= bank->ol_base)
+            bank->ol_limit = (bank->ol_base - 0x4000u) & ~63u;
         bank->next_opb_init = bank->ol_base;
         bank->isp_base = bank->start;
         bank->isp_limit = bank->ol_limit - ISP_SPARE_BYTES;
@@ -2198,7 +2229,7 @@ void shine_hw_shutdown(void)
 
     if (remove_fn)
         remove_fn(remove_ctx);
-    if (!shared_irq) {
+    if (!shared_irq && remove_fn) {
         sb_write(SB_IML6NRM, g_hw.saved_iml6nrm);
         sb_write(SB_IML6EXT, g_hw.saved_iml6ext);
         sb_write(SB_IML6ERR, g_hw.saved_iml6err);
@@ -2210,10 +2241,10 @@ void shine_hw_shutdown(void)
 bool shine_hw_set_list_buffers(void *storage, size_t bytes,
                                const uint32_t list_bytes[SHINE_HW_LIST_COUNT])
 {
-    if (!g_hw.initialized || !storage || !list_bytes ||
-        ((uintptr_t)storage & 31u))
+    if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
+        !storage || !list_bytes || ((uintptr_t)storage & 31u))
         return false;
-    if (g_hw.scene_open || g_hw.opaque_closed || submission_owns_buffers())
+    if (shine_hw_scene_open() || g_hw.opaque_closed || submission_owns_buffers())
         return false;
 
     uint32_t caps[SHINE_HW_LIST_COUNT] = {0u};
@@ -2235,11 +2266,15 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
     uintptr_t saddr = (uintptr_t)storage;
     uint32_t seg = (uint32_t)(saddr & 0xe0000000u);
     if ((seg != 0x00000000u && seg != 0x80000000u && seg != 0xa0000000u) ||
-        (saddr & 0x1f000000u) != 0x0c000000u)
+        (saddr & 0x1e000000u) != 0x0c000000u)
         return false;
     size_t total_used = bytes - rem;
-    if (total_used > 0x01000000u - (saddr & 0x00ffffffu))
+    if (total_used > 0x02000000u - (saddr & 0x01ffffffu))
         return false;
+    // Discard any dirty P1 lines aliasing a P2 buffer so later cache
+    // evictions cannot overwrite TA packets or EOL blocks.
+    if (seg == 0xa0000000u && total_used > 0u)
+        hw_cache_inv_range(storage, total_used);
 #endif
 
     uint8_t *cur = (uint8_t *)storage;
@@ -2284,6 +2319,8 @@ bool shine_hw_scene_open(void)
 
 uint32_t *shine_hw_list_cursor(ShineHwList list)
 {
+    if (g_hw.direct_frame)
+        return NULL;
     if (list == SHINE_HW_LIST_OPAQUE_POLY)
         return shine_hw_direct_opaque() ? g_hw.list_cur[list] : NULL;
     if (!g_hw.initialized || (unsigned)list >= SHINE_HW_LIST_COUNT ||
@@ -2294,6 +2331,8 @@ uint32_t *shine_hw_list_cursor(ShineHwList list)
 
 uint32_t shine_hw_list_room(ShineHwList list, const void *cursor)
 {
+    if (g_hw.direct_frame)
+        return 0u;
     if (list == SHINE_HW_LIST_OPAQUE_POLY) {
         if (!shine_hw_direct_opaque())
             return 0u;
@@ -2328,7 +2367,8 @@ uint32_t shine_hw_list_room(ShineHwList list, const void *cursor)
 
 void shine_hw_list_commit(ShineHwList list, uint32_t *cursor)
 {
-    if (!g_hw.initialized || (unsigned)list >= SHINE_HW_LIST_COUNT ||
+    if (!g_hw.initialized || g_hw.direct_frame ||
+        (unsigned)list >= SHINE_HW_LIST_COUNT ||
         !cursor || submission_owns_buffers())
         return;
     if (list == SHINE_HW_LIST_OPAQUE_POLY) {
@@ -2386,13 +2426,14 @@ void shine_hw_list_commit(ShineHwList list, uint32_t *cursor)
 
 bool shine_hw_direct_opaque(void)
 {
-    return g_hw.initialized && !g_hw.opaque_closed &&
+    return g_hw.initialized && !g_hw.direct_frame && !g_hw.opaque_closed &&
            !submission_owns_buffers() && hw_dma2_idle();
 }
 
 void shine_hw_mark_opaque_written(void)
 {
-    if (!g_hw.initialized || g_hw.opaque_closed || submission_owns_buffers())
+    if (!g_hw.initialized || g_hw.direct_frame || g_hw.opaque_closed ||
+        submission_owns_buffers())
         return;
     if (!g_hw.scene_open)
         g_hw.scene_open = true;
@@ -2431,9 +2472,9 @@ static void emit_list_eol(void)
     hw_sq_retire();
 }
 
-void shine_hw_close_opaque(void)
+static void close_opaque_internal(void)
 {
-    if (!shine_hw_direct_opaque())
+    if (g_hw.opaque_closed)
         return;
     if (!g_hw.scene_open)
         g_hw.scene_open = true;
@@ -2459,10 +2500,17 @@ void shine_hw_close_opaque(void)
     g_hw.opaque_closed = true;
 }
 
+void shine_hw_close_opaque(void)
+{
+    if (!shine_hw_direct_opaque())
+        return;
+    close_opaque_internal();
+}
+
 bool shine_hw_share_trans_mod(const void *om_start, uint32_t bytes)
 {
-    if (!g_hw.initialized || submission_owns_buffers() || !om_start ||
-        bytes < 96u || (((uintptr_t)om_start | bytes) & 31u))
+    if (!g_hw.initialized || g_hw.direct_frame || submission_owns_buffers() ||
+        !om_start || bytes < 96u || (((uintptr_t)om_start | bytes) & 31u))
         return false;
 
     uintptr_t om_base = (uintptr_t)g_hw.list_base[SHINE_HW_LIST_OPAQUE_MOD];
@@ -2548,8 +2596,6 @@ static const uint32_t blank_lists[SHINE_HW_LIST_COUNT - 1u][16]
 
 // In frame order each list is contiguous, so all five can share the TA
 // cursor. No deferred packet buffers or channel 2 transfers are needed.
-static ShineWriter direct_writer = {SHINE_WRITE_RAM, NULL, 0};
-
 static bool open_direct_list(ShineList list)
 {
     static const ShineHwList lists[] = {
@@ -2558,7 +2604,9 @@ static bool open_direct_list(ShineList list)
         [SHINE_PUNCH] = SHINE_HW_LIST_PUNCH_POLY,
         [SHINE_BLENDED] = SHINE_HW_LIST_TRANS_POLY,
     };
-    if (!g_hw.scene_open || !dma2_available())
+    if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
+        !g_hw.scene_open || g_hw.scene_submitted || g_hw.direct_list_open ||
+        !dma2_available() || (unsigned)list > SHINE_BLENDED)
         return false;
     if (list == SHINE_SOLID) {
         if (g_hw.opaque_closed || g_hw.list_used_mask || g_hw.direct_frame)
@@ -2569,7 +2617,12 @@ static bool open_direct_list(ShineList list)
 #else
         g_hw.list_cur[0] = mock_op_sink;
 #endif
+    } else {
+        if (!g_hw.direct_frame || !g_hw.opaque_closed ||
+            (g_hw.stats.lists_sent & (1u << lists[list])))
+            return false;
     }
+    g_hw.direct_list_open = true;
     g_hw.direct_list = lists[list];
     direct_writer = shine_writer_ta(g_hw.list_cur[0]);
 #ifndef __sh__
@@ -2580,21 +2633,33 @@ static bool open_direct_list(ShineList list)
 
 static bool close_direct_list(void)
 {
+    if (!g_hw.direct_frame || !g_hw.direct_list_open)
+        return false;
+    g_hw.direct_list_open = false;
     ShineHwList list = g_hw.direct_list;
+    uint32_t *end = direct_writer.dest;
+    direct_writer = (ShineWriter){SHINE_WRITE_RAM, NULL, 0};
     uintptr_t start = (uintptr_t)g_hw.list_cur[0];
-    uint32_t bytes = (uint32_t)((uintptr_t)direct_writer.dest - start) & SHINE_SQ_TA_CURSOR_MASK;
-    g_hw.list_cur[0] = direct_writer.dest;
+    uint32_t bytes = (uint32_t)((uintptr_t)end - start) & SHINE_SQ_TA_CURSOR_MASK;
+#ifdef __sh__
+    g_hw.list_cur[0] = end;
+#else
+    mock_pvr[PVR_TA_ISP_CURRENT >> 2] += bytes;
+    g_hw.list_cur[0] = mock_op_sink;
+#endif
     g_hw.stats.list_bytes[list] = bytes;
     if (bytes > g_hw.stats.list_max_bytes[list])
         g_hw.stats.list_max_bytes[list] = bytes;
 
     if (list == SHINE_HW_LIST_OPAQUE_POLY) {
         g_hw.opaque_written = bytes != 0u;
-        shine_hw_close_opaque();
+        close_opaque_internal();
         return g_hw.opaque_closed;
     }
     if (bytes) {
+        uint32_t sr = hw_irq_save();
         g_hw.stats.lists_sent |= (uint8_t)(1u << list);
+        hw_irq_restore(sr);
         emit_list_eol();
     }
     return true;
@@ -2608,6 +2673,14 @@ const ShineOutput *shine_hw_output(void)
 
 static void seal_direct_frame(void)
 {
+    // If a direct list was left open, close it cleanly so its bytes and EOL
+    // are accounted for before sealing the remaining lists.
+    if (g_hw.direct_list_open)
+        close_direct_list();
+    if (!g_hw.opaque_closed) {
+        g_hw.opaque_written = false;
+        close_opaque_internal();
+    }
     // Even a culled list needs a header and terminator. Completions may
     // already have arrived, but cannot start CORE until ta_sealed is set.
     for (unsigned i = 1u; i < SHINE_HW_LIST_COUNT; ++i) {
@@ -3410,7 +3483,7 @@ void shine_hw_set_border_color(uint32_t argb)
 
 bool shine_hw_set_back_header(uint32_t isp, uint32_t tsp)
 {
-    if (isp & (SHINE_ISP_TEXTURE | SHINE_ISP_OFFSET))
+    if (!g_hw.initialized || (isp & (SHINE_ISP_TEXTURE | SHINE_ISP_OFFSET)))
         return false;
     uint32_t sr = hw_irq_save();
     g_hw.bg.isp = isp & 0xfff00000u;
@@ -3422,6 +3495,8 @@ bool shine_hw_set_back_header(uint32_t isp, uint32_t tsp)
 void shine_hw_set_back_color(uint32_t top_left_argb, uint32_t top_right_argb,
                              uint32_t bottom_left_argb)
 {
+    if (!g_hw.initialized)
+        return;
     uint32_t sr = hw_irq_save();
     g_hw.bg.top_left.argb = top_left_argb;
     g_hw.bg.top_right.argb = top_right_argb;
@@ -3566,6 +3641,8 @@ void shine_hw_set_fog_table(const uint8_t samples[128])
 
 void shine_hw_set_stride_width(uint32_t width)
 {
+    if (!width || (width & 31u) || width > 992u)
+        return;
     uint32_t code = (width >> 5) & 0x1fu;
     uint32_t tc = (pvr_read(PVR_TEX_CTRL) & ~0x1fu) | code;
     pvr_write(PVR_TEX_CTRL, tc);
@@ -4124,8 +4201,8 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
     uintptr_t addr = (uintptr_t)src;
     uint32_t seg = addr & 0xe0000000u;
     if ((seg != 0u && seg != 0x80000000u && seg != 0xa0000000u) ||
-        (addr & 0x1f000000u) != 0x0c000000u ||
-        bytes > 0x01000000u - (addr & 0x00ffffffu))
+        (addr & 0x1e000000u) != 0x0c000000u ||
+        bytes > 0x02000000u - (addr & 0x01ffffffu))
         return false;
     if (seg != 0xa0000000u)
         hw_cache_wb_range(src, bytes);
@@ -4180,13 +4257,20 @@ bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
 // Restore the caller's interrupt mask after at most this many bytes.
 #define BURST_SLICE_BYTES 8192u
 
+bool shine_hw_ta_input_ready(void)
+{
+    return !g_hw.in_callback && !g_hw.stats.ta_busy &&
+           !g_hw.texture_render && !g_hw.ta_dirty &&
+           g_hw.dma_owner == DMA2_FREE &&
+           (!g_hw.initialized || hw_dma2_idle());
+}
+
 // Lists and texture bursts share the TA input. A sealed scene releases
 // it once both DMA and binning finish, even before acquire_next_ta.
 // An overflow requires a TA reset first.
 static bool ta_input_is_free_locked(void)
 {
-    return !shine_hw_scene_open() && !g_hw.stats.ta_busy &&
-           !g_hw.texture_render && !g_hw.ta_dirty && dma2_available();
+    return !shine_hw_scene_open() && shine_hw_ta_input_ready();
 }
 
 // The offset and byte count must be multiples of 32 bytes. The source

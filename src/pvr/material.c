@@ -5,25 +5,41 @@
 
 // Polygon control, depth/cull, texture sampling and texture storage, in
 // the order the TA consumes them. All vertices carry packed ARGB.
-enum {
-    STRIP_6 = 3u << 18, GROUP = 1u << 23,
-    TRANSLUCENT = 2u << SHINE_PCW_LIST_SHIFT,
-    PUNCH_THROUGH = 4u << SHINE_PCW_LIST_SHIFT,
-    CULL_CW = 3u << SHINE_ISP_CULL_SHIFT,
-    DEPTH_GREATER = SHINE_ISP_DEPTH_GT << SHINE_ISP_DEPTH_SHIFT,
-    MODULATE = 1u << 6, MODULATE_ALPHA = 3u << 6,
-    MIP_BIAS_BASE = 4, MIP_BIAS_SHIFT = 8,
-    UV_MIN_SHIFT = 3, UV_U_SHIFT = 3,
-    SUPERSAMPLE = 1u << 12, BILINEAR = 1u << 13,
-    CLAMP_V = 1u << 15, CLAMP_U = 1u << 16, FLIP_V = 1u << 17, FLIP_U = 1u << 18,
-    USE_ALPHA = 1u << 20, NO_FOG = 2u << 22,
-    DEST_ONE = 1u << 26, DEST_INVERSE_ALPHA = 5u << 26,
-    SOURCE_ONE = 1u << 29, SOURCE_ALPHA = 4u << 29,
-    VRAM_BYTES = 0x800000u, VRAM_MASK = VRAM_BYTES - 1u, VRAM_WORD_SHIFT = 3,
-    PAL4_BANK_MAX = 63, PAL4_BANK_SHIFT = 21,
-    PAL8_BANK_MAX = 3, PAL8_BANK_SHIFT = 25,
-    LINEAR = 1u << 26, FORMAT_SHIFT = 27, VQ = 1u << 30, MIPMAPPED = 1u << 31
-};
+#define STRIP_6            (3u << 18)
+#define GROUP              (1u << 23)
+#define TRANSLUCENT        (2u << SHINE_PCW_LIST_SHIFT)
+#define PUNCH_THROUGH      (4u << SHINE_PCW_LIST_SHIFT)
+#define CULL_CW            (3u << SHINE_ISP_CULL_SHIFT)
+#define DEPTH_GREATER      (SHINE_ISP_DEPTH_GT << SHINE_ISP_DEPTH_SHIFT)
+#define MODULATE           (1u << 6)
+#define MODULATE_ALPHA     (3u << 6)
+#define MIP_BIAS_BASE      4
+#define MIP_BIAS_SHIFT     8
+#define UV_MIN_SHIFT       3
+#define UV_U_SHIFT         3
+#define SUPERSAMPLE        (1u << 12)
+#define BILINEAR           (1u << 13)
+#define CLAMP_V            (1u << 15)
+#define CLAMP_U            (1u << 16)
+#define FLIP_V             (1u << 17)
+#define FLIP_U             (1u << 18)
+#define USE_ALPHA          (1u << 20)
+#define NO_FOG             (2u << 22)
+#define DEST_ONE           (1u << 26)
+#define DEST_INVERSE_ALPHA (5u << 26)
+#define SOURCE_ONE         (1u << 29)
+#define SOURCE_ALPHA       (4u << 29)
+#define VRAM_BYTES         0x800000u
+#define VRAM_MASK          (VRAM_BYTES - 1u)
+#define VRAM_WORD_SHIFT    3
+#define PAL4_BANK_MAX      63
+#define PAL4_BANK_SHIFT    21
+#define PAL8_BANK_MAX      3
+#define PAL8_BANK_SHIFT    25
+#define LINEAR             (1u << 26)
+#define FORMAT_SHIFT       27
+#define VQ                 (1u << 30)
+#define MIPMAPPED          (1u << 31)
 
 ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
                                 unsigned flags, int mip_bias)

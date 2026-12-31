@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
+#include <shine/floats.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,12 +31,27 @@ typedef struct {
     uint32_t hull_count;
 } ShineShadowField;
 
+static inline bool shine_shadow_field_is_nan(float v)
+{
+    uint32_t bits;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(&bits, &v, sizeof(bits));
+    __asm__("" : "+r"(bits));
+#else
+    memcpy(&bits, &v, sizeof(bits));
+#endif
+    return (bits & 0x7fffffffu) > 0x7f800000u;
+}
+
 // True if the point is inside a hull. A hull without planes is its box. False
 // for a NULL or empty field, or a NaN.
 static inline bool shine_shadow_field_test(const ShineShadowField *field,
                                            float x, float y, float z)
 {
-    if (!field || !field->hulls)
+    if (!field || !field->hulls ||
+        shine_shadow_field_is_nan(x) ||
+        shine_shadow_field_is_nan(y) ||
+        shine_shadow_field_is_nan(z))
         return false;
     const ShineShadowHull *h = field->hulls;
     for (uint32_t i = 0; i < field->hull_count; ++i, ++h) {
@@ -44,6 +61,8 @@ static inline bool shine_shadow_field_test(const ShineShadowField *field,
             continue;
         if (!h->plane_count)
             return true;
+        if (!field->planes)
+            return false;
         const ShineShadowPlane *p = field->planes + h->first_plane;
         bool inside = true;
         for (uint16_t j = 0; j < h->plane_count; ++j, ++p) {

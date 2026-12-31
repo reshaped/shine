@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <shine/floats.h>
 
 #ifdef __cplusplus
 static_assert(sizeof(float) == sizeof(uint32_t) && INT_MAX >= 0x40000000,

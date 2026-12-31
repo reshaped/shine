@@ -1103,6 +1103,81 @@ static void test_layouts(void)
             check_layout((ShineCornerMode)mode, path & 1, path & 2 ? 4 : 7);
 }
 
+static void test_overflow_bounds_and_nan_guards(void)
+{
+    // A block whose bounds sum or span overflows binary32 must be refused even
+    // without SHINE_BLOCK_EXTENTS.
+    typedef struct {
+        ShineWorldHeader hdr;
+        ShineWorldMaterialDesc mat;
+        ShineWorldBlock block;
+        ShineWorldCell cell;
+        uint16_t ref;
+        uint16_t pad;
+        ShineWorldPos pos[3];
+        ShineWorldCorner16 corners[3];
+    } HugeBlob;
+    HugeBlob b = {
+        .hdr = {
+            .magic = SHINE_WORLD_MAGIC, .version = SHINE_WORLD_VERSION,
+            .total_bytes = sizeof b, .block_count = 1, .material_count = 1,
+            .cell_count = 1, .ref_count = 1,
+            .blocks_offset = (uint32_t)offsetof(HugeBlob, block),
+            .materials_offset = (uint32_t)offsetof(HugeBlob, mat),
+            .cells_offset = (uint32_t)offsetof(HugeBlob, cell),
+            .refs_offset = (uint32_t)offsetof(HugeBlob, ref),
+            .data_offset = (uint32_t)offsetof(HugeBlob, pos)
+        },
+        .mat = {.pcw = 0x80800002u, .isp = 0x80800000u, .tsp_base = 0x22800000u},
+        .block = {
+            .low = {0x1p127f, -1.0f, 2.0f}, .high = {0x1p127f, 1.0f, 4.0f},
+            .pos_count = 3, .corner_count = 3,
+            .pos_offset = (uint32_t)offsetof(HugeBlob, pos),
+            .corner_offset = (uint32_t)offsetof(HugeBlob, corners),
+            .tan_sq = -1.0f, .corner_mode = SHINE_CORNER_UV16
+        },
+        .cell.count[SHINE_WLIST_OPAQUE] = 1,
+        .pos = {{0, 0, 2}, {1, 0, 2}, {0, 1, 2}},
+        .corners = {{0, 0, 0, ~0u}, {16, 0, 0, ~0u}, {32, SHINE_CORNER_EOL, 0, ~0u}}
+    };
+    ShineWorldScene scene;
+    ShinePvrHeader hdrs[1];
+    uint16_t stamps[1];
+    assert(!shine_world_scene_open(&scene, &b, sizeof b, hdrs, stamps));
+    b.block.low[0] = -0x1.8p127f;
+    b.block.high[0] = 0x1.8p127f;
+    assert(!shine_world_scene_open(&scene, &b, sizeof b, hdrs, stamps));
+
+    // max_depth = +INFINITY leaves the far plane off; NaN max_depth or eye fails.
+    shz_mat4x4_t id;
+    shz_mat4x4_init_identity(&id);
+    ShineWorldView wv = one_block_view(1.0f);
+    float inf, nan_val;
+    uint32_t inf_bits = 0x7f800000u, nan_bits = 0x7fc00000u;
+    memcpy(&inf, &inf_bits, 4);
+    memcpy(&nan_val, &nan_bits, 4);
+    wv.max_depth = inf;
+    ShineWorldFrame frame;
+    assert(shine_world_frame_prepare(&frame, &id, &wv));
+    assert(frame.plane_count == 5 && frame.active_planes == 0x1fu);
+    wv.max_depth = nan_val;
+    assert(!shine_world_frame_prepare(&frame, &id, &wv));
+    wv.max_depth = 0.0f;
+    wv.has_eye = true;
+    wv.eye_x = nan_val;
+    assert(!shine_world_frame_prepare(&frame, &id, &wv));
+
+    // shine_shadow_field_test must return false for NaN and NULL planes.
+    ShineShadowHull box_hull = {.low = {-1, -1, -1}, .high = {1, 1, 1}, .plane_count = 0};
+    ShineShadowField field = {.hulls = &box_hull, .planes = NULL, .hull_count = 1};
+    assert(shine_shadow_field_test(&field, 0, 0, 0));
+    assert(!shine_shadow_field_test(&field, nan_val, 0, 0));
+    assert(!shine_shadow_field_test(&field, 0, nan_val, 0));
+    assert(!shine_shadow_field_test(&field, 0, 0, nan_val));
+    box_hull.plane_count = 1;
+    assert(!shine_shadow_field_test(&field, 0, 0, 0));
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2)
@@ -1117,6 +1192,7 @@ int main(int argc, char **argv)
     test_cone_near_its_axis();
     test_culled_floor_hides_nothing();
     test_layouts();
+    test_overflow_bounds_and_nan_guards();
     puts("world tests passed");
     return 0;
 }

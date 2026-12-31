@@ -45,7 +45,7 @@ static inline ShineStreamRun shine_points_corners(const ShinePointsCorner *first
 // Choose units so the squared view depth is a normal float. On or behind
 // the plane, inverse_z is negative and x and y have no screen position.
 typedef struct {
-    uint32_t shade;
+    alignas(16) uint32_t shade;
     float x, y, inverse_z;
 } ShinePointsPlace;
 

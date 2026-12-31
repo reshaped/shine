@@ -137,17 +137,18 @@ bool shine_world_scene_open_sized(ShineWorldScene *scene, const void *blob, size
         unsigned length = 0;
         for (unsigned j = 0; j < 3; ++j)
             if (!finite_float(&b->low[j]) || !finite_float(&b->high[j]) ||
-                b->low[j] > b->high[j])
+                b->low[j] > b->high[j] ||
+                !finite_result(shz_fabsf(b->low[j]) + shz_fabsf(b->high[j])))
                 return false;
+        if (!finite_result((b->high[0] - b->low[0]) +
+                           (b->high[1] - b->low[1]) +
+                           (b->high[2] - b->low[2])))
+            return false;
         if (b->corner_mode & SHINE_BLOCK_EXTENTS) {
             if (b->flags & SHINE_WFLAG_HAS_CONE)
                 return false;
             for (unsigned j = 0; j < 3; ++j) {
-                // The SH-4 adds the two bounds before halving the sum.
-                float sum = b->low[j] + b->high[j];
-                if (!finite_result(sum))
-                    return false;
-                float center = 0.5f * sum;
+                float center = 0.5f * (b->low[j] + b->high[j]);
                 float a = b->high[j] - center, c = center - b->low[j];
                 float extent = a >= c ? a : c;
                 if (!finite_float(&b->axis[j]) ||

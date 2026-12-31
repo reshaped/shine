@@ -43,7 +43,11 @@
     fcmp/gt   fr12, fr\p3
     .endif
     .if       \has_q == CLAIMS
+#ifdef SHINE_OCRAM
+    mov.l     r0, @r2
+#else
     movca.l   r0, @r2
+#endif
     .elseif   \has_q
     mov.l     r0, @r2
     .endif
@@ -140,7 +144,9 @@ _shine_points_project:
     fldi0     fr12
     add       #AHEAD, r3
     frchg
+#ifndef SHINE_OCRAM
     movca.l   r0, @r0
+#endif
     mov       #0, r1
     fldi1     fr0
     fldi1     fr4

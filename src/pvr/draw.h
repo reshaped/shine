@@ -33,6 +33,29 @@ enum {
     SHINE_SQ_TA_WINDOW      = 0x800000u
 };
 
+static inline bool shine_valid_sq_cursor(uint32_t value)
+{
+    return !(value & SHINE_PACKET_ALIGN_MASK) &&
+           value - SHINE_SQ_APERTURE < SHINE_SQ_TA_WINDOW;
+}
+
+static inline bool shine_valid_writer(const ShineWriter *writer)
+{
+    uintptr_t dest = (uintptr_t)writer->dest;
+    if (writer->mode == SHINE_WRITE_SQ)
+        return dest && !(dest & 3u) && shine_valid_sq_cursor(*(const uint32_t *)writer->dest);
+    if ((writer->mode != SHINE_WRITE_RAM && writer->mode != SHINE_WRITE_TA) ||
+        (!dest && (writer->mode == SHINE_WRITE_TA || writer->max_packets)) ||
+        (dest & SHINE_PACKET_ALIGN_MASK))
+        return false;
+#ifdef __sh__
+    if (writer->mode == SHINE_WRITE_TA &&
+        dest - SHINE_SQ_TA_BASE >= SHINE_SQ_TA_WINDOW)
+        return false;
+#endif
+    return true;
+}
+
 // Check the entire batch before writing its header. Only batch_open_reserved
 // debits a finite packet budget.
 SHZ_FORCE_INLINE bool renderer_reserve(Renderer *r, size_t packets)
@@ -114,6 +137,7 @@ SHZ_FORCE_INLINE void batch_end(PacketBatch *b, Renderer *r)
         r->writer->dest = shine_sq_cursor(&b->stream);
         return;
     }
+    shine_sq_finish(&b->stream);
     r->writer->dest = (uint8_t *)r->writer->dest + (b->cur - b->start_cur);
 }
 

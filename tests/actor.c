@@ -171,11 +171,63 @@ static void blended(void)
     assert(shine_actor_size(&mesh, mixed, COUNT) > more);
 }
 
+static void far_back_clip_and_lighting_parity(void)
+{
+    // Back vertices at z = -2^30 must not collapse both near-plane cuts to front.
+    ShineView v = shine_view(shz_vec3_init(0, 0, 0), shz_vec3_init(0, 0, -1), 90, 640, 480);
+    v.focal_x = 320.0f;
+    v.focal_y = 320.0f;
+    v.near_z = 1.0f;
+    ShinePipeline pipe;
+    assert(shine_pipeline_init(&pipe, &v));
+    static const uint8_t one_tri[] = {3, 0, 1, 2};
+    const ShineVertex verts[3] = {
+        {-0x1p29f, 0.0f, 0x1p30f, 0, 0, 1, 0, 0, 0xffffffffu},
+        { 0x1p29f, 0.0f, 0x1p30f, 0, 0, 1, 1, 0, 0xffffffffu},
+        { 0.0f,    0.5f, -1.5f,   0, 0, 1, 0.5f, 1, 0xffffffffu},
+    };
+    const ShineDynamicMesh mesh = {verts, one_tri, 3, sizeof one_tri};
+    assert(shine_project_dynamic_mesh(&pipe, &mesh, true, &work) == SHINE_BLOCK_VISIBLE);
+    ShineClip clip;
+    unsigned count = shine_clip_workspace_triangle(&v, &work, 0, 1, 2, &clip);
+    assert(count == 3);
+    assert(fabsf(clip.edge[0].point.x - 400.0f) < 0.05f || fabsf(clip.edge[0].point.x - 240.0f) < 0.05f);
+    assert(fabsf(clip.edge[1].point.x - 400.0f) < 0.05f || fabsf(clip.edge[1].point.x - 240.0f) < 0.05f);
+    assert(fabsf(clip.edge[0].point.x - clip.edge[1].point.x) > 159.0f);
+
+    // Negative ambient and >1 normal length must match between dynamic mesh and actor.
+    ShineView lv = view;
+    lv.ambient = shz_vec3_init(-0.5f, 0.5f, 1.5f);
+    lv.light_count = 1;
+    lv.lights[0].direction = shz_vec3_init(0, 0, -1);
+    lv.lights[0].color = shz_vec3_init(0.5f, 0.5f, 0.5f);
+    const ShineVertex lit_v[3] = {
+        {-1, -1, 5, 0, 0, -2, 0, 0, 0xffffffffu},
+        { 1, -1, 5, 0, 0, -2, 1, 0, 0xffffffffu},
+        { 0,  1, 5, 0, 0, -2, 0, 1, 0xffffffffu},
+    };
+    const ShineDynamicMesh lit_mesh = {lit_v, one_tri, 3, sizeof one_tri};
+    const ShineWeights rigid[3] = {{{0}, {1}}, {{0}, {1}}, {{0}, {1}}};
+    shz_mat4x4_t id;
+    shz_mat4x4_init_identity(&id);
+    size_t sz = shine_actor_size(&lit_mesh, rigid, 3);
+    void *buf = malloc(sz);
+    ShineActor *actor = shine_actor_prepare(buf, sz, &lit_mesh, rigid, 3, 1, NULL);
+    assert(actor && shine_pipeline_init(&pipe, &lv));
+    ShineWorkspace work_mesh, work_actor;
+    assert(shine_project_dynamic_mesh(&pipe, &lit_mesh, false, &work_mesh) == SHINE_BLOCK_VISIBLE);
+    assert(shine_project_actor(&lv, actor, NULL, &id, 1, false, &work_actor) == SHINE_BLOCK_VISIBLE);
+    for (int i = 0; i < 3; ++i)
+        assert(work_mesh.points[i].argb == work_actor.points[i].argb);
+    free(buf);
+}
+
 int main(void)
 {
     invalid_strips();
     lit();
     cut();
     blended();
+    far_back_clip_and_lighting_parity();
     return 0;
 }

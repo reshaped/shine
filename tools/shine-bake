@@ -108,9 +108,9 @@ def main():
         extra_outputs = [p for p in (pal_out, args.atlas, args.depfile) if p is not None]
         world.check_paths([args.source, *ext_inputs], [output, *extra_outputs])
 
+        # Keep atlas <= output <= palette timestamps: the depfile lists atlas as
+        # an input of output, and assets.mk lists output as an input of palette.
         files = {}
-        if pal_blob is not None:
-            files[pal_out] = pal_blob
         if atlas is not None:
             # The next bake reads the atlas. Leave one that is already right
             # alone, or Ninja takes it for an input that changed during the bake.
@@ -120,6 +120,8 @@ def main():
         if args.depfile is not None:
             files[args.depfile] = world.make_rules(output, [args.source, *ext_inputs])
         files[output] = data
+        if pal_blob is not None:
+            files[pal_out] = pal_blob
         world.replace_files(files)
 
         if args.report:

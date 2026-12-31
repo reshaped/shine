@@ -16,15 +16,13 @@ static_assert(sizeof(float) == sizeof(uint32_t), "UV16 requires 32-bit float");
 _Static_assert(sizeof(float) == sizeof(uint32_t), "UV16 requires 32-bit float");
 #endif
 
-enum {
-    SHINE_UV16_EXP_MASK      = 0x7f800000u,
-    SHINE_UV16_MANT_MASK     = 0x007fffffu,
-    SHINE_UV16_LOW_MASK      = 0x0000ffffu,
-    SHINE_UV16_HIGH_MASK     = 0xffff0000u,
-    SHINE_UV16_ROUND_BIAS    = SHINE_UV16_LOW_MASK >> 1,
-    SHINE_UV16_RETAINED_MANT = 0x007fu,
-    SHINE_UV16_QNAN_BIT      = 0x0040u
-};
+#define SHINE_UV16_EXP_MASK      0x7f800000u
+#define SHINE_UV16_MANT_MASK     0x007fffffu
+#define SHINE_UV16_LOW_MASK      0x0000ffffu
+#define SHINE_UV16_HIGH_MASK     0xffff0000u
+#define SHINE_UV16_ROUND_BIAS    (SHINE_UV16_LOW_MASK >> 1)
+#define SHINE_UV16_RETAINED_MANT 0x007fu
+#define SHINE_UV16_QNAN_BIT      0x0040u
 
 // With -ffreestanding, memcpy is a library call. The builtin isn't.
 #if defined(__GNUC__) || defined(__clang__)

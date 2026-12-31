@@ -5,6 +5,7 @@
 #include "tint.h"
 #include <shine/geometry.h>
 #include <shine/pipeline.h>
+#include <shine/project.h>
 #include <sh4zam/shz_mem.h>
 
 enum {
@@ -154,7 +155,7 @@ SHZ_FORCE_INLINE shz_vec3_t shade(const ShinePipeline *p, const ShineVertex *v,
         shz_vec4_t dots = shz_xmtrx_transform_vec4(shz_vec3_vec4(n, 0));
         rgb = shz_vec4_dot3(shz_vec4_saturate(dots), p->red, p->green, p->blue);
     }
-    rgb = shz_vec3_saturate(shz_vec3_add(rgb, p->view->ambient));
+    rgb = shz_vec3_saturate(shz_vec3_add(rgb, p->ambient));
     if (map)
         cache[i] = rgb;
     return rgb;
@@ -173,6 +174,9 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
     unsigned lights = unlit ? 0 : view->light_count;
     bool ambient = !unlit && !lights && p->tint;
     unsigned behind = 0, transformed = 0;
+#if SHZ_BACKEND == SHZ_SH4
+    const bool alloc_lines = shine_project_p1_aligned((const float *)work->points);
+#endif
     shz_xmtrx_load_4x4(&p->projected_camera);
     for (unsigned i = 0; i < count; ++i) {
         if (packed) {
@@ -182,8 +186,9 @@ SHZ_FORCE_INLINE ShineBlockResult project(const ShinePipeline *p, ShineWorkspace
             SHZ_PREFETCH(v + i + FLOAT_PREFETCH_VERTS);
         }
         ShineProjected *dst = work->points + i;
-#if SHZ_BACKEND == SHZ_SH4 && !defined(SHINE_OCRAM)
-        shz_dcache_alloc_line(dst);
+#if SHZ_BACKEND == SHZ_SH4
+        if (alloc_lines)
+            shz_dcache_alloc_line(dst);
 #endif
         if (positions && positions[i] != i) {
             dst->point = work->points[positions[i]].point;
@@ -294,24 +299,45 @@ static uint32_t mix_color(uint32_t a, uint32_t b, float t)
     return result;
 }
 
-// Always interpolate from back to front. Adjacent triangles visit their
-// shared edge in opposite directions but need identical rounding at the cut.
+// Always interpolate from the same canonical direction on shared edges.
+// Adjacent triangles visit their shared edge in opposite directions and need
+// identical rounding at the cut.
 static void crossing(const ShineView *view, const ShineWorkspace *work,
                      const ShineProjected *back, const ShineProjected *front,
                      ShineProjected *out)
 {
     const ShinePoint *a = &back->point, *b = &front->point;
-    // The front point holds rounded pixels. A cut worked back from them would move.
-    shz_vec2_t xy = work->view_xy[front - work->points];
+    // Use unprojected focal-scaled XY for both endpoints so rounded pixels do not drift the cut.
+    shz_vec2_t xy_a = work->view_xy[back - work->points];
+    shz_vec2_t xy_b = work->view_xy[front - work->points];
     float cx = view->width * 0.5f, cy = view->height * 0.5f;
-    float t = shz_saturatef(shz_divf(view->near_z - a->z, b->z - a->z));
+    float back_d = view->near_z - a->z;
+    float front_d = b->z - view->near_z;
+    float x, y, u, v;
+    uint32_t argb, oargb;
+    if (back_d > front_d * 0x1p16f) {
+        float t = shz_saturatef(front_d / (b->z - a->z));
+        x = xy_b.x + t * (xy_a.x - xy_b.x);
+        y = xy_b.y + t * (xy_a.y - xy_b.y);
+        u = front->u + t * (back->u - front->u);
+        v = front->v + t * (back->v - front->v);
+        argb = mix_color(front->argb, back->argb, t);
+        oargb = (back->oargb | front->oargb) ? mix_color(front->oargb, back->oargb, t) : 0;
+    } else {
+        float t = shz_saturatef(back_d / (b->z - a->z));
+        x = xy_a.x + t * (xy_b.x - xy_a.x);
+        y = xy_a.y + t * (xy_b.y - xy_a.y);
+        u = back->u + t * (front->u - back->u);
+        v = back->v + t * (front->v - back->v);
+        argb = mix_color(back->argb, front->argb, t);
+        oargb = (back->oargb | front->oargb) ? mix_color(back->oargb, front->oargb, t) : 0;
+    }
     float inv = shz_invf_fsrra(view->near_z);
-    out->point = (ShinePoint){cx + (a->x + t * (xy.x - a->x)) * inv,
-                              cy + (a->y + t * (xy.y - a->y)) * inv, view->near_z, inv};
-    out->u = back->u + t * (front->u - back->u);
-    out->v = back->v + t * (front->v - back->v);
-    out->argb = mix_color(back->argb, front->argb, t);
-    out->oargb = (back->oargb | front->oargb) ? mix_color(back->oargb, front->oargb, t) : 0;
+    out->point = (ShinePoint){cx + x * inv, cy + y * inv, view->near_z, inv};
+    out->u = u;
+    out->v = v;
+    out->argb = argb;
+    out->oargb = oargb;
 }
 
 unsigned shine_clip_workspace_triangle(const ShineView *view,

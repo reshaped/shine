@@ -15,7 +15,7 @@ $(SHINE_OUTPUT)/%.shn: $(SHINE_ASSETS)/%.glb $(shine_inputs)
 $(SHINE_OUTPUT)/%.shn: $(SHINE_ASSETS)/%.gltf $(shine_inputs)
 	$(call shine_bake,$(SHINE_MESH_FLAGS))
 $(SHINE_OUTPUT)/%.sht: $(SHINE_ASSETS)/%.png $(shine_inputs)
-	$(call shine_bake,$(SHINE_TEXTURE_FLAGS),$(shine_palette))
+	$(call shine_bake,$(SHINE_TEXTURE_FLAGS),$(shine_palette) $(call shine_option,--atlas,$(SHINE_TEXTURE_FLAGS)))
 # A palette-only target still produces the texture alongside it.
 .PRECIOUS: $(SHINE_OUTPUT)/%.sht
 $(SHINE_OUTPUT)/%.shp: $(SHINE_OUTPUT)/%.sht
@@ -24,8 +24,8 @@ $(SHINE_OUTPUT)/%.shnw: $(SHINE_ASSETS)/%.obj $(shine_inputs)
 	$(call shine_bake,$(SHINE_WORLD_FLAGS),$(call shine_option,--index,$(SHINE_WORLD_FLAGS)))
 
 # Accept both --option path and --option=path.
-shine_option = $(patsubst $(1)=%,%,$(filter $(1)=%,$(subst $(1) ,$(1)=,$(2))))
-shine_palette = $(if $(filter %pal4 %pal8,$(SHINE_TEXTURE_FLAGS)),\
+shine_option = $(patsubst $(1)=%,%,$(filter $(1)=%,$(subst $(1) ,$(1)=,$(strip $(2)))))
+shine_palette = $(if $(filter pal4 pal8,$(call shine_option,--format,$(SHINE_TEXTURE_FLAGS))),\
                      $(or $(call shine_option,--palette,$(SHINE_TEXTURE_FLAGS)),$(@:.sht=.shp)))
 
 # Every make runs these recipes. They bake only if an input is newer or gone,
@@ -41,16 +41,18 @@ shine_args = $(strip $< $(1))
 # the depfile of hero.gltf.
 shine_deps := $(SHINE_OUTPUT).d
 shine_depfile = $(shine_deps)/$*$(suffix $<).d
+shine_hash := \#
+shine_make_escape = $(subst $(shine_hash),\$(shine_hash),$(subst $$,$$$$,$(1)))
 define shine_run
 $(if $(filter %.shn,$@),@$(RM) $(shine_deps)/$*.glb.d $(shine_deps)/$*.gltf.d)
 $(SHINE_PYTHON) $(shine_baker) "$<" -o "$@" --depfile "$(shine_depfile)" $(1)
-@printf '%s\n' 'shine_last_$@ := $(subst ','\'',$(shine_args))' >> "$(shine_depfile)"
+@printf '%s\n' 'shine_last_$@ := $(subst ','\'',$(call shine_make_escape,$(shine_args)))' >> "$(shine_depfile)"
 endef
 
 # Read a depfile only while its source exists, so that hero.glb can replace
 # hero.gltf. The rules in it must not set the default goal.
 shine_goal := $(.DEFAULT_GOAL)
--include $(shell cd $(SHINE_ASSETS) && \
+-include $(shell cd "$(SHINE_ASSETS)" 2>/dev/null && \
                  find -L . -name '*.glb' -o -name '*.gltf' -o -name '*.png' -o -name '*.obj' | \
                  sed 's| |\\ |g; s|.*|$(shine_deps)/&.d|')
 .DEFAULT_GOAL := $(shine_goal)

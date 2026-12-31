@@ -149,7 +149,7 @@ static void build_frame(ShineWorldFrame *f, const shz_mat4x4_t *view_mtx,
 
     f->plane_count = 5;
     f->active_planes = WORLD_PLANE_MASK_BASE;
-    if (view->max_depth > view->near_z) {
+    if (finite_float(&view->max_depth) && view->max_depth > view->near_z) {
         f->planes[WORLD_PLANE_FAR] = make_plane(-r2x, -r2y, -r2z, view->max_depth - r2w);
         f->plane_count = 6;
         f->active_planes = WORLD_PLANE_MASK_ALL;
@@ -1066,7 +1066,11 @@ bool shine_world_frame_prepare(ShineWorldFrame *frame, const shz_mat4x4_t *view_
     if (!frame || !view_mtx || !view || !finite_pos(&view->near_z) ||
         !finite_pos(&view->width) || !finite_pos(&view->height) ||
         !finite_float(&view->scale_x) || !finite_float(&view->scale_y) ||
-        !finite_float(&view->cx) || !finite_float(&view->cy))
+        !finite_float(&view->cx) || !finite_float(&view->cy) ||
+        (load_float_bits(&view->max_depth) & 0x7fffffffu) > 0x7f800000u ||
+        (view->has_eye && (!finite_float(&view->eye_x) ||
+                           !finite_float(&view->eye_y) ||
+                           !finite_float(&view->eye_z))))
         return false;
     frame->view = *view;
     frame->shades = NULL;
@@ -1392,6 +1396,7 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
                 if (SHZ_UNLIKELY(ctx.packets_left < exact + header)) {
                     stamps[bid] = 0;
                     ++ctx.st->lists_full;
+                    shine_sq_finish(&ctx.stream);
                     return shine_sq_cursor(&ctx.stream);
                 }
                 bool gather = !(b->corner_mode & SHINE_BLOCK_NO_GROUND) &&
@@ -1430,10 +1435,12 @@ void *shine_world_scene_draw_ex(ShineWorldScene *scene, const ShineWorldFrame *f
             if (!draw_border_block(&ctx, b, hit.vis, can_offer)) {
                 stamps[bid] = 0;
                 ++ctx.st->lists_full;
+                shine_sq_finish(&ctx.stream);
                 return shine_sq_cursor(&ctx.stream);
             }
         }
     }
 
+    shine_sq_finish(&ctx.stream);
     return shine_sq_cursor(&ctx.stream);
 }

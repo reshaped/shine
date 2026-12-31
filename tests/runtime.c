@@ -2139,6 +2139,87 @@ static void test_modifier_side(void)
     }
 }
 
+static float float_from_bits(uint32_t bits)
+{
+    __asm__("" : "+r"(bits));
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static void test_invalid_inputs_and_nan(void)
+{
+    const float qnan = float_from_bits(0x7fc00000u);
+    const float pinf = float_from_bits(0x7f800000u);
+
+    // shine_project_lit must count NaN depth as clipped even under -ffast-math.
+    ShineProjection lit_proj = {
+        .scale_x = 100.0f, .scale_y = 100.0f,
+        .cx = 320.0f, .cy = 240.0f
+    };
+    shz_mat4x4_t id;
+    shz_mat4x4_init_identity(&id);
+    shz_xmtrx_load_4x4(&id);
+    float nan_v[6] = {0.0f, 0.0f, qnan, 0.0f, 0.0f, 1.0f};
+    float out_pt[4] = {0};
+    assert(shine_project_lit(&lit_proj, shz_vec4_init(0, 0, 1, 0),
+                             nan_v, out_pt, 1, 1.0f) == 1);
+
+    // shine_shadow_field_test must reject NULL planes when a hull has planes,
+    // and reject NaN coordinates even under -ffast-math.
+    ShineShadowHull hull_with_plane = {
+        .low = {-1.0f, -1.0f, -1.0f}, .high = {1.0f, 1.0f, 1.0f},
+        .first_plane = 0, .plane_count = 1
+    };
+    ShineShadowField null_planes = {
+        .hulls = &hull_with_plane, .planes = NULL, .hull_count = 1
+    };
+    assert(!shine_shadow_field_test(&null_planes, 0.0f, 0.0f, 0.0f));
+    ShineShadowHull box_hull = {
+        .low = {-1.0f, -1.0f, -1.0f}, .high = {1.0f, 1.0f, 1.0f},
+        .first_plane = 0, .plane_count = 0
+    };
+    ShineShadowField box_field = {
+        .hulls = &box_hull, .planes = NULL, .hull_count = 1
+    };
+    assert(shine_shadow_field_test(&box_field, 0.0f, 0.0f, 0.0f));
+    assert(!shine_shadow_field_test(&box_field, qnan, 0.0f, 0.0f));
+
+    // shine_stage_set_detail must clamp/clear +Inf and NaN; shine_stage_emit_list
+    // must validate the writer even on empty lists and allow max_packets == 0
+    // for SHINE_WRITE_SQ.
+    ShineView lod_view;
+    ShineStage *st = open_lod_stage(&lod_view);
+    shine_stage_set_detail(st, pinf);
+    assert(shine_stage_prepare_view(st, &lod_view) == (1u << SHINE_WLIST_OPAQUE));
+    shine_stage_set_detail(st, qnan);
+    assert(shine_stage_prepare_view(st, &lod_view) == (1u << SHINE_WLIST_OPAQUE));
+
+    ShineWriter bad_writer = {.mode = SHINE_WRITE_RAM, .dest = NULL, .max_packets = 8};
+    assert(!shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &bad_writer, NULL));
+    assert(!shine_stage_emit_list(st, SHINE_WLIST_TRANS, &bad_writer, NULL));
+
+    uint32_t bad_sq = 0xe0800000u;
+    ShineWriter bad_sq_writer = {.mode = SHINE_WRITE_SQ, .dest = &bad_sq, .max_packets = 0};
+    assert(!shine_stage_emit_list(st, SHINE_WLIST_TRANS, &bad_sq_writer, NULL));
+
+    uint32_t good_sq = 0xe0000000u;
+    ShineWriter sq_writer = {.mode = SHINE_WRITE_SQ, .dest = &good_sq, .max_packets = 0};
+    assert(shine_stage_emit_list(st, SHINE_WLIST_TRANS, &sq_writer, NULL));
+
+    alignas(32) uint32_t ram_buf[64];
+    ShineWriter ram_writer = shine_writer_ram(ram_buf, 8);
+    assert(shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &ram_writer, NULL));
+    assert((uint32_t *)ram_writer.dest > ram_buf && shine_stage_stats(st)->blocks_drawn > 0);
+
+    // shine_emit_actor must record rejected draws when given NULL inputs.
+    ShinePvr pvr;
+    ShineWriter ok_writer = shine_writer_ram(ram_buf, 8);
+    assert(shine_pvr_begin(&pvr, &lod_view, &ok_writer));
+    shine_emit_actor(&pvr, NULL, NULL, NULL, 0, NULL);
+    assert(pvr.stats.rejected == 1);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc >= 5);
@@ -2148,6 +2229,7 @@ int main(int argc, char **argv)
     test_cel_strips();
     test_modifier_packet();
     test_modifier_side();
+    test_invalid_inputs_and_nan();
     test_extrusion_trim();
     test_sphere_view();
     ShineView view = shine_view(shz_vec3_init(0, 0, 0), shz_vec3_init(0, 0, -1),

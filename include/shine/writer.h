@@ -32,7 +32,8 @@ typedef struct {
 // {SHINE_WRITE_SQ, &cursor, SIZE_MAX} instead.
 static inline ShineWriter shine_writer_sq(uint32_t *last_sq)
 {
-    return (ShineWriter){SHINE_WRITE_SQ, last_sq, SIZE_MAX};
+    ShineWriter writer = {SHINE_WRITE_SQ, last_sq, SIZE_MAX};
+    return writer;
 }
 
 // To send packets of your own between Shine's, start at the store queue from
@@ -41,6 +42,9 @@ static inline ShineWriter shine_writer_sq(uint32_t *last_sq)
 // output. Each run must fit in SHINE_SQ_TA_BURST_BYTES.
 static inline uint32_t *shine_writer_next_sq(const ShineWriter *writer)
 {
+#ifdef __sh__
+    __asm__ volatile("" : : : "memory");
+#endif
     if (writer->mode == SHINE_WRITE_TA) {
         ShineSqStream stream;
         shine_sq_bind(&stream, writer->dest, true);
@@ -51,6 +55,9 @@ static inline uint32_t *shine_writer_next_sq(const ShineWriter *writer)
 
 static inline void shine_writer_set_next_sq(ShineWriter *writer, const void *sq)
 {
+#ifdef __sh__
+    __asm__ volatile("" : : : "memory");
+#endif
     if (writer->mode == SHINE_WRITE_TA) {
 #ifdef __sh__
         ShineSqStream stream;
@@ -68,12 +75,14 @@ static inline void shine_writer_set_next_sq(ShineWriter *writer, const void *sq)
 
 static inline ShineWriter shine_writer_ta(void *next_ta)
 {
-    return (ShineWriter){SHINE_WRITE_TA, next_ta, SIZE_MAX};
+    ShineWriter writer = {SHINE_WRITE_TA, next_ta, SIZE_MAX};
+    return writer;
 }
 
 static inline ShineWriter shine_writer_ram(void *base, size_t max_packets)
 {
-    return (ShineWriter){SHINE_WRITE_RAM, base, max_packets};
+    ShineWriter writer = {SHINE_WRITE_RAM, base, max_packets};
+    return writer;
 }
 
 #ifdef __cplusplus

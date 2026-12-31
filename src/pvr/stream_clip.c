@@ -2,6 +2,7 @@
 // triangle clipping at the near plane.
 #include "stream_send.h"
 #include <shine/pvr/header.h>
+#include <shine/pvr/sq.h>
 #include <sh4zam/shz_mem.h>
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_xmtrx.h>
@@ -37,8 +38,9 @@ _Static_assert(sizeof(ShineStreamCorner) == 12 && offsetof(ShineStreamCorner, x)
 // with OR. Bit 31 of each side is set once a corner is inside it.
 // STEP leaves T set if p is too near.
 #define START(n, shade_n, branch)                                             \
+    "movt %[b]\n\t"                                                           \
     "mov.w @%[c]+, %[a]\n\t"                                                  \
-    "addc %[zero], %[near]\n\t"                                               \
+    "add %[b], %[near]\n\t"                                                   \
     "mov.w @%[c]+, %[b]\n\t"                                                  \
     "cmp/pz %[" #shade_n "]\n\t"                                              \
     "lds %[a], fpul\n\t"                                                      \
@@ -99,13 +101,13 @@ _Static_assert(sizeof(ShineStreamCorner) == 12 && offsetof(ShineStreamCorner, x)
     "7:\t"                                                                    \
     "mov.l @(8, %[sorting]), %[right]\n\t"                                    \
     "mov %[a], %[first]\n\t"                                                  \
-    "mov %[zero], %[left]\n\t"                                                \
-    "mov %[zero], %[bottom]\n\t"                                              \
-    "mov %[zero], %[top]\n\t"                                                 \
+    "mov #0, %[left]\n\t"                                                     \
+    "mov #0, %[bottom]\n\t"                                                   \
+    "mov #0, %[top]\n\t"                                                      \
     "cmp/eq %[a], %[right]\n\t"                                               \
-    "mov %[zero], %[near]\n\t"                                                \
+    "mov #0, %[near]\n\t"                                                     \
     "bf/s " back "\n\t"                                                       \
-    " mov %[zero], %[right]\n\t"
+    " mov #0, %[right]\n\t"
 
 static __attribute__((noinline)) void sort_strips(const ShineStreamCorner *first, float nearest,
                                                   Sorting *sorting)
@@ -146,7 +148,7 @@ static __attribute__((noinline)) void sort_strips(const ShineStreamCorner *first
             : [c] "+&r"(c), [ahead] "+&r"(ahead), [first] "+&r"(first), [right] "+&r"(right),
               [left] "+&r"(left), [bottom] "+&r"(bottom), [top] "+&r"(top), [near] "+&r"(near),
               [a] "=&r"(a), [b] "=&r"(b), [shade_0] "=&r"(shade_0), [shade_8] "=&r"(shade_8)
-            : [sorting] "r"(sorting), [zero] "r"(0), [nearest] "f"(nearest)
+            : [sorting] "r"(sorting), [nearest] "f"(nearest)
             : "fr0", "fr1", "fr2", "fr3", "fr8", "fr9", "fr10", "fr11", "fpul", "t", "memory");
 }
 #else
@@ -241,13 +243,15 @@ ShineStreamRun *shine_stream_cull_near(const ShineStreamChunk *const *crossing,
         float farthest = distance + view->stretch * chunk->radius;
 
         // Expand the sides and advance the near plane to cover the
-        // allowed camera motion and transform rounding.
+        // allowed camera motion and transform rounding. The extra unscaled
+        // rounding guards narrow half_x lenses against ftrv drift in x+y.
         float side_reach = view->max_move * (1.0f + widen) +
                            overturn * (farthest + view->max_move) + rounding;
         float near_reach = view->max_move + turn * farthest + rounding;
         shz_xmtrx_write_col(3, shz_vec4_init(origin.x - side_reach, origin.y - side_reach,
                                              origin.z - side_reach, origin.w - side_reach));
-        float nearest = -2.0f * (half_x * (view->lens->near_z + near_reach) + side_reach);
+        float nearest = -2.0f * (half_x * (view->lens->near_z + near_reach) +
+                                 side_reach + rounding);
 
         // Keep equality here. If the eye is at the chunk center and
         // max_move is zero, a disabled plane can give the same zero
@@ -309,29 +313,15 @@ static inline Output start_output(void *sq, float near_z)
 
 static inline void put_header(Output *out, const uint32_t *header)
 {
-    for (unsigned i = 0; i < 8; ++i)
-        out->packet[i] = header[i];
-    shine_pvr_commit(out->packet);
-    out->packet += 8;
+    out->packet = shine_sq_emit_words(out->packet, header);
     out->colors = !(header[0] & COLOR_TYPE);
     out->flat = !(header[0] & SHINE_PCW_GOURAUD);
 }
 
 static inline void put(Output *out, uint32_t control, const Vertex *v)
 {
-    // Load the packet fields first. On SH-4 a store stalls if it
-    // immediately follows the load of its value.
-    uint32_t x = shine_f32_bits(v->x), y = shine_f32_bits(v->y);
-    uint32_t inverse_z = shine_f32_bits(v->inverse_z), uv = v->uv, shade = v->shade;
-    uint32_t *packet = out->packet;
-    packet[0] = control;
-    packet[1] = x;
-    packet[2] = y;
-    packet[3] = inverse_z;
-    packet[4] = uv;
-    packet[6] = shade;
-    shine_pvr_commit(packet);
-    out->packet = packet + 8;
+    out->packet = shine_sq_emit_vtx16(out->packet, control, v->x, v->y,
+                                      v->inverse_z, v->uv, v->shade);
 }
 
 static inline bool is_past(const Vertex *v)
@@ -486,13 +476,20 @@ static inline Vertex stream_corner(const void *corner, const void *shades, float
 void *shine_stream_send_near(const ShineStreamRun *runs, void *sq, const void *shades,
                              float near_z)
 {
+#ifndef __sh__
+    assert((uintptr_t)sq % 32 == 0);
+#endif
     Output out = start_output(sq, near_z);
     for (; runs->first; ++runs) {
         if (!runs->end) {
             put_header(&out, runs->first);
             continue;
         }
-        for (const ShineStreamCorner *c = runs->first, *end = runs->end; c < end;)
+        const ShineStreamCorner *c = runs->first, *end = runs->end;
+#ifndef __sh__
+        assert(c < end && end[-1].shade < 0);
+#endif
+        while (c < end)
             c = cut_strip(&out, c, sizeof(*c), shades, stream_corner);
     }
     return out.packet;
@@ -537,6 +534,9 @@ static inline Vertex points_corner(const void *corner, const void *places, float
 static __attribute__((noinline)) const ShinePointsCorner *
 find_near(const ShinePointsCorner *c, const ShinePointsCorner *end, const ShinePointsPlace *places)
 {
+#ifndef __sh__
+    assert(c < end && ends_strip(end - 1));
+#endif
     const ShinePointsCorner *strip = c;
     uint32_t signs = 0;
     while (c < end) {
@@ -553,6 +553,9 @@ find_near(const ShinePointsCorner *c, const ShinePointsCorner *end, const ShineP
 void *shine_points_send_near(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places,
                              float near_z)
 {
+#ifndef __sh__
+    assert((uintptr_t)sq % 32 == 0 && (uintptr_t)places % 16 == 0);
+#endif
     Output out = start_output(sq, near_z);
     for (; runs->first; ++runs) {
         if (!runs->end) {
@@ -560,6 +563,9 @@ void *shine_points_send_near(const ShineStreamRun *runs, void *sq, const ShinePo
             continue;
         }
         const ShinePointsCorner *c = runs->first, *end = runs->end;
+#ifndef __sh__
+        assert(c < end && ends_strip(end - 1));
+#endif
         while (c < end) {
             const ShinePointsCorner *near = find_near(c, end, places);
             const ShineStreamRun past[2] = {{c, near}, {NULL, NULL}};

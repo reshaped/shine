@@ -155,7 +155,7 @@ def _twiddle_bump(image):
             elev = math.asin(min(1.0, max(0.0, nz))) / half_pi
             azim = (math.atan2(ny, nx) % two_pi) / two_pi
             s_byte = _clamp8(elev * 255.0)
-            r_byte = int(round(azim * 255.0)) & 0xFF
+            r_byte = int(round(azim * 256.0)) & 0xFF
             _PIXEL.pack_into(data, 2 * (row + column), (s_byte << 8) | r_byte)
     return data
 
@@ -348,7 +348,8 @@ def _quantize(data, fields, mipmaps, fmt=""):
         labels[first:first + batch] = reserved + (lengths - 2 * dots).argmin(axis=1)
 
     book = bytes(data[:start]) + unique[representatives].tobytes()
-    indices = bytes(range(reserved)) + labels[inverse.ravel()].tobytes()
+    pad = b"\x00" * 10 if mipmaps else b""
+    indices = pad + bytes(range(reserved)) + labels[inverse.ravel()].tobytes()
     return book + indices
 
 
@@ -364,7 +365,8 @@ def _vq(data, fields, mipmaps, fmt=""):
             return _quantize(data, fields, mipmaps, fmt=fmt)
         indices.append(index)
     book = b"".join(entries).ljust(_BOOK_ENTRIES * _BLOCK_BYTES, b"\0")
-    return book + bytes(indices)
+    pad = b"\x00" * 10 if mipmaps else b""
+    return book + pad + bytes(indices)
 
 
 def encode_palette_blob(entries):
@@ -501,8 +503,8 @@ def encode_ex(path, format="rgb565", mipmaps=False, vq=False, warn_vq=False):
                 quantized=quantized if shift == 0 else None,
             )
             if level.width == 1:
-                # CLX2 places 1x1 PAL8 at byte 3 (3 dummy bytes) and 1x1 PAL4 at byte 1.
-                data.extend(pixels * (3 if bits == 8 else 1))
+                # CLX2 places 1x1 PAL8 at 0x0b (2x2 at 0x0c) and 1x1 PAL4 at 0x15 (2x2 at 0x16).
+                data.extend(pixels * (11 if bits == 8 else 21))
             data.extend(pixels)
     else:
         if format in _LAYOUTS:

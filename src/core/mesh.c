@@ -2,6 +2,7 @@
 // layout emitted by tools/mesh.py before exposing pointers into the file.
 #include "finite.h"
 #include <shine/mesh.h>
+#include <sh4zam/shz_scalar.h>
 #include <float.h>
 
 typedef struct {
@@ -55,13 +56,19 @@ static bool valid_grid(const ShineGrid *grid)
     return true;
 }
 
-static bool valid_bounds(const ShineBlock *block)
+static bool valid_bounds(const ShineBlock *block, bool compact)
 {
     const float *lo = block->low, *hi = block->high;
     for (unsigned k = 0; k < 3; ++k) {
         if (!finite_float(&lo[k]) || !finite_float(&hi[k]) || lo[k] > hi[k] ||
             !finite_float(&block->axis[k]))
             return false;
+        if (compact) {
+            if (lo[k] < -(float)INT16_MAX || hi[k] > (float)INT16_MAX)
+                return false;
+        } else if (!finite_result(shz_fabsf(lo[k]) + shz_fabsf(hi[k]))) {
+            return false;
+        }
     }
     return finite_float(&block->spread_squared) && block->spread_squared <= 1 &&
            finite_float(&block->plane_min) && finite_float(&block->plane_max) &&
@@ -204,7 +211,8 @@ bool shine_mesh_open(ShineMesh *mesh, const void *data, size_t size)
     for (uint32_t i = 0; i < h->blocks; ++i) {
         const ShineBlock *b = view.blocks + i;
         if (b->material >= h->materials || b->vertex_count == 0 ||
-            b->vertex_count > SHINE_BLOCK_VERTICES || !valid_bounds(b))
+            b->vertex_count > SHINE_BLOCK_VERTICES ||
+            !valid_bounds(b, view.grid != NULL))
             return false;
         view.has_cones |= b->spread_squared >= 0;
 

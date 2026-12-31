@@ -13,7 +13,9 @@ enum {
     SHT1_RESERVED_OFFSET = 11,
     TEX_DIM_MIN          = 8,
     TEX_DIM_MAX          = 1024,
-    PVR_MIP_PAD_TEXELS   = 3,
+    PVR_MIP_PAD_16BIT    = 3,
+    PVR_MIP_PAD_PAL8     = 11,
+    PVR_MIP_PAD_2_4BIT   = 43,
     VQ_CODEBOOK_BYTES    = 256 * 8,
     VQ_TEXELS_PER_INDEX  = 4,
     PAL4_TEXELS_PER_BYTE = 2,
@@ -43,9 +45,13 @@ size_t shine_image_format_size(ShineTextureFormat format, unsigned width,
         if (width != height)
             return 0;
 
-        // PowerVR stores the full chain smallest first, with three padding
-        // texels before the 1x1 level.
-        texels += PVR_MIP_PAD_TEXELS;
+        // CLX2 pads before the 1x1 mip so the 8x8 level lands on 16 or 32 bytes.
+        if (vq || format == SHINE_PAL4)
+            texels += PVR_MIP_PAD_2_4BIT;
+        else if (format == SHINE_PAL8)
+            texels += PVR_MIP_PAD_PAL8;
+        else
+            texels += PVR_MIP_PAD_16BIT;
         unsigned count = 1;
         for (unsigned side = width / 2; side; side /= 2) {
             texels += (size_t)side * side;

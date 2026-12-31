@@ -13,24 +13,46 @@ endif()
 
 if(CMAKE_CROSSCOMPILING)
     include(CheckCCompilerFlag)
+    set(_shine_prev_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
     set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    unset(SHINE_HAVE_FSCA_FSRRA CACHE)
     check_c_compiler_flag("-mfsca;-mfsrra" SHINE_HAVE_FSCA_FSRRA)
+    if(DEFINED _shine_prev_try_type AND NOT _shine_prev_try_type STREQUAL "")
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_shine_prev_try_type}")
+    else()
+        unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+    endif()
 endif()
 
 option(SHINE_OCRAM "Place the block workspace in SH-4 operand RAM" OFF)
 
+set(_shine_host_testing FALSE)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILING)
+    include(CTest)
+    if(BUILD_TESTING)
+        set(_shine_host_testing TRUE)
+    endif()
+endif()
+
 function(shine_layer target)
     add_library(${target} STATIC ${ARGN})
     target_compile_features(${target} PUBLIC c_std_17)
-    target_include_directories(${target} PUBLIC include)
-    # NDEBUG keeps the asserts in SH4ZAM's inline functions out of Shine. CMake
-    # adds it only for release build types, and by default no build type is set.
-    target_compile_definitions(${target} PRIVATE NDEBUG SHZ_SH4_DOT_FIPR)
-    target_compile_options(${target} PRIVATE -O3 -ffast-math -ffp-contract=fast
-        -ffreestanding -fno-strict-aliasing -ffunction-sections -fdata-sections)
+    set_target_properties(${target} PROPERTIES C_EXTENSIONS ON)
+    target_include_directories(${target} PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    # Keep SH4ZAM and Shine asserts out of cross/library builds, while preserving
+    # host precondition asserts in stream.c/points.c under CTest.
+    target_compile_definitions(${target} PRIVATE SHZ_SH4_DOT_FIPR)
+    if(NOT _shine_host_testing)
+        target_compile_definitions(${target} PRIVATE NDEBUG)
+    endif()
+    target_compile_options(${target} PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-ffast-math;-ffp-contract=fast;-fno-strict-aliasing;-ffunction-sections;-fdata-sections>
+        $<$<AND:$<COMPILE_LANGUAGE:C>,$<BOOL:${CMAKE_CROSSCOMPILING}>>:-ffreestanding>
+        $<$<AND:$<COMPILE_LANGUAGE:C>,$<BOOL:${_shine_host_testing}>>:-UNDEBUG>
+        $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<CONFIG:Debug,RelWithDebInfo>>>:-O3>)
     if(SHINE_HAVE_FSCA_FSRRA)
-        target_compile_options(${target} PRIVATE -mfsca -mfsrra)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:C>:-mfsca;-mfsrra>)
     endif()
 endfunction()
 
@@ -73,29 +95,26 @@ if(SHINE_OCRAM)
 endif()
 include(cmake/ShineAssets.cmake)
 
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILING)
-    include(CTest)
-    if(BUILD_TESTING)
-        find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-        file(GLOB tests CONFIGURE_DEPENDS tests/*.c)
-        foreach(source IN LISTS tests)
-            cmake_path(GET source STEM test)
-            add_executable(test_${test} "${source}")
-            target_link_libraries(test_${test} PRIVATE shine::shine)
-            # The test programs use assertions even in Release builds.
-            target_compile_options(test_${test} PRIVATE -UNDEBUG -fno-strict-aliasing)
-            if(NOT test MATCHES "^(world|runtime)$")
-                add_test(NAME ${test} COMMAND test_${test})
-            endif()
-        endforeach()
-        # Test the driver again with the texture area one step larger.
-        add_executable(test_hw_dc_arena tests/hw_dc.c src/pvr/hw_dc.c)
-        target_link_libraries(test_hw_dc_arena PRIVATE shine::core)
-        target_compile_definitions(test_hw_dc_arena PRIVATE SHINE_HW_TEXTURE_BYTES=0x00400100u)
-        target_compile_options(test_hw_dc_arena PRIVATE -UNDEBUG -fno-strict-aliasing)
-        add_test(NAME hw_dc_arena COMMAND test_hw_dc_arena)
-        add_test(NAME assets_and_runtime COMMAND "${Python3_EXECUTABLE}"
-                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/bake.py"
-                 "$<TARGET_FILE:test_world>" "$<TARGET_FILE:test_runtime>")
-    endif()
+if(_shine_host_testing)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    file(GLOB tests CONFIGURE_DEPENDS tests/*.c)
+    foreach(source IN LISTS tests)
+        cmake_path(GET source STEM test)
+        add_executable(test_${test} "${source}")
+        target_link_libraries(test_${test} PRIVATE shine::shine)
+        # The test programs use assertions even in Release builds.
+        target_compile_options(test_${test} PRIVATE -UNDEBUG -fno-strict-aliasing)
+        if(NOT test MATCHES "^(world|runtime)$")
+            add_test(NAME ${test} COMMAND test_${test})
+        endif()
+    endforeach()
+    # Test the driver again with the texture area one step larger.
+    add_executable(test_hw_dc_arena tests/hw_dc.c src/pvr/hw_dc.c)
+    target_link_libraries(test_hw_dc_arena PRIVATE shine::core)
+    target_compile_definitions(test_hw_dc_arena PRIVATE SHINE_HW_TEXTURE_BYTES=0x00400100u)
+    target_compile_options(test_hw_dc_arena PRIVATE -UNDEBUG -fno-strict-aliasing)
+    add_test(NAME hw_dc_arena COMMAND test_hw_dc_arena)
+    add_test(NAME assets_and_runtime COMMAND "${Python3_EXECUTABLE}"
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/bake.py"
+             "$<TARGET_FILE:test_world>" "$<TARGET_FILE:test_runtime>")
 endif()

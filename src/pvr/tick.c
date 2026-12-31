@@ -431,7 +431,7 @@ ShineStreamView shine_tick_view(ShineTick *tick, const shz_mat4x4_t *camera, uin
     // of a unit vector transformed by either camera.
     shz_vec4_t eye = eye_of(&between);
     float span = view.stretch + turn;
-    float limit = 0x1p-18f * span * span * span;
+    float limit = shz_fmaxf(0x1p-18f * span * span * span, 0x1p-126f);
     if ((view.eye.w > limit && eye.w > limit) || (view.eye.w < -limit && eye.w < -limit)) {
         // Use division directly. shz_divf squares its denominator, which
         // can underflow for a small grid.
@@ -760,7 +760,7 @@ void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
     for (const Record *r = state->end - 1; r >= state->records;) {
         // Bind the store queues once for consecutive records in the same list.
         unsigned list = r->list;
-        bool is_direct = ((uintptr_t)cursors[list] & SHINE_SQ_AREA_MASK) == SHINE_SQ_TA_BASE;
+        bool is_direct = ((uintptr_t)cursors[list] - SHINE_SQ_TA_BASE) < SHINE_SQ_TA_FIFO_BYTES;
         ShineSqStream stream;
         shine_sq_bind(&stream, cursors[list], is_direct);
         uint32_t *sq = stream.sq;
@@ -783,6 +783,7 @@ void shine_tick_send(const ShineTick *tick, ShineTickPicture picture,
                                    : send_points(r, sq, near_z, &body);
         }
         stream.sq = sq;
+        shine_sq_finish(&stream);
         cursors[list] = shine_sq_cursor(&stream);
     }
 }

@@ -281,6 +281,18 @@ static void drums(void)
     assert(visits < 1.015 * fewest);
 }
 
+static void huge_viewport_no_overflow(void)
+{
+    ShineView saved = view;
+    view = shine_view(shz_vec3_init(0, 0, 0), shz_vec3_init(0, 0, -1), 60, 1e10f, 1e10f);
+    ShineShadowPoint pts[3] = {{10.0f, 10.0f, 1.0f}, {3e9f, 10.0f, 1.0f}, {10.0f, 3e9f, 1.0f}};
+    uint16_t idx[3] = {0, 1, 2};
+    ShinePvrTiles rec = {.rows = {1u}};
+    ShineShadow s = {pts, idx, 1, &rec};
+    expect_volume(&s, 0);
+    view = saved;
+}
+
 int main(void)
 {
     // The last picture is larger than the grid of ShinePvrTiles.
@@ -297,4 +309,5 @@ int main(void)
         lone_face();
         drums();
     }
+    huge_viewport_no_overflow();
 }

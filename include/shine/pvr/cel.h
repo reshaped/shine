@@ -53,7 +53,9 @@ static inline const uint8_t (*shine_cel_order(void))[4]
 }
 
 // Send a triangle that crosses the light boundary as a flat strip of five
-// packets. Its points must be projected, and lit must be 0 or 1.
+// packets. Its points must be projected, and lit must be 0 or 1. Use a header
+// without hardware winding culling (SHINE_DOUBLE_SIDED), because the flat strip
+// reorders vertices to put the lit side first.
 //
 // prior is the cut that the last triangle saved, if its bc is this one's ab.
 // Otherwise NULL. A cut on bc goes to *save. prior and save must be disjoint
@@ -601,7 +603,9 @@ shine_sq_cel_kernel(uint32_t *sq, const int16_t *input,
 }
 #endif
 
-// Send cel-shaded strips under the header of a textured SHINE_FLAT material. p
+// Send cel-shaded strips under the header of a textured
+// SHINE_FLAT | SHINE_DOUBLE_SIDED material (hardware winding culling must be
+// off; this emitter culls back faces in software and reorders split faces). p
 // holds a count, then that many triples of point index, u and v. A negative
 // count reverses the winding. Points must be past the near plane. Allow five
 // packets a triangle.
@@ -815,8 +819,9 @@ SHINE_SQ_INLINE uint32_t *shine_sq_unlit_kernel(uint32_t *sq,
 #endif
 }
 
-// Send strips in one color. indices holds a count, then that many point
-// indices. A negative count reverses the winding. Back faces are dropped,
+// Send strips in one color under a header without hardware winding culling
+// (SHINE_DOUBLE_SIDED). indices holds a count, then that many point indices. A
+// negative count reverses the winding. Back faces are dropped in software,
 // which splits strips. Points must be past the near plane. Allow three packets
 // a triangle.
 static inline uint32_t *shine_sq_emit_outline(uint32_t *sq,

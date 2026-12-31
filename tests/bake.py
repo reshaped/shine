@@ -464,7 +464,7 @@ def rebuild_stage(folder):
     if not bakes:
         return
     shutil.copy(ROOT / 'examples/courtyard.obj', folder / 'assets/court.obj')
-    for separator in (' ', '='):
+    for separator in (' ', '=', '  '):
         flags = f'SHINE_WORLD_FLAGS=--index{separator}court.json --double-sided'
         assert (bakes(flags), bakes(flags)) == (1, 0)
         (folder / 'court.json').unlink()
@@ -479,6 +479,10 @@ def rebuild_texture(folder, image):
     image.save(folder / 'assets/paint.png')
     flags = 'SHINE_TEXTURE_FLAGS=--format=pal4 --atlas atlas.json'
     assert (bakes(flags), bakes(flags)) == (1, 0)
+    # Timestamp order must satisfy atlas <= .sht <= .shp for both depfile and %.shp rules.
+    assert ((folder / 'atlas.json').stat().st_mtime_ns
+            <= (folder / 'romdisk/paint.sht').stat().st_mtime_ns
+            <= (folder / 'romdisk/paint.shp').stat().st_mtime_ns)
     (folder / 'romdisk/paint.shp').unlink()
     assert (bakes(flags), bakes(flags)) == (1, 0)
     named = flags + ' --palette named.shp'
@@ -545,6 +549,85 @@ def meshes(root):
     gs_mat_off = struct.unpack_from('<I', gs, 36)[0]
     # Untextured glTF materials carrying TEXCOORD_0 must keep PCW_TEXTURE cleared.
     assert (struct.unpack_from('<I', gs, gs_mat_off)[0] & (1 << 3)) == 0
+    # Reject unnormalized integer COLOR_0, accept unreferenced zero NORMAL, and
+    # reject glTF stages whose triangles collapse to zero area in binary32.
+    bad_colors = bytes([255, 128, 1, 255] * 3)
+    c_blob = positions + bad_colors
+    c_doc = dict(
+        asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+        meshes=[dict(primitives=[dict(attributes={'POSITION': 0, 'COLOR_0': 1})])],
+        buffers=[dict(byteLength=len(c_blob),
+                      uri='data:application/octet-stream;base64,' + base64.b64encode(c_blob).decode())],
+        bufferViews=[
+            dict(buffer=0, byteOffset=0, byteLength=len(positions)),
+            dict(buffer=0, byteOffset=len(positions), byteLength=len(bad_colors)),
+        ],
+        accessors=[
+            dict(bufferView=0, componentType=5126, count=3, type='VEC3'),
+            dict(bufferView=1, componentType=5121, count=3, type='VEC4'),
+        ],
+    )
+    bad_col_gltf = root / 'unnorm_color.gltf'
+    bad_col_gltf.write_text(json.dumps(c_doc))
+    bake(bad_col_gltf, '--mesh', fail=True)
+
+    pos4 = positions + struct.pack('<3f', 0.0, 0.0, 0.0)
+    norm4 = struct.pack('<12f', 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0)
+    idx3 = struct.pack('<3H', 0, 1, 2) + b'\x00\x00'
+    pad_blob = pos4 + norm4 + idx3
+    pad_doc = dict(
+        asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+        meshes=[dict(primitives=[dict(attributes={'POSITION': 0, 'NORMAL': 1}, indices=2)])],
+        buffers=[dict(byteLength=len(pad_blob),
+                      uri='data:application/octet-stream;base64,' + base64.b64encode(pad_blob).decode())],
+        bufferViews=[
+            dict(buffer=0, byteOffset=0, byteLength=len(pos4)),
+            dict(buffer=0, byteOffset=len(pos4), byteLength=len(norm4)),
+            dict(buffer=0, byteOffset=len(pos4) + len(norm4), byteLength=6),
+        ],
+        accessors=[
+            dict(bufferView=0, componentType=5126, count=4, type='VEC3'),
+            dict(bufferView=1, componentType=5126, count=4, type='VEC3'),
+            dict(bufferView=2, componentType=5123, count=3, type='SCALAR'),
+        ],
+    )
+    pad_gltf = root / 'unused_zero_norm.gltf'
+    pad_gltf.write_text(json.dumps(pad_doc))
+    bake(pad_gltf, '--mesh')
+    bake(pad_gltf, '--stage', '-o', root / 'unused_zero_norm.shnw')
+
+    tiny_doc = dict(
+        asset={'version': '2.0'}, scene=0, scenes=[dict(nodes=[0])],
+        nodes=[dict(mesh=0, scale=[1e-5, 1e-5, 1e-5])],
+        meshes=[dict(primitives=[dict(attributes={'POSITION': 0})])],
+        buffers=[dict(byteLength=len(positions),
+                      uri='data:application/octet-stream;base64,' + base64.b64encode(positions).decode())],
+        bufferViews=[dict(buffer=0, byteLength=len(positions))],
+        accessors=[dict(bufferView=0, componentType=5126, count=3, type='VEC3')],
+    )
+    tiny_gltf = root / 'tiny_stage.gltf'
+    tiny_gltf.write_text(json.dumps(tiny_doc))
+    bake(tiny_gltf, '--stage', '-o', root / 'tiny_stage.shnw', fail=True)
+    bake(tiny_gltf, '--stage', '--no-simplify', '-o', root / 'tiny_stage2.shnw', fail=True)
+
+    # Coplanar stage blocks must keep tan_sq > 0; huge [0, 1e38] stage must not crash.
+    coplanar_obj = root / 'coplanar.obj'
+    coplanar_obj.write_text(
+        'v 0 0 0\nv 16 0 0\nv 16 16 0\nv 0 16 0\nf 1 2 3\nf 1 3 4\n'
+    )
+    coplanar_out = root / 'coplanar.shnw'
+    bake(coplanar_obj, '--stage', '-o', coplanar_out)
+    cb = coplanar_out.read_bytes()
+    blk_off = struct.unpack_from('<I', cb, 32)[0]
+    tan_sq = struct.unpack_from('<f', cb, blk_off + 52)[0]
+    assert tan_sq > 0.0
+
+    huge_obj = root / 'huge_cone.obj'
+    huge_obj.write_text(
+        'v 0 0 0\nv 1e38 0 0\nv 0 1e38 0\nv 0 1e38 1e37\nf 1 2 3\nf 1 3 4\n'
+    )
+    bake(huge_obj, '--stage', '-o', root / 'huge_cone.shnw')
+
     # An output can't replace an external buffer. The depfile names the buffer.
     ext_bin = root / 'ext mesh.bin'
     ext_bin.write_bytes(positions)
@@ -610,6 +693,36 @@ def textures(root):
     auto_pal_sht = root / 'autopal.sht'
     bake(red_png, '-o', auto_pal_sht, '--format', 'pal4')
     assert (root / 'autopal.shp').read_bytes()[:4] == b'SHP1'
+
+    # CLX2 mipmap lead padding places the 8x8 top mip at +0x20 for pal4/pal8 and +0x810 for VQ.
+    stripe_png = root / 'mip_stripe.png'
+    stripe = Image.new('RGBA', (8, 8), (0, 255, 0, 255))
+    stripe.putpixel((0, 0), (255, 0, 0, 255))
+    stripe.save(stripe_png)
+    for fmt, extra, top_off, top_len in (
+            ('pal8', [], 0x20, 64),
+            ('pal4', [], 0x20, 32),
+            ('rgb565', ['--vq'], 0x810, 16)):
+        out = root / f'mip_{fmt}_{len(extra)}.sht'
+        bake(stripe_png, '-o', out, '--format', fmt, '--mipmaps', *extra)
+        payload = out.read_bytes()[32:]
+        assert len(payload) == top_off + top_len
+        # Top 8x8 mip must fill the entire slice with nonzero/valid data (no trailing zero smear).
+        if fmt in ('pal4', 'pal8'):
+            # (7,7) is green (index != index of (0,0) red) at the very last byte of the top mip.
+            assert payload[top_off + top_len - 1] != payload[top_off]
+        else:
+            # In VQ mipmap, 1x1 sits at 0x80a, 2x2 at 0x80b, 4x4 at 0x80c..0x80f, 8x8 at 0x810..0x81f.
+            assert payload[0x80a] == 0
+            assert payload[0x810 + 15] != payload[0x810]
+
+    # CLX2 bump azimuth uses 256 periodic steps: -Y (270 deg) must encode R = 192 (0xC0).
+    bump_png = root / 'bump_ny.png'
+    Image.new('RGBA', (8, 8), (128, 0, 200, 255)).save(bump_png)
+    bump_sht = root / 'bump_ny.sht'
+    bake(bump_png, '-o', bump_sht, '--format', 'bump')
+    texel = struct.unpack_from('<H', bump_sht.read_bytes(), 32)[0]
+    assert (texel & 0xFF) == 192
 
     wide_png = root / 'wide1024.png'
     Image.new('RGBA', (1024, 8), (255, 255, 255, 255)).save(wide_png)

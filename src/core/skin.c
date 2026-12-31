@@ -81,7 +81,7 @@ static void group(BoneRun *runs, const ShineWeights *weights, size_t count,
             continue;
         }
 
-        float scale = factors ? shz_invf((float)sum) : 0.0f;
+        float scale = factors ? 1.0f / (float)sum : 0.0f;
         for (unsigned j = 0; j < SHINE_MAX_WEIGHTS; ++j) {
             if (!w->weight[j])
                 continue;

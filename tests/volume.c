@@ -225,8 +225,34 @@ static void storage_limits(void)
         const shz_vec3_t to_light = shz_vec3_init(0, bad, 0);
         assert(!shine_volume(&s, storage, ENOUGH, caster, at, 12, NULL, &view, to_light, 3));
         assert(i == 3 || !shine_volume(&s, storage, ENOUGH, caster, at, 12, NULL, &view, up, bad));
+        if (i < 3) {
+            ShineView bad_v = view;
+            bad_v.width = bad;
+            assert(!shine_volume(&s, storage, ENOUGH, caster, at, 12, NULL, &bad_v, up, 3));
+            bad_v = view;
+            bad_v.height = bad;
+            assert(!shine_volume(&s, storage, ENOUGH, caster, at, 12, NULL, &bad_v, up, 3));
+            bad_v = view;
+            bad_v.focal_x = bad;
+            assert(!shine_volume(&s, storage, ENOUGH, caster, at, 12, NULL, &bad_v, up, 3));
+            bad_v = view;
+            bad_v.focal_y = bad;
+            assert(!shine_volume(&s, storage, ENOUGH, caster, at, 12, NULL, &bad_v, up, 3));
+        }
     }
     assert(s.triangle_count == 99);
+
+    // Far-back diagonal extrusion across near_z must stay closed without collapsing or overflowing.
+    const ShineView close = shine_view(shz_vec3_init(0, 0, -2.0005f), shz_vec3_init(0, 0, 0), 70, 640, 480);
+    const shz_vec3_t diag = shz_vec3_init(0.3f, 0.2f, 1.0f);
+    size_t full = shine_volume_size(caster);
+    void *big = malloc(full);
+    assert(big);
+    assert(shine_volume(&s, big, full, caster, at, 12, NULL, &close, diag, 0x1p30f));
+    assert(closed(&s));
+    assert(shine_volume(&s, big, full, caster, at, 12, NULL, &close, diag, 0x1p65f));
+    assert(closed(&s));
+    free(big);
 }
 
 // Every edge must join two faces that agree on which side is out.

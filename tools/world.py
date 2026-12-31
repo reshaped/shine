@@ -22,6 +22,7 @@ import struct
 import tempfile
 
 import mesh as gltf_mesh
+import shnw
 from shnw import (BLOCK_EXTENTS, BLOCK_LINEAR, BLOCK_NO_GROUND, BLOCK_NO_WALL,
                   CORNER_EOL, CORNER_INDEXED, CORNER_POS_SHIFT, CORNER_UV32,
                   MAX_POS, WFLAG_DOUBLE_SIDED, WFLAG_HAS_CONE, WFLAG_NO_FOG,
@@ -232,7 +233,9 @@ def load_gltf_lit(path: Path, lx: float, ly: float, lz: float,
                         tri_v.append(_light_vertex((vx, vy, vz), (nx, ny, nz), u, v,
                                                    base, lx, ly, lz, ambient, intensity,
                                                    info['unlit']))
-                    lit_by_mat[mid].append(tuple(tri_v))
+                    tri = tuple(tri_v)
+                    if _tri_normal_area(tri)[1] > 0.0:
+                        lit_by_mat[mid].append(tri)
         return mat_infos, lit_by_mat, list(scene.external_inputs)
     except (AttributeError, KeyError, TypeError, OverflowError, struct.error) as exc:
         raise ValueError(f'invalid glTF data ({exc})') from exc
@@ -726,19 +729,41 @@ def compute_normal_cone(tris, low, high, double_sided: bool):
     alen = math.sqrt(sx * sx + sy * sy + sz * sz)
     if alen < 1e-5:
         return (0.0, 0.0, 0.0), -1.0, 0.0, False
-    ax, ay, az = sx / alen, sy / alen, sz / alen
+    ax, ay, az = shnw._f32(sx / alen), shnw._f32(sy / alen), shnw._f32(sz / alen)
     min_dot = min(nx * ax + ny * ay + nz * az for nx, ny, nz in normals)
-    if min_dot <= 0.08:
+    # Include a small angular margin so coplanar blocks keep tan_sq > 0 and
+    # binary32 axis rounding cannot falsely cull grazing front-facing geometry.
+    sin_half = min(1.0, math.sqrt(max(0.0, 1.0 - min_dot * min_dot)) + 1e-4)
+    cos_half = math.sqrt(max(0.0, 1.0 - sin_half * sin_half))
+    if cos_half <= 0.08:
         return (0.0, 0.0, 0.0), -1.0, 0.0, False
-    sin_sq = max(0.0, 1.0 - min_dot * min_dot)
-    cos_sq = min_dot * min_dot
-    tan_sq = sin_sq / cos_sq
-    dx = 0.5 * (high[0] - low[0])
-    dy = 0.5 * (high[1] - low[1])
-    dz = 0.5 * (high[2] - low[2])
-    radius = math.sqrt(dx * dx + dy * dy + dz * dz)
-    r_over_cos = radius / min_dot
-    return (ax, ay, az), tan_sq, r_over_cos, True
+    tan_sq = (sin_half * sin_half) / (cos_half * cos_half)
+    try:
+        dx = shnw.half_extent(low[0], high[0])
+        dy = shnw.half_extent(low[1], high[1])
+        dz = shnw.half_extent(low[2], high[2])
+        radius = math.sqrt(dx * dx + dy * dy + dz * dz)
+        r_raw = radius / cos_half
+        if not math.isfinite(r_raw) or not math.isfinite(tan_sq):
+            return (0.0, 0.0, 0.0), -1.0, 0.0, False
+        max_f32 = float.fromhex('0x1.fffffep127')
+        if r_raw > max_f32 or tan_sq > max_f32:
+            return (0.0, 0.0, 0.0), -1.0, 0.0, False
+        r_over_cos = shnw._f32(r_raw)
+        if r_over_cos < r_raw:
+            bits = struct.unpack('<I', struct.pack('<f', r_over_cos))[0]
+            if bits >= 0x7f7fffff:
+                return (0.0, 0.0, 0.0), -1.0, 0.0, False
+            r_over_cos = struct.unpack('<f', struct.pack('<I', bits + 1))[0]
+        tan_sq_f32 = shnw._f32(tan_sq)
+        if tan_sq_f32 < tan_sq:
+            bits = struct.unpack('<I', struct.pack('<f', tan_sq_f32))[0]
+            if bits >= 0x7f7fffff:
+                return (0.0, 0.0, 0.0), -1.0, 0.0, False
+            tan_sq_f32 = struct.unpack('<f', struct.pack('<I', bits + 1))[0]
+    except (OverflowError, ValueError):
+        return (0.0, 0.0, 0.0), -1.0, 0.0, False
+    return (ax, ay, az), tan_sq_f32, r_over_cos, True
 
 
 def _axial_footprint(pts):
@@ -1115,6 +1140,9 @@ def compile_world(source_path: Path, out_path: Path, sun_dir, intensity: float,
                 cid = (int(math.floor(cx / cell_size)),
                        int(math.floor(cz / cell_size)))
                 cell_mat_tris[(cid, mid)].append(t)
+
+    if not cell_mat_tris:
+        raise ValueError('no non-degenerate faces')
 
     all_blocks = []
     cell_keys = sorted({k[0] for k in cell_mat_tris})

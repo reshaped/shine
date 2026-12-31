@@ -2,7 +2,9 @@
 // progress. Register writes distinguish render completion from scanout.
 #undef NDEBUG
 #include <assert.h>
+#include <shine.h>
 #include <shine/dc_hw.h>
+#include <shine/pvr.h>
 #include <shine/pvr/header.h>
 #include <shine/pvr/sq.h>
 #include <stddef.h>
@@ -2630,7 +2632,7 @@ static void test_texture_render_scale(void)
             saw_rtt_scaler = true;
     }
     assert(saw_rtt_scaler);
-    assert(shine_hw_host_read_pvr(0x0f4u) == 0x0800u);
+    assert(shine_hw_host_read_pvr(0x0f4u) == 0x00020800u);
 }
 
 // A refused mode leaves the display registers alone, before initialization
@@ -3191,8 +3193,160 @@ static void test_host_hooks_and_cable_detect(void)
     assert(wait_in == 0u && wait_out == 0u && release == 0u);
 }
 
+static void test_direct_output_lifecycle(void)
+{
+    start_vga();
+    const ShineOutput *out = shine_hw_output();
+    assert(out && out->writer && out->open && out->close);
+
+    // Must fail before begin_scene or out of range.
+    assert(!out->open(SHINE_SOLID));
+    assert(!out->open((ShineList)99));
+
+    shine_hw_begin_scene();
+    // Cannot open non-SOLID before SOLID.
+    assert(!out->open(SHINE_BLENDED));
+
+    assert(out->open(SHINE_SOLID));
+    // During direct_frame, list-buffer / direct-opaque APIs refuse access.
+    assert(!shine_hw_direct_opaque());
+    assert(shine_hw_list_cursor(SHINE_HW_LIST_OPAQUE_POLY) == NULL);
+    assert(shine_hw_list_room(SHINE_HW_LIST_OPAQUE_POLY, out->writer->dest) == 0u);
+    assert(!out->open(SHINE_SOLID));
+    assert(!out->open(SHINE_PUNCH));
+
+    uint32_t *pkt = (uint32_t *)out->writer->dest;
+    pkt[0] = 0x80800000u;
+    out->writer->dest = pkt + 8;
+    assert(out->close());
+    assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_OPAQUE_POLY] == 32u);
+
+    // Re-opening SOLID fails, opening BLENDED works once.
+    assert(!out->open(SHINE_SOLID));
+    assert(out->open(SHINE_BLENDED));
+    pkt = (uint32_t *)out->writer->dest;
+    pkt[0] = 0x82800000u;
+    out->writer->dest = pkt + 8;
+    assert(out->close());
+    assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_TRANS_POLY] == 32u);
+    assert(!out->open(SHINE_BLENDED));
+
+    shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+
+    // Sealing with an unclosed SOLID list still completes cleanly.
+    shine_hw_begin_scene();
+    assert(out->open(SHINE_SOLID));
+    shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+}
+
+static void test_input_validation_and_shutdown_irq(void)
+{
+    shine_hw_host_reset_mock();
+    // Background setters require an initialized driver.
+    assert(!shine_hw_set_back_header(0xc8800000u, 0x208004c0u));
+    shine_hw_set_back_color(0x11223344u, 0x55667788u, 0x99aabbccu);
+
+    ShineHwConfig bad = default_vga_cfg();
+    bad.video = (ShineHwVideo)99;
+    assert(!shine_hw_init(&bad));
+    bad = default_vga_cfg();
+    bad.cable = (ShineHwCable)99;
+    assert(!shine_hw_init(&bad));
+    bad = default_vga_cfg();
+    bad.video = SHINE_HW_VIDEO_PAL;
+    bad.cable = SHINE_HW_CABLE_COMPOSITE;
+    bad.pal_ext = true;
+    bad.pal_ext_ratio = 5u;
+    assert(!shine_hw_init(&bad));
+
+    // Stride width ignores 0, unaligned, and > 992, accepts 32..992 multiples of 32.
+    start_vga();
+    shine_hw_set_stride_width(128u);
+    assert((shine_hw_host_read_pvr(0x0e4u) & 0x1fu) == 4u);
+    shine_hw_set_stride_width(0u);
+    shine_hw_set_stride_width(48u);
+    shine_hw_set_stride_width(1024u);
+    assert((shine_hw_host_read_pvr(0x0e4u) & 0x1fu) == 4u);
+    shine_hw_set_stride_width(992u);
+    assert((shine_hw_host_read_pvr(0x0e4u) & 0x1fu) == 31u);
+
+    // Shutdown disables back-header updates again cleanly.
+    shine_hw_shutdown();
+    assert(!shine_hw_set_back_header(0xc8800000u, 0x208004c0u));
+}
+
+static void test_ta_input_ready(void)
+{
+    shine_hw_shutdown();
+    assert(shine_hw_ta_input_ready());
+
+    ShineHwConfig cfg = shine_hw_default_config();
+    assert(shine_hw_init(&cfg));
+    uint32_t sizes[SHINE_HW_LIST_COUNT] = {0, 2048, 2048, 2048, 2048};
+    assert(shine_hw_set_list_buffers(align32_buf, sizeof align32_buf, sizes));
+    shine_hw_host_set_auto_progress(false);
+    assert(shine_hw_ta_input_ready());
+
+    shine_hw_begin_scene();
+    shine_hw_host_fire_irq(0u, ERR_PARAM_OVERFLOW);
+    shine_hw_end_scene();
+    shine_hw_host_fire_irq(IRQ_OPAQUE_END, 0u);
+    fire_blank_lists_done();
+    assert(!shine_hw_scene_open());
+    assert(!shine_hw_stats()->ta_busy);
+    assert(!shine_hw_ta_input_ready());
+
+    shine_hw_host_fire_irq(IRQ_RENDER_END, 0u);
+    shine_hw_acquire_next_ta();
+    assert(shine_hw_ta_input_ready());
+    shine_hw_shutdown();
+}
+
+static void test_direct_list_open_guards(void)
+{
+    start_vga();
+    const ShineOutput *out = shine_hw_output();
+
+    // Double open without close and double close without open are refused.
+    shine_hw_begin_scene();
+    assert(out->open(SHINE_SOLID));
+    assert(!out->open(SHINE_SOLID));
+    assert(!out->open(SHINE_PUNCH));
+    uint32_t *w = (uint32_t *)out->writer->dest;
+    memset(w, 0, 32u);
+    out->writer->dest = w + 8;
+    assert(out->close());
+    assert(!out->close());
+    assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_OPAQUE_POLY] == 32u);
+
+    // Opening a second list and calling shine_hw_end_scene closes it cleanly.
+    assert(out->open(SHINE_PUNCH));
+    assert(!out->open(SHINE_BLENDED));
+    w = (uint32_t *)out->writer->dest;
+    memset(w, 0, 64u);
+    out->writer->dest = w + 16;
+    shine_hw_end_scene();
+    assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_PUNCH_POLY] == 64u);
+    assert(!out->close());
+
+    // Ending a scene while SHINE_SOLID is open preserves its streamed bytes.
+    shine_hw_flip(NULL, NULL, NULL);
+    shine_hw_begin_scene();
+    assert(out->open(SHINE_SOLID));
+    w = (uint32_t *)out->writer->dest;
+    memset(w, 0, 96u);
+    out->writer->dest = w + 24;
+    shine_hw_end_scene();
+    assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_OPAQUE_POLY] == 96u);
+    shine_hw_shutdown();
+}
+
 int main(void)
 {
+    test_direct_output_lifecycle();
+    test_input_validation_and_shutdown_irq();
     test_scanout();
     test_framebuffer_formats();
     test_scanout_offsets();
@@ -3285,5 +3439,7 @@ int main(void)
     test_vram_and_small_vq();
     test_render_to_texture_and_regs();
     test_host_hooks_and_cable_detect();
+    test_ta_input_ready();
+    test_direct_list_open_guards();
     return 0;
 }

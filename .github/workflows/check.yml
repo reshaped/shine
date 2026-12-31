@@ -2,6 +2,10 @@ name: Host checks
 
 on: [push, pull_request]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -19,20 +23,39 @@ jobs:
           ref: 2910be4516a813fdfee031415c23302f900c1acd
           path: sh4zam
           persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-pillow-numpy
       - name: Install texture tools
         run: |
           python3 -m venv .venv
-          .venv/bin/python -m pip install Pillow numpy
+          .venv/bin/python -m pip install 'Pillow>=10,<12' 'numpy>=1.26,<3'
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - name: Check C11 pedantic and C++17 header compilation
+        working-directory: shine
+        run: |
+          clang -std=c11 -Wpedantic -Werror -Iinclude -isystem ../sh4zam/include \
+            -fsyntax-only -x c - <<< $'#include <shine/pvr/header.h>\n#include <shine/pvr/uv16.h>'
+          clang++ -std=gnu++17 -Wall -Wextra -Werror -Iinclude -isystem ../sh4zam/include \
+            -fsyntax-only -x c++ - <<< '#include <shine.h>'
+      - name: Test combined matrix loads with Make and sanitizers
+        working-directory: shine
+        run: |
+          make -j2 check HOSTCC=clang \
+            HOSTCFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          make clean
       - name: Test separate matrix loads with Make and sanitizers
         working-directory: shine
         run: |
           make -j2 check HOSTCC=clang \
             HOSTCFLAGS="-DSHINE_SPLIT_MATRIX_LOAD -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          make clean
       - name: Test combined matrix loads with CMake in Release mode
         working-directory: shine
         run: |
           cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_EXTENSIONS=OFF \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           grep -q 'src/pvr/tick.c' build/host/compile_commands.json
           if grep -q -- '-DSHINE_SPLIT_MATRIX_LOAD' build/host/compile_commands.json; then

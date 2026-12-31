@@ -26,17 +26,17 @@ typedef struct {
     float x, y, z, u, v, intensity, offset;
 } ShinePvrIntensity;
 
-SHINE_PACKET_INLINE void shine_pvr_commit(void *packet)
+SHINE_PACKET_INLINE void *shine_pvr_commit(void *packet)
 {
 #ifdef __sh__
-    // Tell GCC about these 32 bytes only, so that it keeps other values in
-    // registers.
+    // Clobber memory and tie the returned pointer so GCC cannot hoist raw
+    // stores to an aliasing SQ bank ahead of this PREF.
     __asm__ volatile("pref @%[p]"
-                     : "+m"(*(uint8_t (*)[32])packet)
-                     : [p] "r"(packet));
-#else
-    (void)packet;
+                     : [p] "+r"(packet)
+                     :
+                     : "memory");
 #endif
+    return packet;
 }
 
 #endif

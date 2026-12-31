@@ -124,7 +124,7 @@ class _Scene:
             if ext is not None:
                 self.external_inputs.append(ext)
 
-    def read(self, index, *shapes, allowed_components=None):
+    def read(self, index, *shapes, allowed_components=None, require_normalized_int=False):
         a = _item(self.doc['accessors'], index, 'accessor')
         if 'sparse' in a or 'bufferView' not in a:
             raise ValueError(f'accessor {index} needs a dense buffer view')
@@ -155,6 +155,8 @@ class _Scene:
             if not scale:
                 raise ValueError(f'invalid normalized accessor {index}')
             rows = [tuple(max(-1, x / scale) for x in row) for row in rows]
+        elif require_normalized_int and component != 'f':
+            raise ValueError(f'integer accessor {index} must be normalized')
         if component == 'f' and not all(math.isfinite(x) for row in rows for x in row):
             raise ValueError(f'non-finite value in accessor {index}')
         return rows
@@ -265,25 +267,27 @@ def _geometry(scene, primitive, world):
     positions = scene.read(attrs['POSITION'], 'VEC3', allowed_components=pos_types)
     count = len(positions)
 
-    def attribute(name, default, *shapes, allowed=None):
+    def attribute(name, default, *shapes, allowed=None, require_normalized_int=False):
         if name not in attrs:
             return [default] * count
-        values = scene.read(attrs[name], *shapes, allowed_components=allowed)
+        values = scene.read(attrs[name], *shapes, allowed_components=allowed,
+                            require_normalized_int=require_normalized_int)
         if len(values) != count:
             raise ValueError(f'{name} count differs from POSITION count')
         return values
 
-    normals = attribute('NORMAL', None, 'VEC3', allowed=norm_types)
-    texcoords = attribute('TEXCOORD_0', (0, 0), 'VEC2', allowed=uv_types)
-    colors = [_argb(c) for c in attribute('COLOR_0', (1, 1, 1), 'VEC3', 'VEC4', allowed='BHf')]
+    raw_normals = attribute('NORMAL', None, 'VEC3', allowed=norm_types,
+                            require_normalized_int=True)
+    texcoords = attribute('TEXCOORD_0', (0, 0), 'VEC2', allowed=uv_types,
+                          require_normalized_int=not quantized)
+    colors = [_argb(c) for c in attribute('COLOR_0', (1, 1, 1), 'VEC3', 'VEC4',
+                                          allowed='BHf', require_normalized_int=True)]
     normal_matrix, mirrored = _normal_matrix(world)
     if normal_matrix is None:
         return [], []
     points = [tuple(_dot(row, (*p, 1)) for row in world[:3]) for p in positions]
     if not all(math.isfinite(x) for p in points for x in p):
         raise ValueError('non-finite transformed position')
-    if 'NORMAL' in attrs:
-        normals = [_unit(tuple(_dot(row, n) for row in normal_matrix)) for n in normals]
     if 'indices' in primitive:
         indices = [i for i, in scene.read(primitive['indices'], 'SCALAR')]
     else:
@@ -293,6 +297,8 @@ def _geometry(scene, primitive, world):
 
     faces = []
     vertices = {}
+    has_normals = 'NORMAL' in attrs
+    transformed_normals = {}
     for start in range(0, len(indices), 3):
         a, b, c = indices[start:start + 3]
         if mirrored:
@@ -300,11 +306,22 @@ def _geometry(scene, primitive, world):
         face = _face_normal(points, (a, b, c))
         if not any(face):
             continue
-        if 'NORMAL' not in attrs:
-            face = _unit(face)
+        face_unit = None
         ids = []
         for i in (a, b, c):
-            vertex = (*points[i], *(normals[i] or face), *texcoords[i], colors[i])
+            norm = None
+            if has_normals:
+                if i not in transformed_normals:
+                    tn = tuple(_dot(row, raw_normals[i]) for row in normal_matrix)
+                    if not all(math.isfinite(x) for x in tn):
+                        raise ValueError('non-finite normal')
+                    transformed_normals[i] = _unit(tn) if math.hypot(*tn) else None
+                norm = transformed_normals[i]
+            if norm is None:
+                if face_unit is None:
+                    face_unit = _unit(face)
+                norm = face_unit
+            vertex = (*points[i], *norm, *texcoords[i], colors[i])
             ids.append(vertices.setdefault(vertex, len(vertices)))
         faces.append(tuple(ids))
     return list(vertices), faces

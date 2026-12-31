@@ -6,6 +6,9 @@
 #include <shine/world.h>
 #include <shine/pvr/header.h>
 #include <sh4zam/shz_scalar.h>
+#ifndef __sh__
+#include <assert.h>
+#endif
 
 // A point lies between these screen edges when
 // |scale * at + offset * z| < half * z, with at equal to x or y.
@@ -40,6 +43,9 @@ static inline size_t shine_stream_add_chunk(size_t room, size_t groups)
 // signed byte offset to shades to get a 4-byte-aligned address.
 static inline uint32_t shine_stream_shade(const void *shades, int offset)
 {
+#ifndef __sh__
+    assert(((uintptr_t)shades + (uintptr_t)(intptr_t)offset) % 4 == 0);
+#endif
     const unsigned char *bytes = __builtin_assume_aligned((const unsigned char *)shades + offset, 4);
     uint32_t word;
     __builtin_memcpy(&word, bytes, sizeof word);
@@ -84,7 +90,8 @@ ShineStreamLens shine_stream_lens(const ShineWorldView *view);
 // by up to max_turn times its distance from the eye.
 // The result borrows camera and lens. Clobbers XMTRX.
 ShineStreamView shine_stream_view(const shz_mat4x4_t *camera, const ShineStreamLens *lens,
-                                  float max_move, float max_turn);
+                                  float max_move, float max_turn)
+    SHINE_TAKES_FLOATS(shine_stream_view);
 
 // Set XMTRX for the senders. It maps (1, x, y, z) in grid coordinates
 // to (unused, px * depth, py * depth, depth) for screen pixel (px, py).
@@ -129,19 +136,22 @@ void *shine_points_send(const ShineStreamRun *runs, void *sq, const ShinePointsP
 // full projection matrices doubles the depth, so double near_z too.
 // A tick sums two half projections and uses the lens's original near_z.
 void *shine_stream_send_near(const ShineStreamRun *runs, void *sq, const void *shades,
-                             float near_z);
+                             float near_z)
+    SHINE_TAKES_FLOATS(shine_stream_send_near);
 
 // If shine_points_project found any points too near, call this before
 // changing XMTRX. Pass the same points, stride, count, places and near_z.
 // It writes undivided coordinates and a negative depth difference into
 // those points' places for clipping.
 void shine_points_project_near(const float *points, size_t stride, size_t count,
-                               ShinePointsPlace *places, float near_z);
+                               ShinePointsPlace *places, float near_z)
+    SHINE_TAKES_FLOATS(shine_points_project_near);
 
 // Use this for that mesh and every later mesh that may reference a point
 // too near. Each nonempty list starts with a header. Supply whole strips
 // with the same packet bound as shine_stream_send_near.
 void *shine_points_send_near(const ShineStreamRun *runs, void *sq, const ShinePointsPlace *places,
-                             float near_z);
+                             float near_z)
+    SHINE_TAKES_FLOATS(shine_points_send_near);
 
 #endif

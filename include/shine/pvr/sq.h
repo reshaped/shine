@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <shine/floats.h>
 #include <shine/pvr/packet.h>
 #ifdef __sh__
 #include <sh4zam/shz_cdefs.h>
@@ -25,6 +26,7 @@ extern "C" {
 #define SHINE_SQ_APERTURE        0xe0000000u
 #define SHINE_SQ_MASK            0x03ffffe0u
 #define SHINE_SQ_TA_BASE         0x10000000u
+#define SHINE_SQ_TA_FIFO_BYTES   0x00800000u
 #define SHINE_SQ_TA_WINDOW_MASK  0x0000ffe0u
 // Direct bursts start in the first 64 KiB. Even the last start leaves
 // this many bytes before the end of the 8 MiB TA window.
@@ -98,8 +100,11 @@ SHINE_SQ_INLINE void shine_sq_set_binding(ShineSqBinding binding)
 #ifdef __sh__
     volatile uint32_t *qacr0 = (volatile uint32_t *)SHINE_SQ_QACR0_ADDR;
     volatile uint32_t *qacr1 = (volatile uint32_t *)SHINE_SQ_QACR1_ADDR;
+    // Drain in-flight bursts even when QACR0/QACR1 are unchanged, because
+    // TA polygon input and texture VRAM share Area 4 and returning the queues
+    // hands off to MMIO, DMA or another writer.
+    shine_sq_wait();
     if (*qacr0 != binding.area0 || *qacr1 != binding.area1) {
-        shine_sq_wait();
         *qacr0 = binding.area0;
         *qacr1 = binding.area1;
     }
@@ -123,15 +128,23 @@ SHINE_SQ_INLINE uintptr_t shine_sq_ta_cursor(const ShineSqStream *stream)
     return SHINE_SQ_TA_BASE | (addr & SHINE_SQ_TA_CURSOR_MASK);
 }
 
+// True when dest lies in the SH-4 Tile Accelerator's 8 MiB polygon FIFO.
+SHINE_SQ_INLINE bool shine_sq_is_direct_ta(const void *dest)
+{
+    return (uintptr_t)dest - SHINE_SQ_TA_BASE < SHINE_SQ_TA_FIFO_BYTES;
+}
+
 // Point a stream at dest, on a 32-byte boundary. It uses both store queues
 // until the last packet, and a bind to another 64 MiB area breaks it. Unless
 // direct_ta is set, its packets and the address after them must stay within
 // one such area.
 SHINE_SQ_INLINE void shine_sq_bind(ShineSqStream *stream, void *dest, bool direct_ta)
 {
-    stream->direct_ta = direct_ta;
 #ifdef __sh__
     uintptr_t addr = (uintptr_t)dest;
+    if (shine_sq_is_direct_ta(dest))
+        direct_ta = true;
+    stream->direct_ta = direct_ta;
     if (direct_ta || (addr & SHINE_SQ_SEG_MASK) == SHINE_SQ_P2_SEG ||
         (addr & SHINE_SQ_AREA_MASK) == SHINE_SQ_TA_BASE) {
         uint32_t area = direct_ta
@@ -147,6 +160,8 @@ SHINE_SQ_INLINE void shine_sq_bind(ShineSqStream *stream, void *dest, bool direc
         }
         return;
     }
+#else
+    stream->direct_ta = direct_ta;
 #endif
     stream->base = 0;
     stream->sq = (uint32_t *)dest;
@@ -163,6 +178,18 @@ SHINE_SQ_INLINE void *shine_sq_cursor(const ShineSqStream *stream)
         return (void *)(stream->base | ((uintptr_t)stream->sq & SHINE_SQ_MASK));
 #endif
     return (void *)stream->sq;
+}
+
+// Wait for in-flight bursts to a non-TA store-queue target (P2 RAM or VRAM)
+// before reading, patching or launching DMA on the destination buffer.
+SHINE_SQ_INLINE void shine_sq_finish(const ShineSqStream *stream)
+{
+#ifdef __sh__
+    if (stream->base && !stream->direct_ta)
+        shine_sq_wait();
+#else
+    (void)stream;
+#endif
 }
 
 // Start a run of packets and return its first slot. A run to the TA is at most

@@ -216,13 +216,15 @@ SHZ_FORCE_INLINE ShineBoxClass shine_oriented_box_classify(
 }
 
 // Compute an enclosing midpoint and half-extent for finite ordered [lo, hi].
+// Keep the half-scales opaque so -ffast-math cannot factor (lo + hi) * 0.5f.
 SHZ_FORCE_INLINE void shine_axis_enclose(float lo, float hi,
                                          float *mid, float *half)
 {
-    float m = lo * 0.5f + hi * 0.5f;
+    float m = shz_opaquef(lo * 0.5f) + shz_opaquef(hi * 0.5f);
     float r = shz_fmaxf(hi - m, m - lo);
     *mid = m;
-    *half = r + (shz_fabsf(lo) + shz_fabsf(hi)) * 0x1p-23f;
+    *half = r + shz_opaquef(shz_fabsf(lo) * 0x1p-23f) +
+            shz_opaquef(shz_fabsf(hi) * 0x1p-23f);
 }
 
 // Classify finite ordered model-space AABB [low, high] using active XMTRX.

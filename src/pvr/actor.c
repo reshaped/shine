@@ -19,11 +19,17 @@ void shine_emit_actor(ShinePvr *r, const ShineActor *actor,
                       const shz_mat4x4_t *pose, size_t bone_count,
                       const ShineMaterial *override_material)
 {
-    if (!r || !actor || !pose)
+    if (!r)
         return;
+    if (!actor || !pose) {
+        ++r->stats.rejected;
+        return;
+    }
     const ShineMaterial *mat = override_material ? override_material : shine_actor_material(actor);
-    if (!mat || !mat->header[SHINE_HEADER_PCW_WORD])
+    if (!mat || !mat->header[SHINE_HEADER_PCW_WORD] || (unsigned)mat->blend > SHINE_ADD) {
+        ++r->stats.rejected;
         return;
+    }
 
     ShineWorkspace *w = shine_active_workspace();
     ShineBlockResult res = shine_project_actor(

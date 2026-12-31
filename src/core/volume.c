@@ -140,17 +140,26 @@ static inline void triangle(Volume *v, unsigned a, unsigned b, unsigned c)
     v->indices[2] = (uint16_t)c;
 }
 
-// Interpolate from back to front on both faces. Reversing the operands
+// Interpolate in a canonical direction on both faces. Reversing the operands
 // can round a shared cut edge differently and leave a crack.
 static unsigned crossing(Volume *v, unsigned back, unsigned front)
 {
     ShineShadowPoint a = v->points[back], b = v->points[front];
     if (b.inv_z == v->near_z)
         return front;
-    float t = shz_divf(v->near_z - a.inv_z, b.inv_z - a.inv_z);
-    v->points[v->count] = (ShineShadowPoint){
-        shz_fmaf(t, b.x - a.x, a.x), shz_fmaf(t, b.y - a.y, a.y), v->near_z
-    };
+    float back_d = v->near_z - a.inv_z;
+    float front_d = b.inv_z - v->near_z;
+    float x, y;
+    if (back_d > front_d * 0x1p16f) {
+        float t = shz_saturatef(front_d / (b.inv_z - a.inv_z));
+        x = shz_fmaf(t, a.x - b.x, b.x);
+        y = shz_fmaf(t, a.y - b.y, b.y);
+    } else {
+        float t = shz_saturatef(back_d / (b.inv_z - a.inv_z));
+        x = shz_fmaf(t, b.x - a.x, a.x);
+        y = shz_fmaf(t, b.y - a.y, a.y);
+    }
+    v->points[v->count] = (ShineShadowPoint){x, y, v->near_z};
     return v->count++;
 }
 
@@ -283,7 +292,9 @@ bool shine_volume(ShineShadow *out, void *storage, size_t bytes,
     float mag_sq = shz_vec3_magnitude_sqr(to_light);
     if (!out || !caster || !storage || !positions || !view ||
         (((uintptr_t)storage | (uintptr_t)positions | stride) & 3) ||
-        !finite_pos(&view->near_z) || !finite_pos_result(distance) ||
+        !finite_pos(&view->near_z) || !finite_pos(&view->width) ||
+        !finite_pos(&view->height) || !finite_pos(&view->focal_x) ||
+        !finite_pos(&view->focal_y) || !finite_pos_result(distance) ||
         !finite_pos_result(mag_sq))
         return false;
 

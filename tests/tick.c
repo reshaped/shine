@@ -1574,6 +1574,25 @@ static void test_near_plane(void)
     assert(fabs(nearest * screen.near_z - 1) < 0.001);
 }
 
+// Very small grid scale must not underflow limit and produce Inf/NaN in eye_move.
+static void test_tiny_scale_view(void)
+{
+    init();
+    Affine v0 = view_from(0, 0, 0, 0, 0);
+    Affine v1 = view_from(0.1, 0, 0, 0, 0);
+    const float s = 0x1p-44f;
+    shz_mat4x4_t c0 = {.elem2D = {{s, 0, 0, 0}, {0, s, 0, 0}, {0, 0, s, 0}, {0, 0, 5.0f, 1}}};
+    shz_mat4x4_t c1 = {.elem2D = {{s, 0, 0, 0}, {0, s, 0, 0}, {0, 0, s, 0}, {0.1f, 0, 5.0f, 1}}};
+    begin(&v0, false);
+    const ShineTickDraw draw = {.camera = &c0, .key = 42, .runs = &nothing};
+    assert(shine_tick_stream(&tick, &draw, NULL, NULL));
+    begin(&v1, false);
+    ShineStreamView sv = shine_tick_view(&tick, &c1, 42);
+    assert((shine_f32_bits(sv.max_move) & 0x7f800000u) != 0x7f800000u &&
+           (shine_f32_bits(sv.shrink) & 0x7f800000u) != 0x7f800000u &&
+           (shine_f32_bits(sv.eye.w) & 0x7f800000u) != 0x7f800000u);
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < CORNERS; ++i)
@@ -1610,5 +1629,6 @@ int main(void)
     test_repeated_ranges();
     test_longest_list();
     test_packets();
+    test_tiny_scale_view();
     return 0;
 }

@@ -5,9 +5,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sh4zam/shz_scalar.h>
 #include <sh4zam/shz_mem.h>
 #include <sh4zam/shz_xmtrx.h>
+#include <shine/floats.h>
 #include <shine/transfer.h>
 
 // Cached memory seen through P1, where MOVCA.L can claim a line that will be
@@ -72,6 +74,45 @@ static inline void shine_screen_point(const ShineProjection *screen,
     out->inverse_z = inverse_z;
 }
 
+// Match SH-4 fcmp/eq and fcmp/gt on host builds where -ffast-math assumes
+// finite floats (e.g. x86 ucomiss+je treats NaN as == 0, or inverts !(z > n)).
+#ifndef __sh__
+static inline uint32_t shine_project_f32_bits(float v)
+{
+    uint32_t bits;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(&bits, &v, sizeof(bits));
+    __asm__("" : "+r"(bits));
+#else
+    memcpy(&bits, &v, sizeof(bits));
+#endif
+    return bits;
+}
+
+static inline bool shine_project_is_zero(float z)
+{
+    return (shine_project_f32_bits(z) & 0x7fffffffu) == 0u;
+}
+
+static inline bool shine_project_not_gt(float z, float near_z)
+{
+    if ((shine_project_f32_bits(z) & 0x7fffffffu) > 0x7f800000u ||
+        (shine_project_f32_bits(near_z) & 0x7fffffffu) > 0x7f800000u)
+        return true;
+    return !(z > near_z);
+}
+#else
+static inline bool shine_project_is_zero(float z)
+{
+    return z == 0.0f;
+}
+
+static inline bool shine_project_not_gt(float z, float near_z)
+{
+    return !(z > near_z);
+}
+#endif
+
 // Project one point, dividing by at least min_z > 0. output is x, y, 1/divisor
 // and the true view Z. Adds one to *clipped if that Z is min_z or less.
 SHZ_FORCE_INLINE void shine_volume_point(const ShineProjection *screen,
@@ -79,7 +120,7 @@ SHZ_FORCE_INLINE void shine_volume_point(const ShineProjection *screen,
 {
     shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(vertices));
     float divisor;
-    if (SHZ_LIKELY(p.z > min_z)) {
+    if (SHZ_LIKELY(!shine_project_not_gt(p.z, min_z))) {
         divisor = p.z;
     } else {
         divisor = min_z;
@@ -121,7 +162,7 @@ static inline unsigned shine_project_volume(const ShineProjection *screen,
             SHZ_PREFETCH(vertices + SHINE_VOLUME_PREFETCH_PTS * SHINE_VOLUME_IN_FLOATS);
         shz_vec3_t p0 = shz_xmtrx_transform_point3(shine_load3(vertices));
         float d0 = p0.z;
-        if (SHZ_UNLIKELY(!(d0 > min_z))) {
+        if (SHZ_UNLIKELY(shine_project_not_gt(d0, min_z))) {
             d0 = min_z;
             ++clipped;
         }
@@ -131,7 +172,7 @@ static inline unsigned shine_project_volume(const ShineProjection *screen,
         shz_vec3_t p1 = shz_xmtrx_transform_point3(
             shine_load3(vertices + SHINE_VOLUME_IN_FLOATS));
         float d1 = p1.z;
-        if (SHZ_UNLIKELY(!(d1 > min_z))) {
+        if (SHZ_UNLIKELY(shine_project_not_gt(d1, min_z))) {
             d1 = min_z;
             ++clipped;
         }
@@ -267,8 +308,8 @@ static inline unsigned shine_project_unlit(const ShineProjection *screen,
 #else
     for (; count; --count, vertices += 3, output += 4) {
         shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(vertices));
-        float inv = p.z != 0.0f ? 1.0f / p.z : zero_inverse;
-        clipped += !(p.z > 1.0f);
+        float inv = !shine_project_is_zero(p.z) ? 1.0f / p.z : zero_inverse;
+        clipped += shine_project_not_gt(p.z, 1.0f);
         float x = shz_fmaf(inv, shz_opaquef(p.x * screen->scale_x), screen->cx);
         float y = shz_fmaf(inv, shz_opaquef(p.y * screen->scale_y), screen->cy);
         shine_store4(output, x, y, inv, 1.0f);
@@ -427,7 +468,7 @@ static inline unsigned shine_project_cel(const ShineProjection *screen,
         output->x = p.x;
         output->y = p.y;
         output->z = p.z;
-        clipped += !(p.z > 1.0f);
+        clipped += shine_project_not_gt(p.z, 1.0f);
     }
 #endif
     return clipped;
@@ -530,7 +571,7 @@ static inline unsigned shine_project_gloss(const ShineProjection *screen,
     for (; count; --count, vertices += SHINE_LIT_IN_FLOATS, ++output) {
         shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(vertices));
         shz_vec3_t n = shz_xmtrx_transform_vec3(shine_load3(vertices + 3));
-        float inv = p.z == 0.0f ? zero_inverse : 1.0f / p.z;
+        float inv = shine_project_is_zero(p.z) ? zero_inverse : 1.0f / p.z;
         output->z = p.z;
         output->x = shz_fmaf(inv, shz_opaquef(p.x * screen->scale_x), screen->cx);
         output->y = shz_fmaf(inv, shz_opaquef(p.y * screen->scale_y), screen->cy);
@@ -544,7 +585,7 @@ static inline unsigned shine_project_gloss(const ShineProjection *screen,
         output->spec = spec * intensity;
         output->nx = n.x;
         output->ny = n.y;
-        clipped += !(p.z > 1.0f);
+        clipped += shine_project_not_gt(p.z, 1.0f);
     }
 #endif
     return clipped;
@@ -579,12 +620,12 @@ static inline int shine_project_lit(const ShineProjection *screen,
         if (count > SHINE_LIT_PREFETCH_PTS)
             SHZ_PREFETCH(vertices + SHINE_LIT_PREFETCH_PTS * SHINE_LIT_IN_FLOATS);
         shz_vec3_t p = shz_xmtrx_transform_point3(shine_load3(vertices));
-        if (p.z == 0)
+        if (shine_project_is_zero(p.z))
             return -1;
         float inv = 1.0f / p.z;
         if (shine_project_p1_aligned(output) && count > 1)
             shz_dcache_alloc_line(output);
-        clipped += p.z <= near_z;
+        clipped += shine_project_not_gt(p.z, near_z);
         float intensity = shine_diffuse(light, vertices + SHINE_VOLUME_IN_FLOATS);
         float x = shz_fmaf(inv, shz_opaquef(p.x * view.scale_x), view.cx);
         float y = shz_fmaf(inv, shz_opaquef(p.y * view.scale_y), view.cy);
