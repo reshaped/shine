@@ -67,7 +67,7 @@ endif()
 
 shine_layer(shine_pvr src/pvr/actor.c src/pvr/draw.c src/pvr/frame.c
     src/pvr/hw_dc.c src/pvr/material.c src/pvr/points.c src/pvr/points.S
-    src/pvr/pvr.c src/pvr/shadow.c
+    src/pvr/pvr.c src/pvr/shadow.c src/pvr/splat.c
     src/pvr/sprites.c src/pvr/stage.c src/pvr/stream.c src/pvr/stream.S
     src/pvr/stream_clip.c src/pvr/tick.c src/pvr/world.c)
 add_library(shine::pvr ALIAS shine_pvr)

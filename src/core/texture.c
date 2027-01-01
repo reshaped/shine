@@ -45,8 +45,8 @@ size_t shine_image_format_size(ShineTextureFormat format, unsigned width,
         if (width != height)
             return 0;
 
-        // CLX2 pads before the 1x1 mip so the 8x8 level lands on 16 or 32 bytes.
-        if (vq || format == SHINE_PAL4)
+        // CLX2 pads before the 1x1 mip so 8x8 starts at byte 0x806 (VQ, 0x06 past the codebook), 0x20 (PAL4/PAL8), or 0x30 (16-bit).
+        if (format == SHINE_PAL4)
             texels += PVR_MIP_PAD_2_4BIT;
         else if (format == SHINE_PAL8)
             texels += PVR_MIP_PAD_PAL8;

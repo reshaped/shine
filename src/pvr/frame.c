@@ -13,7 +13,9 @@ typedef enum {
     DRAW_SPRITE,
     DRAW_SPRITES,
     DRAW_PARTICLES,
+    DRAW_SPLATS,
     DRAW_SHADOW,
+    DRAW_EXCLUSION_SHADOW,
     DRAW_PASS
 } DrawKind;
 
@@ -43,6 +45,7 @@ typedef struct {
         } sprite;
         const ShineSprites *sprites;
         const ShineParticles *particles;
+        const ShineSplatBatch *splats;
         const ShineShadow *shadow;
         struct {
             ShinePass submit;
@@ -132,8 +135,17 @@ static void submit(const Draw *draw, ShineList list)
     case DRAW_PARTICLES:
         shine_emit_particles(pvr, draw->particles);
         break;
+    case DRAW_SPLATS:
+        shine_emit_splats(pvr, draw->splats);
+        break;
     case DRAW_SHADOW:
-        shine_emit_shadow(pvr, draw->shadow);
+        if (list == SHINE_TRANS_SHADOWS)
+            shine_emit_trans_shadow(pvr, draw->shadow);
+        else
+            shine_emit_shadow(pvr, draw->shadow);
+        break;
+    case DRAW_EXCLUSION_SHADOW:
+        shine_emit_exclusion_shadow(pvr, draw->shadow);
         break;
     case DRAW_PASS: {
         Phase phase = frame.phase;
@@ -201,7 +213,8 @@ static bool schedule(Draw *draw)
 
 static bool valid(const ShineMaterial *material)
 {
-    return material && material->header[0] && (unsigned)material->blend <= SHINE_ADD;
+    return material && material->header[0] &&
+           (unsigned)material->blend <= SHINE_PUNCH_MULTIPLY;
 }
 
 static unsigned map_world_lists(unsigned wlists)
@@ -351,6 +364,21 @@ bool shine_draw_particles(const ShineParticles *batch)
     return schedule(&draw);
 }
 
+bool shine_draw_splats(const ShineSplatBatch *batch)
+{
+    if (frame.phase != DRAWING || !batch || !valid(batch->material) ||
+        (!batch->items && batch->count) ||
+        (!batch->disable_presort && batch->count &&
+         (!batch->scratch || !batch->scratch_capacity)))
+        return reject();
+    if (!batch->count)
+        return true;
+    Draw draw = {.kind = DRAW_SPLATS,
+                 .lists = bit(list_for(batch->material->blend)),
+                 .splats = batch};
+    return schedule(&draw);
+}
+
 bool shine_draw_shadow(const ShineShadow *shadow)
 {
     if (frame.phase != DRAWING || !shadow ||
@@ -364,9 +392,35 @@ bool shine_draw_shadow(const ShineShadow *shadow)
     return schedule(&draw);
 }
 
+bool shine_draw_exclusion_shadow(const ShineShadow *shadow)
+{
+    if (frame.phase != DRAWING || !shadow ||
+        ((!shadow->points || !shadow->indices) && shadow->triangle_count) ||
+        shadow->triangle_count > SHINE_SHADOW_MAX_FACES)
+        return reject();
+    if (!shadow->triangle_count)
+        return true;
+    Draw draw = {.kind = DRAW_EXCLUSION_SHADOW, .lists = bit(SHINE_SHADOWS),
+                 .shadow = shadow};
+    return schedule(&draw);
+}
+
+bool shine_draw_trans_shadow(const ShineShadow *shadow)
+{
+    if (frame.phase != DRAWING || !shadow ||
+        ((!shadow->points || !shadow->indices) && shadow->triangle_count) ||
+        shadow->triangle_count > SHINE_SHADOW_MAX_FACES)
+        return reject();
+    if (!shadow->triangle_count)
+        return true;
+    Draw draw = {.kind = DRAW_SHADOW, .lists = bit(SHINE_TRANS_SHADOWS),
+                 .shadow = shadow};
+    return schedule(&draw);
+}
+
 bool shine_draw_pass(ShineList list, ShinePass pass, const void *data)
 {
-    if (frame.phase != DRAWING || !pass || (unsigned)list > SHINE_BLENDED)
+    if (frame.phase != DRAWING || !pass || (unsigned)list > SHINE_TRANS_SHADOWS)
         return reject();
     Draw draw = {.kind = DRAW_PASS, .lists = bit(list), .pass = {pass, data}};
     return schedule(&draw);
@@ -379,7 +433,7 @@ bool shine_end(void)
 
     frame.phase = BUSY;
     bool ok = frame.output.close();
-    for (unsigned list = SHINE_SHADOWS; ok && list <= SHINE_BLENDED; ++list) {
+    for (unsigned list = SHINE_SHADOWS; ok && list <= SHINE_TRANS_SHADOWS; ++list) {
         if (!(frame.pending & bit((ShineList)list)))
             continue;
         if (!frame.output.open((ShineList)list)) {

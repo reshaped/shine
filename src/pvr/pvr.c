@@ -37,7 +37,7 @@ bool shine_model_init(ShineModel *out, const ShineMesh *mesh,
         if (mesh->blocks[i].material >= mesh->material_count)
             return false;
         const ShineMaterial *m = materials + mesh->blocks[i].material;
-        if (!m->header[0] || (unsigned)m->blend > SHINE_ADD)
+        if (!m->header[0] || (unsigned)m->blend > SHINE_PUNCH_MULTIPLY)
             return false;
         ShineList list = list_for(m->blend);
         if (!model.span[list].end)

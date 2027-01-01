@@ -63,6 +63,7 @@
 #define PVR_SYNC_STATUS      0x10cu
 #define PVR_FB_BURST_CTRL    0x110u
 #define PVR_Y_COEFF          0x118u
+#define PVR_PT_ALPHA_REF     0x11cu
 #define PVR_TA_OL_BASE       0x124u
 #define PVR_TA_ISP_BASE      0x128u
 #define PVR_TA_OL_LIMIT      0x12cu
@@ -152,6 +153,7 @@
 
 #define REGION_LAST_ENTRY    0x80000000u
 #define REGION_KEEP_Z        0x40000000u
+#define REGION_PRESORT       0x20000000u
 #define REGION_NO_FLUSH      0x10000000u
 #define REGION_LIST_EMPTY    0x80000000u
 
@@ -239,6 +241,8 @@ typedef struct {
     uint32_t bg_tag;
     uint32_t applied_tm_rows[TM_MASK_ROWS];
     uint32_t pending_tm_rows[TM_MASK_ROWS];
+    uint32_t applied_presort_rows[TM_MASK_ROWS];
+    uint32_t pending_presort_rows[TM_MASK_ROWS];
 } TaBank;
 
 typedef struct {
@@ -939,6 +943,8 @@ static struct {
     uint32_t tm_shared_bytes;
     bool scene_tm_mask_set;
     uint32_t scene_tm_rows[TM_MASK_ROWS];
+    bool scene_presort_set;
+    uint32_t scene_presort_rows[TM_MASK_ROWS];
 
     BgPlane bg;
 
@@ -1193,46 +1199,168 @@ static void write_region_array(uint32_t bank_idx)
     }
 }
 
+static inline uint32_t tile_row_mask(uint32_t tx)
+{
+    return tx >= 32u ? 0xffffffffu : (tx ? ((1u << tx) - 1u) : 0u);
+}
+
+// Render-to-texture runs at SCALER_UNITY (row-major), while the TA binned each
+// tile's object pointers into its full-grid y * tiles_x + x slot.
+static void write_sub_region_array(uint32_t bank_idx, uint32_t sub_tx,
+                                   uint32_t sub_ty)
+{
+    const TaBank *bank = &g_hw.ta_bank[bank_idx];
+    uint32_t full_tx = g_hw.tiles_x;
+    uint32_t full_tiles = full_tx * g_hw.tiles_y;
+    uint32_t sub_tiles = sub_tx * sub_ty;
+    if (!full_tiles || !sub_tiles)
+        return;
+
+    const uint32_t stride = 16u * 4u;
+    uint32_t op_start = bank->ol_base;
+    uint32_t om_start = op_start + stride * full_tiles;
+    uint32_t tp_start = om_start + stride * full_tiles;
+    uint32_t tm_start = tp_start + stride * full_tiles;
+    uint32_t pt_start = tm_start + stride * full_tiles;
+
+    uint32_t dst = bank->region_base;
+    if (g_hw.capabilities & CAP_DUMMY_REGION) {
+        volatile uint32_t *out = vram32_ptr(dst);
+        out[0] = REGION_NO_FLUSH;
+        out[1] = REGION_LIST_EMPTY;
+        out[2] = REGION_LIST_EMPTY;
+        out[3] = REGION_LIST_EMPTY;
+        out[4] = REGION_LIST_EMPTY;
+        out[5] = REGION_LIST_EMPTY;
+        dst += sizeof(RegionEntry);
+    }
+
+    bool two_entries = (g_hw.capabilities & CAP_TWO_ENTRIES) != 0u;
+    uint32_t any_presort = 0u;
+    for (uint32_t i = 0; i < sub_tiles; ++i) {
+        uint32_t x = i % sub_tx;
+        uint32_t y = i / sub_tx;
+        uint32_t tile = y * full_tx + x;
+        bool has_tm = !(y < TM_MASK_ROWS && x < 32u) ||
+                      (bank->pending_tm_rows[y] & (1u << x)) != 0u;
+        uint32_t presort =
+            (y < TM_MASK_ROWS && x < 32u &&
+             (bank->pending_presort_rows[y] & (1u << x)))
+                ? REGION_PRESORT
+                : 0u;
+        any_presort |= presort;
+
+        RegionEntry e;
+        e.control = ((i + 1u == sub_tiles) ? REGION_LAST_ENTRY : 0u) |
+                    presort | ((y & 63u) << 8) | ((x & 63u) << 2);
+        e.opaque = op_start + stride * tile;
+        e.opaque_mod = om_start + stride * tile;
+        e.trans = tp_start + stride * tile;
+        e.trans_mod = has_tm ? (tm_start + stride * tile) : REGION_LIST_EMPTY;
+        e.punch = pt_start + stride * tile;
+
+        volatile uint32_t *out = vram32_ptr(dst);
+        if (two_entries) {
+            out[0] = (e.control & ~(REGION_LAST_ENTRY | REGION_KEEP_Z)) |
+                     REGION_NO_FLUSH;
+            out[1] = e.opaque;
+            out[2] = e.opaque_mod;
+            out[3] = e.trans;
+            out[4] = e.trans_mod;
+            out[5] = e.punch;
+            out[6] = (e.control | REGION_KEEP_Z) & ~REGION_NO_FLUSH;
+            out[7] = REGION_LIST_EMPTY;
+            out[8] = REGION_LIST_EMPTY;
+            out[9] = REGION_LIST_EMPTY;
+            out[10] = REGION_LIST_EMPTY;
+            out[11] = REGION_LIST_EMPTY;
+            dst += sizeof(RegionEntry) * 2u;
+        } else {
+            out[0] = e.control;
+            out[1] = e.opaque;
+            out[2] = e.opaque_mod;
+            out[3] = e.trans;
+            out[4] = e.trans_mod;
+            out[5] = e.punch;
+            dst += sizeof(RegionEntry);
+        }
+    }
+    if (g_hw.core_rev == 5u)
+        pvr_write(PVR_FEED_CONFIG, any_presort ? 1u : 0u);
+}
+
 // Each TA bank retains its own previous mask. Patch changed tiles just
 // before rendering, using the same traversal and entry spacing as the builder.
 // In a two-entry region only the first entry contains list pointers.
 static void sync_bank_region_array(uint32_t bank_idx)
 {
     TaBank *bank = &g_hw.ta_bank[bank_idx];
-    if (g_hw.tiles_x != 20u || g_hw.tiles_y != TM_MASK_ROWS ||
-        g_hw.cfg.anti_alias)
+    uint32_t tx = g_hw.tiles_x;
+    uint32_t ty = g_hw.tiles_y;
+    if (!tx || tx > 32u || !ty || ty > TM_MASK_ROWS || g_hw.cfg.anti_alias)
         return;
 
+    const uint32_t row_all = tile_row_mask(tx);
     const uint32_t stride = 16u * 4u;
-    const uint32_t tiles = 20u * TM_MASK_ROWS;
+    const uint32_t tiles = tx * ty;
     const bool by_cols = regions_by_column();
     const uint32_t tm_start = bank->ol_base + 3u * stride * tiles;
     const uint32_t entry_bytes =
         ((g_hw.capabilities & CAP_TWO_ENTRIES) ? 2u : 1u) *
         (uint32_t)sizeof(RegionEntry);
-    const uint32_t step_x = by_cols ? TM_MASK_ROWS * entry_bytes : entry_bytes;
-    const uint32_t step_y = by_cols ? entry_bytes : 20u * entry_bytes;
+    const uint32_t step_x = by_cols ? ty * entry_bytes : entry_bytes;
+    const uint32_t step_y = by_cols ? entry_bytes : tx * entry_bytes;
     const uint32_t base_dst =
         bank->region_base +
         ((g_hw.capabilities & CAP_DUMMY_REGION) ? (uint32_t)sizeof(RegionEntry)
                                                 : 0u);
 
-    for (uint32_t y = 0; y < TM_MASK_ROWS; ++y) {
-        uint32_t want = bank->pending_tm_rows[y] & TM_MASK_ROW_ALL;
-        uint32_t diff = want ^ bank->applied_tm_rows[y];
-        if (!diff)
-            continue;
-        bank->applied_tm_rows[y] = want;
-        while (diff) {
-            uint32_t x = (uint32_t)__builtin_ctz(diff);
-            diff &= diff - 1u;
-            uint32_t tile = y * 20u + x;
-            volatile uint32_t *entry =
-                vram32_ptr(base_dst + y * step_y + x * step_x);
-            entry[4] = (want & (1u << x)) ? (tm_start + stride * tile)
-                                          : REGION_LIST_EMPTY;
+    uint32_t any_presort = 0u;
+    for (uint32_t y = 0; y < ty; ++y) {
+        uint32_t want_tm = bank->pending_tm_rows[y] & row_all;
+        uint32_t diff_tm = want_tm ^ bank->applied_tm_rows[y];
+        if (diff_tm) {
+            bank->applied_tm_rows[y] = want_tm;
+            while (diff_tm) {
+                uint32_t x = (uint32_t)__builtin_ctz(diff_tm);
+                diff_tm &= diff_tm - 1u;
+                uint32_t tile = y * tx + x;
+                volatile uint32_t *entry =
+                    vram32_ptr(base_dst + y * step_y + x * step_x);
+                entry[4] = (want_tm & (1u << x)) ? (tm_start + stride * tile)
+                                                 : REGION_LIST_EMPTY;
+            }
+        }
+
+        uint32_t want_ps = bank->pending_presort_rows[y] & row_all;
+        any_presort |= want_ps;
+        uint32_t diff_ps = want_ps ^ bank->applied_presort_rows[y];
+        if (diff_ps) {
+            bank->applied_presort_rows[y] = want_ps;
+            while (diff_ps) {
+                uint32_t x = (uint32_t)__builtin_ctz(diff_ps);
+                diff_ps &= diff_ps - 1u;
+                volatile uint32_t *entry =
+                    vram32_ptr(base_dst + y * step_y + x * step_x);
+                uint32_t ctl = entry[0];
+                if (want_ps & (1u << x))
+                    ctl |= REGION_PRESORT;
+                else
+                    ctl &= ~REGION_PRESORT;
+                entry[0] = ctl;
+                if (g_hw.capabilities & CAP_TWO_ENTRIES) {
+                    uint32_t ctl2 = entry[6];
+                    if (want_ps & (1u << x))
+                        ctl2 |= REGION_PRESORT;
+                    else
+                        ctl2 &= ~REGION_PRESORT;
+                    entry[6] = ctl2;
+                }
+            }
         }
     }
+    if (g_hw.core_rev == 5u)
+        pvr_write(PVR_FEED_CONFIG, any_presort ? 1u : 0u);
 }
 
 static void arm_ta_bank(uint32_t bank_idx)
@@ -1293,6 +1421,7 @@ static void reset_list_cursors(void)
     g_hw.tm_span_count = 0u;
     g_hw.tm_shared_bytes = 0u;
     g_hw.scene_tm_mask_set = false;
+    g_hw.scene_presort_set = false;
 }
 
 static inline bool submission_owns_buffers(void)
@@ -1648,13 +1777,15 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
     if ((unsigned)cfg->video > SHINE_HW_VIDEO_PAL ||
         (unsigned)cfg->cable > SHINE_HW_CABLE_COMPOSITE)
         return false;
-    if (cfg->width && cfg->width != 320u && cfg->width != 640u && cfg->width != 832u)
+    if (cfg->width && cfg->width != 320u && cfg->width != 640u &&
+        cfg->width != 704u && cfg->width != 832u)
         return false;
     uint32_t width = cfg->width ? cfg->width : 640u;
     uint32_t height = cfg->height ? cfg->height : 480u;
     if (height < 32u || height > 576u)
         return false;
-    if (width == 832u && (cfg->video != SHINE_HW_VIDEO_VGA || height != 480u))
+    if ((width == 704u || width == 832u) &&
+        (cfg->video != SHINE_HW_VIDEO_VGA || height != 480u))
         return false;
     if (cfg->extended_blanking && width != 832u)
         return false;
@@ -1759,7 +1890,13 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
         origin_x = 168u;
         origin_y1 = 40u;
         origin_y2 = 40u;
-        if (width == 832u) {
+        if (width == 704u) {
+            // 640x480 VGA signal with 32 extra columns on each side, keeping
+            // 73 pixel clocks of black back-porch for VGA DC restoration.
+            origin_x = 136u;
+            hblank_end = 136u;
+            hblank_start = 840u;
+        } else if (width == 832u) {
             hsync_w = 13u;
             broad_w = 843u;
             eq_w = 3u;
@@ -1913,9 +2050,12 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
         bank->next_opb_init = bank->ol_base;
         bank->isp_base = bank->start;
         bank->isp_limit = bank->ol_limit - ISP_SPARE_BYTES;
+        uint32_t row_all = tile_row_mask(g_hw.tiles_x);
         for (unsigned y = 0; y < TM_MASK_ROWS; ++y) {
-            bank->applied_tm_rows[y] = TM_MASK_ROW_ALL;
-            bank->pending_tm_rows[y] = TM_MASK_ROW_ALL;
+            bank->applied_tm_rows[y] = row_all;
+            bank->pending_tm_rows[y] = row_all;
+            bank->applied_presort_rows[y] = 0u;
+            bank->pending_presort_rows[y] = 0u;
         }
     }
 
@@ -2059,6 +2199,7 @@ bool shine_hw_init(const ShineHwConfig *cfg)
         pvr_write(PVR_FEED_CONFIG, 0x00800408u);
     pvr_write(PVR_SHADOW_SCALE, 0u);
     pvr_write(PVR_CULL_VALUE, float_bits(0.01f));
+    pvr_write(PVR_PT_ALPHA_REF, 0x80u);
     pvr_write(PVR_PALETTE_FMT, SHINE_HW_PAL_ARGB1555);
     pvr_write(PVR_PERP_VALUE, 0u);
     pvr_write(PVR_SPAN_SORT, span_sort);
@@ -2566,9 +2707,30 @@ void shine_hw_set_trans_mod_tiles(const uint32_t tile_rows[15])
         g_hw.scene_tm_mask_set = false;
         return;
     }
-    for (unsigned y = 0; y < TM_MASK_ROWS; ++y)
-        g_hw.scene_tm_rows[y] = tile_rows[y] & TM_MASK_ROW_ALL;
+    uint32_t row_all = tile_row_mask(g_hw.tiles_x);
+    uint32_t rows = g_hw.tiles_y <= TM_MASK_ROWS ? g_hw.tiles_y : TM_MASK_ROWS;
+    for (unsigned y = 0; y < rows; ++y)
+        g_hw.scene_tm_rows[y] = tile_rows[y] & row_all;
+    for (unsigned y = rows; y < TM_MASK_ROWS; ++y)
+        g_hw.scene_tm_rows[y] = 0u;
     g_hw.scene_tm_mask_set = true;
+}
+
+void shine_hw_set_presort_tiles(const uint32_t tile_rows[15])
+{
+    if (!g_hw.initialized || submission_owns_buffers())
+        return;
+    if (!tile_rows) {
+        g_hw.scene_presort_set = false;
+        return;
+    }
+    uint32_t row_all = tile_row_mask(g_hw.tiles_x);
+    uint32_t rows = g_hw.tiles_y <= TM_MASK_ROWS ? g_hw.tiles_y : TM_MASK_ROWS;
+    for (unsigned y = 0; y < rows; ++y)
+        g_hw.scene_presort_rows[y] = tile_rows[y] & row_all;
+    for (unsigned y = rows; y < TM_MASK_ROWS; ++y)
+        g_hw.scene_presort_rows[y] = 0u;
+    g_hw.scene_presort_set = true;
 }
 
 void shine_hw_reject_scene(void)
@@ -2603,10 +2765,11 @@ static bool open_direct_list(ShineList list)
         [SHINE_SHADOWS] = SHINE_HW_LIST_OPAQUE_MOD,
         [SHINE_PUNCH] = SHINE_HW_LIST_PUNCH_POLY,
         [SHINE_BLENDED] = SHINE_HW_LIST_TRANS_POLY,
+        [SHINE_TRANS_SHADOWS] = SHINE_HW_LIST_TRANS_MOD,
     };
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
         !g_hw.scene_open || g_hw.scene_submitted || g_hw.direct_list_open ||
-        !dma2_available() || (unsigned)list > SHINE_BLENDED)
+        !dma2_available() || (unsigned)list > SHINE_TRANS_SHADOWS)
         return false;
     if (list == SHINE_SOLID) {
         if (g_hw.opaque_closed || g_hw.list_used_mask || g_hw.direct_frame)
@@ -2735,26 +2898,43 @@ static void submit_current_lists(void)
     // A partial mask saves work during rendering but leaves the geometry
     // stream intact. Only an empty mask lets us omit the entire DMA payload.
     TaBank *cur_ta_bank = &g_hw.ta_bank[g_hw.active_ta_bank];
-    bool use_tm_mask = g_hw.scene_tm_mask_set && !g_hw.texture_render &&
-                       g_hw.eff_width == 640u && g_hw.eff_height == 480u &&
-                       !g_hw.cfg.anti_alias;
-    uint32_t active_tm_tiles = 20u * TM_MASK_ROWS;
+    bool can_patch_regions = !g_hw.cfg.anti_alias && g_hw.tiles_x > 0u &&
+                             g_hw.tiles_x <= 32u && g_hw.tiles_y > 0u &&
+                             g_hw.tiles_y <= TM_MASK_ROWS;
+    uint32_t row_all = tile_row_mask(g_hw.tiles_x);
+    uint32_t total_tiles = g_hw.tiles_x * g_hw.tiles_y;
+    bool use_tm_mask =
+        g_hw.scene_tm_mask_set && !g_hw.texture_render && can_patch_regions;
+    uint32_t active_tm_tiles = total_tiles;
     if (use_tm_mask) {
         active_tm_tiles = 0u;
-        for (unsigned y = 0; y < TM_MASK_ROWS; ++y) {
-            uint32_t row = g_hw.scene_tm_rows[y] & TM_MASK_ROW_ALL;
+        for (unsigned y = 0; y < g_hw.tiles_y; ++y) {
+            uint32_t row = g_hw.scene_tm_rows[y] & row_all;
             cur_ta_bank->pending_tm_rows[y] = row;
             active_tm_tiles += (uint32_t)__builtin_popcount(row);
         }
     } else {
         for (unsigned y = 0; y < TM_MASK_ROWS; ++y)
-            cur_ta_bank->pending_tm_rows[y] = TM_MASK_ROW_ALL;
+            cur_ta_bank->pending_tm_rows[y] = row_all;
+    }
+    if (g_hw.scene_presort_set && can_patch_regions) {
+        for (unsigned y = 0; y < g_hw.tiles_y; ++y)
+            cur_ta_bank->pending_presort_rows[y] =
+                g_hw.scene_presort_rows[y] & row_all;
+        for (unsigned y = g_hw.tiles_y; y < TM_MASK_ROWS; ++y)
+            cur_ta_bank->pending_presort_rows[y] = 0u;
+    } else {
+        for (unsigned y = 0; y < TM_MASK_ROWS; ++y)
+            cur_ta_bank->pending_presort_rows[y] = 0u;
     }
     bool skip_all_tm_dma = use_tm_mask && active_tm_tiles == 0u;
     g_hw.stats.skipped_tm_tiles = 0u;
     g_hw.stats.saved_tm_bytes = 0u;
 
     if (g_hw.direct_frame) {
+        if (use_tm_mask &&
+            (g_hw.stats.lists_sent & (1u << SHINE_HW_LIST_TRANS_MOD)))
+            g_hw.stats.skipped_tm_tiles = total_tiles - active_tm_tiles;
         seal_direct_frame();
         return;
     }
@@ -2769,7 +2949,7 @@ static void submit_current_lists(void)
                 g_hw.tm_span_count > 0u && !g_hw.scene_rejected) {
                 if (use_tm_mask)
                     g_hw.stats.skipped_tm_tiles =
-                        20u * TM_MASK_ROWS - active_tm_tiles;
+                        total_tiles - active_tm_tiles;
                 if (skip_all_tm_dma) {
                     g_hw.stats.saved_tm_bytes = g_hw.tm_shared_bytes;
                     g_hw.list_closed_bytes[i] = 0u;
@@ -2812,7 +2992,7 @@ static void submit_current_lists(void)
         if (i == SHINE_HW_LIST_TRANS_MOD) {
             if (use_tm_mask)
                 g_hw.stats.skipped_tm_tiles =
-                    20u * TM_MASK_ROWS - active_tm_tiles;
+                    total_tiles - active_tm_tiles;
             if (skip_all_tm_dma) {
                 g_hw.stats.saved_tm_bytes = bytes;
                 g_hw.list_closed_bytes[i] = 0u;
@@ -3332,10 +3512,22 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
 
     uint32_t clip_w = width - 1u;
     uint32_t clip_h = height - 1u;
-    TaBank *bank = &g_hw.ta_bank[g_hw.active_ta_bank];
+    uint32_t rt_tx = (width + 31u) >> 5;
+    uint32_t rt_ty = (height + 31u) >> 5;
+    if (rt_tx > g_hw.tiles_x)
+        rt_tx = g_hw.tiles_x;
+    if (rt_ty > g_hw.tiles_y)
+        rt_ty = g_hw.tiles_y;
+    bool cut_regions = (rt_tx > 0u && rt_ty > 0u) &&
+                       (rt_tx < g_hw.tiles_x || rt_ty < g_hw.tiles_y);
+    uint8_t rtt_bank_idx = g_hw.active_ta_bank;
+    TaBank *bank = &g_hw.ta_bank[rtt_bank_idx];
 
     uint32_t sr = hw_irq_save();
-    sync_bank_region_array(g_hw.active_ta_bank);
+    if (cut_regions)
+        write_sub_region_array(rtt_bank_idx, rt_tx, rt_ty);
+    else
+        sync_bank_region_array(rtt_bank_idx);
     g_hw.stats.core_busy = 1u;
     if (g_hw.capabilities & CAP_RESET_BEFORE_RENDER) {
         pvr_write(PVR_SOFT_RESET, RESET_RENDERER);
@@ -3379,6 +3571,14 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     }
 
     sr = hw_irq_save();
+    if (cut_regions) {
+        write_region_array(rtt_bank_idx);
+        uint32_t row_all = tile_row_mask(g_hw.tiles_x);
+        for (unsigned y = 0; y < TM_MASK_ROWS; ++y) {
+            bank->applied_tm_rows[y] = row_all;
+            bank->applied_presort_rows[y] = 0u;
+        }
+    }
     g_hw.texture_render = false;
     pvr_write(PVR_FB_WRITE_CTRL, g_hw.fb_write_ctrl);
     pvr_write(PVR_FB_WRITE_STRIDE, g_hw.fb_write_stride);
@@ -3519,6 +3719,11 @@ void shine_hw_set_color_clamp(uint32_t min_argb, uint32_t max_argb)
 void shine_hw_set_cull_value(float area)
 {
     pvr_write(PVR_CULL_VALUE, float_bits(area) & 0x7fffffffu);
+}
+
+void shine_hw_set_alpha_ref(uint8_t alpha_ref)
+{
+    pvr_write(PVR_PT_ALPHA_REF, (uint32_t)alpha_ref);
 }
 
 void shine_hw_set_palette_format(ShineHwPaletteFormat format)

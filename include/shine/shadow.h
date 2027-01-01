@@ -17,7 +17,8 @@ typedef struct {
 
 // One closed volume, back faces included, with three indices to a triangle.
 // Points are in pixels with inv_z > 0, so clip and cap the volume at the near
-// plane first, as shine_volume does.
+// plane first, as shine_volume does. Keep the struct, both arrays and
+// receivers unchanged until shine_end returns.
 typedef struct {
     const ShineShadowPoint *points;
     const uint16_t *indices;
@@ -31,9 +32,18 @@ typedef struct {
 //
 // The frame skips a volume that is off the picture. With receivers, it also
 // skips one whose rectangle of tiles holds none of them. A volume without
-// triangles is accepted and draws nothing. Keep the struct, both arrays and
-// receivers unchanged until shine_end returns.
+// triangles is accepted and draws nothing.
 bool shine_draw_shadow(const ShineShadow *shadow);
+
+// Remove the interior of this volume from opaque modifier coverage accumulated
+// so far in every tile whose object list receives the terminal triangle. Submit
+// the inclusion volume it cuts out before it. An empty receiver mask skips the
+// volume; a nonempty mask need not intersect its bounds.
+bool shine_draw_exclusion_shadow(const ShineShadow *shadow);
+
+// As shine_draw_shadow, for blended surfaces. Pair with
+// shine_hw_set_trans_mod_tiles to skip tiles without translucent receivers.
+bool shine_draw_trans_shadow(const ShineShadow *shadow);
 
 #ifdef __cplusplus
 }

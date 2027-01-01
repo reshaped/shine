@@ -89,7 +89,7 @@ typedef struct {
     ShineHwVideo video;
     ShineHwCable cable;
     ShineHwFbFormat fb_format;
-    uint16_t width;        // 320 or 640, also 832 at 480p
+    uint16_t width;        // 320 or 640, or 704 or 832 on 480-line VGA
     uint16_t height;       // 240 or 480, before pal_ext
     // VGA ignores the next two flags. On TV, 240 lines are progressive if both
     // are false. With either flag, both fields show all 240. At 480 lines or
@@ -196,11 +196,12 @@ ShineHwConfig shine_hw_default_config(void);
 // Take over the display, both TA banks and the texture memory. The driver then
 // owns DMA channel 2 and both store queues during submission. It also owns
 // Holly's level 6 interrupt unless shared_irq is set. Service interrupts with
-// a handler or poll shine_hw_isr from a wait callback. Each wait ends after a
-// set number of vertical blanks, or once blanks stop arriving. Initialization
-// forgets the list buffers and every texture allocated before it. Shutdown
-// detaches hooks and callbacks. Callbacks set while the driver is off last
-// through initialization.
+// a handler; waits that call the wait callback can instead poll shine_hw_isr
+// there, though YUV uploads still require interrupt delivery. Each wait ends
+// after a set number of vertical blanks, or once blanks stop arriving.
+// Initialization forgets the list buffers and every texture allocated before
+// it. Shutdown detaches hooks and callbacks. Callbacks set while the driver is
+// off last through initialization.
 bool shine_hw_init(const ShineHwConfig *cfg);
 
 // Change modes between scenes, or initialize a driver that is off. In a driver
@@ -234,10 +235,13 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
 // order:
 //
 //     shine_hw_begin_scene();
-//     // For each list with packets, write them at its cursor. Then commit the
-//     // address after the last one.
-//     uint32_t *end = write_packets(shine_hw_list_cursor(list));
-//     shine_hw_list_commit(list, end);
+//     // For each list with packets, check its cursor and remaining room
+//     // before writing, then commit the address after the last packet.
+//     uint32_t *dst = shine_hw_list_cursor(list);
+//     if (dst && packet_bytes <= shine_hw_list_room(list, dst))
+//         shine_hw_list_commit(list, write_packets(dst));
+//     else
+//         shine_hw_reject_scene();
 //     shine_hw_end_scene();
 //     shine_hw_flip(NULL, NULL, NULL);
 //
@@ -258,8 +262,9 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
 // the first commit or mark, call shine_hw_begin_scene before writing.
 void shine_hw_begin_scene(void);
 bool shine_hw_scene_open(void);
-// True when the TA input bus is idle and clean for direct texture SQ bursts
-// (call with interrupts masked alongside !shine_hw_scene_open()).
+// Use only with an initialized driver. With interrupts masked, require both
+// !shine_hw_scene_open() and shine_hw_ta_input_ready() before a direct texture
+// burst. Keep interrupts masked through the burst.
 bool shine_hw_ta_input_ready(void);
 
 // Drop the open scene without advancing the flip interval. The driver waits
@@ -300,10 +305,18 @@ void shine_hw_close_opaque(void);
 bool shine_hw_share_trans_mod(const void *om_start, uint32_t bytes);
 uint32_t shine_hw_shared_trans_mod_bytes(void);
 
-// On 640x480 displays without AA, bit x of row y enables translucent
-// modifiers for tile (x, y). The driver copies 15 rows for this scene.
-// NULL enables every tile. An empty mask skips the payload but still closes the list.
+// Up to 480 lines without anti_alias, bit x of row y enables translucent
+// modifiers in tile (x, y) for this display scene. Copies (height + 31) / 32
+// rows. NULL enables every tile. An empty mask skips buffered payloads and
+// still closes the list.
 void shine_hw_set_trans_mod_tiles(const uint32_t tile_rows[15]);
+
+// Up to 480 lines without anti_alias, bit x of row y turns off translucent
+// autosort in tile (x, y) for this scene and blends translucent packets in
+// submission order. Copies (height + 31) / 32 rows. NULL restores autosort in
+// every tile. On CORE5, any selected tile disables autosort for the entire
+// render.
+void shine_hw_set_presort_tiles(const uint32_t tile_rows[15]);
 
 // Drop the open scene when it is submitted, and count a list fault.
 // shine_hw_discard_scene drops it at once.
@@ -329,11 +342,13 @@ void shine_hw_acquire_next_ta(void);
 void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
                    uint32_t *release_out);
 
-// Render the open scene into a 16-bit texture with linear rows.
-// offset_64 is a byte offset aligned to eight bytes. The rectangle must fit the
-// active mode and have at most 480 lines.
-// The row pitch in pixels must cover width and be divisible by four.
-// is_stride selects the programmed stride instead of width.
+// Render the open scene into a linear RGB565, ARGB4444 or ARGB1555 texture.
+// offset_64 is a byte offset aligned to eight bytes, and the span through the
+// last pixel must fit in the texture arena. To sample with an unmodified
+// ShineMaterial, align offset_64 to 32 bytes and render with a pitch equal to
+// the material texture's declared width. The rectangle must fit the active mode
+// and have at most 480 lines. The row pitch in pixels must cover width and be
+// divisible by four. is_stride selects the programmed stride instead of width.
 // On false the target is undefined. The scene is still open if it was never
 // submitted, so check shine_hw_scene_open.
 bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
@@ -371,6 +386,9 @@ void shine_hw_set_shadow_scale(bool enable, uint8_t scale);
 void shine_hw_set_color_clamp(uint32_t min_argb, uint32_t max_argb);
 // Set CORE's triangle area threshold. The sign is ignored. The initial value is 0.01f.
 void shine_hw_set_cull_value(float area) SHINE_TAKES_FLOATS(shine_hw_set_cull_value);
+// Pixels of punch-through polygons with alpha < alpha_ref are discarded.
+// Initialization sets 128.
+void shine_hw_set_alpha_ref(uint8_t alpha_ref);
 // Initialization selects ARGB1555. An invalid format leaves the setting unchanged.
 void shine_hw_set_palette_format(ShineHwPaletteFormat format);
 // The palette holds 1024 colors. Pack four bytes per color in ARGB8888
@@ -499,8 +517,9 @@ uint32_t shine_hw_host_longest_burst(void);
 void shine_hw_host_set_cable(ShineHwCable cable);
 uint32_t shine_hw_host_read_pvr(uint32_t reg_offset);
 uint32_t shine_hw_host_read_vram32(uint32_t offset_32);
-// Drain PVR register writes oldest-first into regs/vals (up to cap).
-// Returns the total writes recorded since the previous call.
+// Copy the first min(total, cap, 512) writes oldest-first into regs and vals,
+// discard the trace, and return total, the number of writes since the previous
+// call or reset.
 uint32_t shine_hw_host_take_writes(uint32_t *regs, uint32_t *vals,
                                    uint32_t cap);
 void shine_hw_host_fire_irq(uint32_t normal_bits, uint32_t error_bits);

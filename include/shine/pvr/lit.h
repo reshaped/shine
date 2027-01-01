@@ -197,9 +197,10 @@ static inline uint32_t *shine_sq_gloss_corner(uint32_t *sq, const ShineGlossPoin
 }
 
 // Send untextured strips of glossy points, past the near plane, under a header
-// without hardware winding culling (SHINE_DOUBLE_SIDED). A negative count
-// reverses the winding, and so does mirror = -1. Back faces are dropped in
-// software, which splits strips. Allow three packets a triangle.
+// without hardware winding culling (SHINE_DOUBLE_SIDED). mirror must be +1 or
+// -1. A negative count reverses the winding, and so does mirror = -1. Back
+// faces are dropped in software, which splits strips. Allow three packets a
+// triangle.
 static inline uint32_t *shine_sq_emit_gloss_strips(uint32_t *sq,
     const ShineGlossPoint *points, const int16_t *src, unsigned strips,
     float ambient, float mirror)
@@ -235,6 +236,101 @@ static inline uint32_t *shine_sq_emit_gloss_strips(uint32_t *sq,
         } while (--n);
         if (active)
             sq = shine_sq_gloss_corner(sq, b, SHINE_PVR_EOL, ambient);
+    }
+    return sq;
+}
+
+static inline uint32_t *shine_sq_env_corner(uint32_t *sq, const ShineGlossPoint *p,
+    uint32_t command, float ambient)
+{
+    float i = ambient + p->inten;
+    float spec = p->spec > 0.0f ? p->spec : 0.0f;
+    float u = 0.5f + 0.5f * p->nx;
+    float v = 0.5f - 0.5f * p->ny;
+    return shine_sq_emit_vtx_intens(sq, command, p->x, p->y, p->ooz, u, v,
+                                    i < ambient ? ambient : i, spec);
+}
+
+// As shine_sq_emit_gloss_strips, mapping nx and ny to reflection UVs and
+// clamping negative spec to 0. Emit after shine_sq_emit_intensity_offset_header
+// with 32-bit UVs and no hardware winding culling (SHINE_DOUBLE_SIDED).
+static inline uint32_t *shine_sq_emit_env_strips(uint32_t *sq,
+    const ShineGlossPoint *points, const int16_t *src, unsigned strips,
+    float ambient, float mirror)
+{
+    while (strips--) {
+        int length = *src++;
+        float winding = length < 0 ? -mirror : mirror;
+        int n = (length < 0 ? -length : length) - 2;
+        if (n <= 0)
+            break;
+        const ShineGlossPoint *a = points + (uint16_t)*src++;
+        const ShineGlossPoint *b = points + (uint16_t)*src++;
+        float dx = a->x - b->x, dy = a->y - b->y;
+        bool active = false;
+        do {
+            const ShineGlossPoint *c = points + (uint16_t)*src++;
+            float ex = b->x - c->x, ey = b->y - c->y;
+            float area = shz_fmaf(-ex, dy, shz_opaquef(dx * ey));
+            if (area * winding < 0.0f) {
+                if (!active)
+                    sq = shine_sq_env_corner(sq, a, SHINE_PVR_VERTEX, ambient);
+                sq = shine_sq_env_corner(sq, b, SHINE_PVR_VERTEX, ambient);
+                active = true;
+            } else if (active) {
+                sq = shine_sq_env_corner(sq, b, SHINE_PVR_EOL, ambient);
+                active = false;
+            }
+            a = b;
+            b = c;
+            dx = ex;
+            dy = ey;
+            winding = -winding;
+        } while (--n);
+        if (active)
+            sq = shine_sq_env_corner(sq, b, SHINE_PVR_EOL, ambient);
+    }
+    return sq;
+}
+
+// As shine_sq_emit_env_strips, reading bytes of unsigned length-prefixed
+// uint8_t index strips. The unsigned length never reverses winding.
+static inline uint32_t *shine_sq_emit_env_u8_strips(uint32_t *sq,
+    const ShineGlossPoint *points, const uint8_t *src, unsigned bytes,
+    float ambient, float mirror)
+{
+    const uint8_t *end = src + bytes;
+    while (src < end) {
+        unsigned len = *src++;
+        if (len < 3 || len > (unsigned)(end - src))
+            break;
+        float winding = mirror;
+        unsigned n = len - 2;
+        const ShineGlossPoint *a = points + *src++;
+        const ShineGlossPoint *b = points + *src++;
+        float dx = a->x - b->x, dy = a->y - b->y;
+        bool active = false;
+        do {
+            const ShineGlossPoint *c = points + *src++;
+            float ex = b->x - c->x, ey = b->y - c->y;
+            float area = shz_fmaf(-ex, dy, shz_opaquef(dx * ey));
+            if (area * winding < 0.0f) {
+                if (!active)
+                    sq = shine_sq_env_corner(sq, a, SHINE_PVR_VERTEX, ambient);
+                sq = shine_sq_env_corner(sq, b, SHINE_PVR_VERTEX, ambient);
+                active = true;
+            } else if (active) {
+                sq = shine_sq_env_corner(sq, b, SHINE_PVR_EOL, ambient);
+                active = false;
+            }
+            a = b;
+            b = c;
+            dx = ex;
+            dy = ey;
+            winding = -winding;
+        } while (--n);
+        if (active)
+            sq = shine_sq_env_corner(sq, b, SHINE_PVR_EOL, ambient);
     }
     return sq;
 }

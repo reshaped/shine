@@ -4,6 +4,7 @@
 #include <shine/actor.h>
 #include <shine/pvr/packet.h>
 #include <shine/shadow.h>
+#include <shine/splat.h>
 #include <shine/sprites.h>
 #include <shine/stage.h>
 #include <shine/writer.h>
@@ -12,7 +13,13 @@
 extern "C" {
 #endif
 
-typedef enum { SHINE_SOLID, SHINE_SHADOWS, SHINE_PUNCH, SHINE_BLENDED } ShineList;
+typedef enum {
+    SHINE_SOLID,
+    SHINE_SHADOWS,
+    SHINE_PUNCH,
+    SHINE_BLENDED,
+    SHINE_TRANS_SHADOWS
+} ShineList;
 
 typedef struct {
     // backfacing is the part of culled that normal cones rejected. A stage
@@ -90,7 +97,10 @@ void shine_emit_stage_cells(ShinePvr *pvr, ShineStage *stage,
 void shine_emit_stage_prepared(ShinePvr *pvr, ShineStage *stage, ShineList list);
 void shine_emit_sprites(ShinePvr *pvr, const ShineSprites *sprites);
 void shine_emit_particles(ShinePvr *pvr, const ShineParticles *particles);
+void shine_emit_splats(ShinePvr *pvr, const ShineSplatBatch *splats);
 void shine_emit_shadow(ShinePvr *pvr, const ShineShadow *shadow);
+void shine_emit_exclusion_shadow(ShinePvr *pvr, const ShineShadow *shadow);
+void shine_emit_trans_shadow(ShinePvr *pvr, const ShineShadow *shadow);
 
 #ifdef __cplusplus
 }

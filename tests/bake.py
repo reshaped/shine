@@ -694,7 +694,7 @@ def textures(root):
     bake(red_png, '-o', auto_pal_sht, '--format', 'pal4')
     assert (root / 'autopal.shp').read_bytes()[:4] == b'SHP1'
 
-    # CLX2 mipmap lead padding places the 8x8 top mip at +0x20 for pal4/pal8 and +0x810 for VQ.
+    # CLX2 mipmap lead padding places the 8x8 top mip at +0x20 for pal4/pal8 and +0x806 for VQ; payloads pad to 32 B.
     stripe_png = root / 'mip_stripe.png'
     stripe = Image.new('RGBA', (8, 8), (0, 255, 0, 255))
     stripe.putpixel((0, 0), (255, 0, 0, 255))
@@ -702,19 +702,24 @@ def textures(root):
     for fmt, extra, top_off, top_len in (
             ('pal8', [], 0x20, 64),
             ('pal4', [], 0x20, 32),
-            ('rgb565', ['--vq'], 0x810, 16)):
+            ('rgb565', ['--vq'], 0x806, 16)):
         out = root / f'mip_{fmt}_{len(extra)}.sht'
         bake(stripe_png, '-o', out, '--format', fmt, '--mipmaps', *extra)
         payload = out.read_bytes()[32:]
-        assert len(payload) == top_off + top_len
+        expected_len = (top_off + top_len + 31) & ~31
+        assert len(payload) == expected_len
         # Top 8x8 mip must fill the entire slice with nonzero/valid data (no trailing zero smear).
         if fmt in ('pal4', 'pal8'):
             # (7,7) is green (index != index of (0,0) red) at the very last byte of the top mip.
             assert payload[top_off + top_len - 1] != payload[top_off]
         else:
-            # In VQ mipmap, 1x1 sits at 0x80a, 2x2 at 0x80b, 4x4 at 0x80c..0x80f, 8x8 at 0x810..0x81f.
-            assert payload[0x80a] == 0
-            assert payload[0x810 + 15] != payload[0x810]
+            # In VQ mipmap, 1x1 sits at 0x800, 2x2 at 0x801, 4x4 at 0x802..0x805, 8x8 at 0x806..0x815.
+            assert payload[0x800] == 0
+            blocks = b''.join(
+                payload[i * 8:(i + 1) * 8]
+                for i in payload[top_off:top_off + top_len]
+            )
+            assert blocks == struct.pack('<64H', 0xF800, *([0x07E0] * 63))
 
     # CLX2 bump azimuth uses 256 periodic steps: -Y (270 deg) must encode R = 192 (0xC0).
     bump_png = root / 'bump_ny.png'

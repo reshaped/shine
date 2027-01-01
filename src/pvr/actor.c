@@ -26,7 +26,7 @@ void shine_emit_actor(ShinePvr *r, const ShineActor *actor,
         return;
     }
     const ShineMaterial *mat = override_material ? override_material : shine_actor_material(actor);
-    if (!mat || !mat->header[SHINE_HEADER_PCW_WORD] || (unsigned)mat->blend > SHINE_ADD) {
+    if (!mat || !mat->header[SHINE_HEADER_PCW_WORD] || (unsigned)mat->blend > SHINE_PUNCH_MULTIPLY) {
         ++r->stats.rejected;
         return;
     }

@@ -16,15 +16,17 @@ typedef struct {
     uint16_t width, height;
     uint8_t levels;       // Mipmap levels, counting the full-size image.
     bool vq;
-    bool target;          // The PowerVR renders to it. Its rows are linear, not twiddled.
+    bool target;          // Linear RGB565, ARGB1555 or ARGB4444 render target; levels == 1 and !vq.
     uint8_t palette_bank; // 0..63 for SHINE_PAL4, 0..3 for SHINE_PAL8.
 } ShineTexture;
 
 typedef enum {
     SHINE_OPAQUE,
-    SHINE_CUTOUT, // Punch-through list. Pixels below the PowerVR's alpha reference are dropped.
-    SHINE_ALPHA,  // Straight alpha.
-    SHINE_ADD     // Add the source color scaled by its alpha.
+    SHINE_CUTOUT,         // Punch-through list. Pixels below the PowerVR's alpha reference are dropped.
+    SHINE_ALPHA,          // Straight alpha.
+    SHINE_ADD,            // Add the source color scaled by its alpha.
+    SHINE_MULTIPLY,       // Multiply destination RGB by source RGB on the translucent list.
+    SHINE_PUNCH_MULTIPLY  // As SHINE_MULTIPLY, on the punch-through list (no autosort) with SHINE_DEPTH_GEQUAL.
 } ShineBlend;
 
 enum {
@@ -35,12 +37,16 @@ enum {
     SHINE_CLAMP_U        = 1u << 4,
     SHINE_CLAMP_V        = 1u << 5,
     SHINE_NO_DEPTH_WRITE = 1u << 6,
-    SHINE_RECEIVE_SHADOW = 1u << 7,  // Darken inside shadow volumes. Not for SHINE_CUTOUT.
+    SHINE_RECEIVE_SHADOW = 1u << 7,  // Darken inside shadow volumes. Not for punch-through blends.
     SHINE_FLIP_U         = 1u << 8,  // Mirror every second repeat of U.
     SHINE_FLIP_V         = 1u << 9,  // Mirror every second repeat of V.
     SHINE_SUPERSAMPLE    = 1u << 10, // Slower, and sharper on slanted surfaces.
     SHINE_OFFSET_COLOR   = 1u << 11, // Add a second color after texturing, for packets of your own.
-    SHINE_FLAT           = 1u << 12  // Color each triangle by its last corner in the strip.
+    SHINE_FLAT           = 1u << 12, // Color each triangle by its last corner in the strip.
+    SHINE_DEPTH_GEQUAL   = 1u << 13, // Pass at equal depth as well as nearer, for layered surfaces.
+    SHINE_DECAL          = 1u << 14, // Blend texture RGB over vertex RGB by texture alpha, keeping vertex alpha.
+    SHINE_SRC_ACCUM      = 1u << 15, // Read source blend input from the secondary tile accumulation buffer.
+    SHINE_DST_ACCUM      = 1u << 16  // Use the secondary tile accumulation buffer as the blend destination.
 };
 
 // Allocate materials on 32-byte boundaries. A header holds the texture's VRAM

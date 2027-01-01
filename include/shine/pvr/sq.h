@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <shine/floats.h>
+#include <shine/pvr/header.h>
 #include <shine/pvr/packet.h>
 #ifdef __sh__
 #include <sh4zam/shz_cdefs.h>
@@ -114,24 +115,30 @@ SHINE_SQ_INLINE void shine_sq_set_binding(ShineSqBinding binding)
 }
 
 // Direct TA bursts start in the first 64 KiB of the FIFO. Keep any higher
-// cursor bits in base while the physical SQ address advances.
+// cursor bits and any P2 segment prefix in base while the physical SQ address
+// advances.
 SHINE_SQ_INLINE void shine_sq_wrap_ta(ShineSqStream *stream, uintptr_t addr)
 {
-    stream->base = SHINE_SQ_TA_BASE |
+    uintptr_t seg = (addr & SHINE_SQ_SEG_MASK) == SHINE_SQ_P2_SEG ? SHINE_SQ_P2_SEG : 0u;
+    stream->base = seg | SHINE_SQ_TA_BASE |
                    (addr & (SHINE_SQ_TA_CURSOR_MASK & ~SHINE_SQ_TA_WINDOW_MASK));
     stream->sq = (uint32_t *)(SHINE_SQ_APERTURE | (addr & SHINE_SQ_TA_WINDOW_MASK));
 }
 
 SHINE_SQ_INLINE uintptr_t shine_sq_ta_cursor(const ShineSqStream *stream)
 {
-    uintptr_t addr = (uintptr_t)stream->sq + stream->base;
-    return SHINE_SQ_TA_BASE | (addr & SHINE_SQ_TA_CURSOR_MASK);
+    uintptr_t seg = stream->base & SHINE_SQ_SEG_MASK;
+    uintptr_t addr = (uintptr_t)stream->sq + (stream->base & ~(uintptr_t)SHINE_SQ_SEG_MASK);
+    return seg | SHINE_SQ_TA_BASE | (addr & SHINE_SQ_TA_CURSOR_MASK);
 }
 
 // True when dest lies in the SH-4 Tile Accelerator's 8 MiB polygon FIFO.
 SHINE_SQ_INLINE bool shine_sq_is_direct_ta(const void *dest)
 {
-    return (uintptr_t)dest - SHINE_SQ_TA_BASE < SHINE_SQ_TA_FIFO_BYTES;
+    uintptr_t addr = (uintptr_t)dest;
+    if ((addr & SHINE_SQ_SEG_MASK) == SHINE_SQ_P2_SEG)
+        addr &= ~(uintptr_t)SHINE_SQ_SEG_MASK;
+    return addr - SHINE_SQ_TA_BASE < SHINE_SQ_TA_FIFO_BYTES;
 }
 
 // Point a stream at dest, on a 32-byte boundary. It uses both store queues
@@ -327,7 +334,9 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_slots(uint32_t *sq, const uint32_t *word
 #endif
 }
 
-// An intensity header with its face color as floats, and no offset color.
+// A one-slot intensity header with its face color as floats. Set pcw bits 5..4
+// to 10 binary and disable offset color in both pcw and isp. The four control
+// words are sent unchanged.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_intensity_header(uint32_t *sq,
     uint32_t pcw, uint32_t isp, uint32_t tsp, uint32_t tcw,
     float a, float r, float g, float b)
@@ -354,6 +363,57 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_intensity_header(uint32_t *sq,
     const float face[] = {a, r, g, b};
     memcpy(words + 4, face, sizeof face);
     return shine_sq_emit_words(out, words);
+#endif
+}
+
+// A two-slot textured intensity header with face and offset colors as floats.
+// Sets intensity mode and offset color; pcw and isp must enable texturing, with
+// pcw bits 5..4 clear.
+SHINE_SQ_INLINE uint32_t *shine_sq_emit_intensity_offset_header(uint32_t *sq,
+    uint32_t pcw, uint32_t isp, uint32_t tsp, uint32_t tcw,
+    float da, float dr, float dg, float db,
+    float sa, float sr, float sg, float sb)
+{
+    uint32_t *out = (uint32_t *)__builtin_assume_aligned(sq, 32);
+    const uint32_t pcw2 = pcw | SHINE_PCW_OFFSET | (2u << 4);
+    const uint32_t isp2 = isp | SHINE_ISP_OFFSET;
+#ifdef __sh__
+    __asm__ volatile(
+        "mov.l  %[pcw], @(0, %[d])\n\t"
+        "mov.l  %[isp], @(4, %[d])\n\t"
+        "mov.l  %[tsp], @(8, %[d])\n\t"
+        "mov.l  %[tcw], @(12, %[d])\n\t"
+        "mov.l  %[z], @(16, %[d])\n\t"
+        "mov.l  %[z], @(20, %[d])\n\t"
+        "mov.l  %[z], @(24, %[d])\n\t"
+        "mov.l  %[z], @(28, %[d])\n\t"
+        "pref   @%[d]"
+        : "=m"(*(uint32_t (*)[8])out)
+        : [d] "r"(out), [pcw] "r"(pcw2), [isp] "r"(isp2),
+          [tsp] "r"(tsp), [tcw] "r"(tcw), [z] "r"(0u));
+    out += SHINE_SQ_SLOT_WORDS;
+    uint32_t *p = out + SHINE_SQ_SLOT_WORDS;
+    __asm__ volatile(
+        "fmov.s %[sb], @-%[p]\n\t"
+        "fmov.s %[sg], @-%[p]\n\t"
+        "fmov.s %[sr], @-%[p]\n\t"
+        "fmov.s %[sa], @-%[p]\n\t"
+        "fmov.s %[db], @-%[p]\n\t"
+        "fmov.s %[dg], @-%[p]\n\t"
+        "fmov.s %[dr], @-%[p]\n\t"
+        "fmov.s %[da], @-%[p]\n\t"
+        "pref   @%[p]"
+        : [p] "+&r"(p), "=m"(*(uint32_t (*)[8])out)
+        : [da] "f"(da), [dr] "f"(dr), [dg] "f"(dg), [db] "f"(db),
+          [sa] "f"(sa), [sr] "f"(sr), [sg] "f"(sg), [sb] "f"(sb));
+    return out + SHINE_SQ_SLOT_WORDS;
+#else
+    uint32_t ctrl[8] = {pcw2, isp2, tsp, tcw, 0u, 0u, 0u, 0u};
+    out = shine_sq_emit_words(out, ctrl);
+    uint32_t colors[8];
+    const float rgba[8] = {da, dr, dg, db, sa, sr, sg, sb};
+    memcpy(colors, rgba, sizeof colors);
+    return shine_sq_emit_words(out, colors);
 #endif
 }
 
@@ -581,6 +641,9 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain(uint32_t *sq, uint32_t cmd,
 #endif
 }
 
+// On SH-4, align all source positions and UVs passed by address to four bytes.
+// Positions hold consecutive floats x, y and 1/z; UVs hold u and v.
+//
 // As shine_sq_emit_vtx16, with x, y and 1/z read from memory.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_pos(uint32_t *sq, uint32_t cmd,
                                                   const void *xyz, uint32_t uv16,
@@ -687,9 +750,10 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier(uint32_t *sq,
 }
 
 // One side of a shadow volume, as two triangles. ab lies on the near ring and
-// cd on the far. It is cut along the shorter diagonal, which touches fewer
-// tiles. If last_pcw isn't 0, the header that ends the volume goes before the
-// second triangle. Takes four slots, or five. Each point is x, y and 1/z.
+// cd on the far. Split along the diagonal with the smaller abs(dx) + abs(dy)
+// in screen pixels; ties use A-D. If last_pcw isn't 0, the header that ends
+// the volume goes before the second triangle. Takes four slots, or five. Each
+// point is x, y and 1/z.
 SHINE_SQ_INLINE uint32_t *shine_sq_emit_modifier_side(uint32_t *sq,
     const void *a, const void *b, const void *c, const void *d,
     uint32_t last_pcw, uint32_t last_isp)

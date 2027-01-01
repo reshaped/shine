@@ -14,11 +14,14 @@ typedef struct {
 } FaceHead;
 
 enum {
-    SHADOW_CHUNK_FACES  = 1024u,
-    SHADOW_LOOKS        = 8u,
-    SHADOW_MOD_BODY_PCW = 0x81000000u,
-    SHADOW_MOD_LAST_PCW = 0x81000040u,
-    SHADOW_MOD_LAST_ISP = 1u << 29
+    SHADOW_CHUNK_FACES     = 1024u,
+    SHADOW_LOOKS           = 8u,
+    SHADOW_MOD_BODY_PCW    = 0x81000000u,
+    SHADOW_MOD_LAST_PCW    = 0x81000040u,
+    SHADOW_TR_MOD_BODY_PCW = 0x83000000u,
+    SHADOW_TR_MOD_LAST_PCW = 0x83000040u,
+    SHADOW_MOD_INCL_ISP    = 1u << 29,
+    SHADOW_MOD_EXCL_ISP    = 2u << 29
 };
 
 _Static_assert(sizeof(FaceHead) == 32, "Modifier head must fill one queue");
@@ -64,10 +67,9 @@ static inline bool face_tiles(TileRect *tiles, const ShineShadowPoint *points,
            axis_tiles(&tiles->top, &tiles->bottom, &a->y, &b->y, &c->y, height);
 }
 
-// Look at every step-th face, from the first. Find the bounds of their tiles,
-// and the terminal face: the one with the most tiles, or the last of equals.
-// The PowerVR visits every tile of the volume for its last triangle, so one
-// that covers many saves visits. Return false if none has any.
+// Scan every step-th face, starting with the first. Return the union of their
+// on-screen tile bounds and choose the last face with the largest tile
+// rectangle. Return false if all miss the picture.
 static bool scan_faces(const ShineShadow *shadow, const ShineView *view,
                        size_t step, TileRect *bounds, size_t *terminal)
 {
@@ -174,10 +176,20 @@ static void faces(Renderer *r, const ShineShadowPoint *points,
     }
 }
 
-void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
+static bool any_receiver_tile(const ShinePvrTiles *tiles)
 {
-    static const uint32_t body[4] = {SHADOW_MOD_BODY_PCW, 0, 0, 0};
-    static const uint32_t last[4] = {SHADOW_MOD_LAST_PCW, SHADOW_MOD_LAST_ISP, 0, 0};
+    for (int y = 0; y < SHINE_PVR_TILES_Y; ++y)
+        if (tiles->rows[y])
+            return true;
+    return false;
+}
+
+static void emit_modifier_volume(ShinePvr *r, const ShineShadow *shadow,
+                                 uint32_t body_pcw, uint32_t last_pcw,
+                                 uint32_t last_isp, bool exclusion)
+{
+    const uint32_t body[4] = {body_pcw, 0, 0, 0};
+    const uint32_t last[4] = {last_pcw, last_isp, 0, 0};
     if (!shadow || !shadow->points || !shadow->indices || !shadow->triangle_count)
         return;
 
@@ -186,21 +198,29 @@ void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
         ++r->stats.rejected;
         return;
     }
-    // Receivers are tested against the bounds of every face. Without them,
-    // about SHADOW_LOOKS faces are enough to find a good terminal face. A look
-    // takes about 120 instructions. Sending a face takes 52, and flushes two
-    // store queues. An odd step reaches every kind of face in a list that
-    // repeats in twos or fours.
-    size_t step = shadow->receivers ? 1 : count / SHADOW_LOOKS | 1;
-    size_t terminal;
+    size_t terminal = count - 1;
     TileRect bounds;
-    while (!scan_faces(shadow, &r->view, step, &bounds, &terminal)) {
-        if (step == 1)
+    if (exclusion) {
+        if (shadow->receivers && !any_receiver_tile(shadow->receivers))
             return;
-        step = 1; // the faces in between may be on the picture
+        if (!scan_faces(shadow, &r->view, count / SHADOW_LOOKS | 1, &bounds, &terminal) &&
+            !scan_faces(shadow, &r->view, 1, &bounds, &terminal))
+            terminal = count - 1;
+    } else {
+        // Receivers are tested against the bounds of every face. Without them,
+        // about SHADOW_LOOKS faces are enough to find a good terminal face. A look
+        // takes about 120 instructions. Sending a face takes 52, and flushes two
+        // store queues. An odd step reaches every kind of face in a list that
+        // repeats in twos or fours.
+        size_t step = shadow->receivers ? 1 : count / SHADOW_LOOKS | 1;
+        while (!scan_faces(shadow, &r->view, step, &bounds, &terminal)) {
+            if (step == 1)
+                return;
+            step = 1; // the faces in between may be on the picture
+        }
+        if (shadow->receivers && !touches(shadow->receivers, &bounds))
+            return;
     }
-    if (shadow->receivers && !touches(shadow->receivers, &bounds))
-        return;
 
     // Reserve through the terminal triangle before emitting any chunk.
     // A partial volume would leave its last modifier header missing.
@@ -226,4 +246,22 @@ void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
     r->stats.strips += (unsigned)count;
     r->stats.vertices += (unsigned)(3u * count);
     shine_pvr_invalidate(r);
+}
+
+void shine_emit_shadow(ShinePvr *r, const ShineShadow *shadow)
+{
+    emit_modifier_volume(r, shadow, SHADOW_MOD_BODY_PCW, SHADOW_MOD_LAST_PCW,
+                         SHADOW_MOD_INCL_ISP, false);
+}
+
+void shine_emit_exclusion_shadow(ShinePvr *r, const ShineShadow *shadow)
+{
+    emit_modifier_volume(r, shadow, SHADOW_MOD_BODY_PCW, SHADOW_MOD_LAST_PCW,
+                         SHADOW_MOD_EXCL_ISP, true);
+}
+
+void shine_emit_trans_shadow(ShinePvr *r, const ShineShadow *shadow)
+{
+    emit_modifier_volume(r, shadow, SHADOW_TR_MOD_BODY_PCW,
+                         SHADOW_TR_MOD_LAST_PCW, SHADOW_MOD_INCL_ISP, false);
 }

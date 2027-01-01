@@ -22,7 +22,9 @@ _Static_assert(offsetof(ShineProjected, point.x) == 0 &&
 SHZ_FORCE_INLINE ShineList list_for(ShineBlend blend)
 {
     return blend == SHINE_OPAQUE ? SHINE_SOLID :
-           blend == SHINE_CUTOUT ? SHINE_PUNCH : SHINE_BLENDED;
+           (blend == SHINE_CUTOUT || blend == SHINE_PUNCH_MULTIPLY)
+               ? SHINE_PUNCH
+               : SHINE_BLENDED;
 }
 
 // Each packet fills a store queue. Direct TA destinations must stay

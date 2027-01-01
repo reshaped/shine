@@ -30,6 +30,7 @@ FORMATS = tuple(_CODES)
 _HEADER = Struct("<4sHHBBB21x")
 _PAL_HEADER = Struct("<4sHH24x")
 _PIXEL = Struct("<H")
+_F32 = Struct("<f")
 _BOOK_ENTRIES = 256
 _BLOCK_BYTES = 8
 _MIN_DIM = 8
@@ -332,7 +333,7 @@ def _quantize(data, fields, mipmaps, fmt=""):
     add_group(np.arange(len(unique)))
     while len(groups) < _BOOK_ENTRIES - reserved:
         _, _, ids, axis, threshold = heappop(groups)
-        lower = points[ids, axis] < threshold
+        lower = points[ids, axis].astype(np.float64) < threshold
         add_group(ids[lower])
         add_group(ids[~lower])
 
@@ -348,8 +349,7 @@ def _quantize(data, fields, mipmaps, fmt=""):
         labels[first:first + batch] = reserved + (lengths - 2 * dots).argmin(axis=1)
 
     book = bytes(data[:start]) + unique[representatives].tobytes()
-    pad = b"\x00" * 10 if mipmaps else b""
-    indices = pad + bytes(range(reserved)) + labels[inverse.ravel()].tobytes()
+    indices = bytes(range(reserved)) + labels[inverse.ravel()].tobytes()
     return book + indices
 
 
@@ -365,8 +365,7 @@ def _vq(data, fields, mipmaps, fmt=""):
             return _quantize(data, fields, mipmaps, fmt=fmt)
         indices.append(index)
     book = b"".join(entries).ljust(_BOOK_ENTRIES * _BLOCK_BYTES, b"\0")
-    pad = b"\x00" * 10 if mipmaps else b""
-    return book + pad + bytes(indices)
+    return book + bytes(indices)
 
 
 def encode_palette_blob(entries):
@@ -395,7 +394,11 @@ def _atlas_number(box, key):
     if key not in box:
         raise ValueError(f"atlas region missing {key!r}")
     value = box[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not (-sys.float_info.max <= value <= sys.float_info.max)
+    ):
         raise ValueError(f"atlas region {key!r} must be a finite number")
     return value
 
@@ -438,6 +441,12 @@ def compile_atlas_meta(width: int, height: int, source_json: Path | None = None)
             if err_px <= _ATLAS_MAX_UV16_ERR_PX and non_empty:
                 u0, v0, u1, v1, hw = su0, sv0, su1, sv1, True
             else:
+                f_u0, f_u1 = _F32.unpack(_F32.pack(eu0))[0], _F32.unpack(_F32.pack(eu1))[0]
+                f_v0, f_v1 = _F32.unpack(_F32.pack(ev0))[0], _F32.unpack(_F32.pack(ev1))[0]
+                if not (f_u1 > f_u0 and f_v1 > f_v0):
+                    raise ValueError(
+                        f"atlas region {name!r} collapses to zero size in float32 UVs"
+                    )
                 u0, v0, u1, v1, hw = eu0, ev0, eu1, ev1, False
                 all_snapped = False
             regions[name] = {

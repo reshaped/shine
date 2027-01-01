@@ -11,7 +11,9 @@
 #define PUNCH_THROUGH      (4u << SHINE_PCW_LIST_SHIFT)
 #define CULL_CW            (3u << SHINE_ISP_CULL_SHIFT)
 #define DEPTH_GREATER      (SHINE_ISP_DEPTH_GT << SHINE_ISP_DEPTH_SHIFT)
+#define DEPTH_GEQUAL       (SHINE_ISP_DEPTH_GEQ << SHINE_ISP_DEPTH_SHIFT)
 #define MODULATE           (1u << 6)
+#define DECAL              (2u << 6)
 #define MODULATE_ALPHA     (3u << 6)
 #define MIP_BIAS_BASE      4
 #define MIP_BIAS_SHIFT     8
@@ -25,12 +27,17 @@
 #define FLIP_U             (1u << 18)
 #define USE_ALPHA          (1u << 20)
 #define NO_FOG             (2u << 22)
+#define DEST_ACCUM         (1u << 24)
+#define SOURCE_ACCUM       (1u << 25)
+#define DEST_ZERO          0u
 #define DEST_ONE           (1u << 26)
 #define DEST_INVERSE_ALPHA (5u << 26)
 #define SOURCE_ONE         (1u << 29)
+#define SOURCE_DEST_COLOR  (2u << 29)
 #define SOURCE_ALPHA       (4u << 29)
 #define VRAM_BYTES         0x800000u
 #define VRAM_MASK          (VRAM_BYTES - 1u)
+#define VRAM64_PHYS_BASE   0x04000000u
 #define VRAM_WORD_SHIFT    3
 #define PAL4_BANK_MAX      63
 #define PAL4_BANK_SHIFT    21
@@ -48,22 +55,34 @@ ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
                                SHINE_UNLIT | SHINE_CLAMP_U | SHINE_CLAMP_V |
                                SHINE_NO_DEPTH_WRITE | SHINE_RECEIVE_SHADOW |
                                SHINE_FLIP_U | SHINE_FLIP_V |
-                               SHINE_SUPERSAMPLE | SHINE_OFFSET_COLOR | SHINE_FLAT;
-    if ((unsigned)blend > SHINE_ADD || (flags & ~supported) ||
+                               SHINE_SUPERSAMPLE | SHINE_OFFSET_COLOR | SHINE_FLAT |
+                               SHINE_DEPTH_GEQUAL | SHINE_DECAL |
+                               SHINE_SRC_ACCUM | SHINE_DST_ACCUM;
+    const bool punch = blend == SHINE_CUTOUT || blend == SHINE_PUNCH_MULTIPLY;
+    const bool multiply = blend == SHINE_MULTIPLY || blend == SHINE_PUNCH_MULTIPLY;
+    if ((unsigned)blend > SHINE_PUNCH_MULTIPLY || (flags & ~supported) ||
         mip_bias < -3 || mip_bias > 3 ||
-        ((flags & SHINE_RECEIVE_SHADOW) && blend == SHINE_CUTOUT) ||
+        ((flags & SHINE_RECEIVE_SHADOW) && punch) ||
         ((flags & SHINE_OFFSET_COLOR) && !texture))
         return (ShineMaterial){0};
 
     uint32_t command = SHINE_PCW_POLY | GROUP | STRIP_6;
-    uint32_t depth = DEPTH_GREATER;
+    uint32_t depth = (flags & SHINE_DEPTH_GEQUAL) || blend == SHINE_PUNCH_MULTIPLY
+                         ? DEPTH_GEQUAL
+                         : DEPTH_GREATER;
     uint32_t sampler = SOURCE_ONE;
     uint32_t storage = 0;
     if (blend != SHINE_OPAQUE) {
-        command |= blend == SHINE_CUTOUT ? PUNCH_THROUGH : TRANSLUCENT;
-        sampler = USE_ALPHA | SOURCE_ALPHA |
-                  (blend == SHINE_ADD ? DEST_ONE : DEST_INVERSE_ALPHA);
+        command |= punch ? PUNCH_THROUGH : TRANSLUCENT;
+        sampler = multiply
+                      ? (SOURCE_DEST_COLOR | DEST_ZERO)
+                      : (USE_ALPHA | SOURCE_ALPHA |
+                         (blend == SHINE_ADD ? DEST_ONE : DEST_INVERSE_ALPHA));
     }
+    if (flags & SHINE_SRC_ACCUM)
+        sampler |= SOURCE_ACCUM;
+    if (flags & SHINE_DST_ACCUM)
+        sampler |= DEST_ACCUM;
     if (!(flags & SHINE_FLAT)) {
         command |= SHINE_PCW_GOURAUD;
         depth |= SHINE_ISP_GOURAUD;
@@ -83,11 +102,15 @@ ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
 
     if (texture) {
         uintptr_t address = (uintptr_t)texture->vram;
+        uint64_t raw = (uint64_t)address;
+        bool in_vram = raw < VRAM_BYTES ||
+                       (raw <= 0xffffffffu && (raw >> 30) != 3u &&
+                        ((uint32_t)raw & 0x1fffffffu) - VRAM64_PHYS_BASE < VRAM_BYTES);
         size_t size = shine_image_format_size(texture->format, texture->width,
                                               texture->height, texture->levels,
                                               texture->vq);
         size_t offset = (size_t)(address & VRAM_MASK);
-        if (!address || (address & 31) || !size || size > VRAM_BYTES - offset)
+        if (!address || !in_vram || (address & 31) || !size || size > VRAM_BYTES - offset)
             return (ShineMaterial){0};
         if ((texture->format == SHINE_PAL4 && texture->palette_bank > PAL4_BANK_MAX) ||
             (texture->format == SHINE_PAL8 && texture->palette_bank > PAL8_BANK_MAX))
@@ -101,7 +124,10 @@ ShineMaterial shine_material_ex(const ShineTexture *texture, ShineBlend blend,
         command |= SHINE_PCW_TEXTURE;
         depth |= SHINE_ISP_TEXTURE;
         sampler |= (d_adjust << MIP_BIAS_SHIFT) |
-                   (blend == SHINE_OPAQUE ? MODULATE : MODULATE_ALPHA);
+                   ((flags & SHINE_DECAL)
+                        ? (DECAL | USE_ALPHA)
+                        : (blend == SHINE_OPAQUE || multiply ? MODULATE
+                                                             : MODULATE_ALPHA));
         sampler |= (__builtin_ctz(texture->width) - UV_MIN_SHIFT) << UV_U_SHIFT;
         sampler |= __builtin_ctz(texture->height) - UV_MIN_SHIFT;
         if (!(flags & SHINE_NEAREST))

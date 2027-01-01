@@ -189,7 +189,7 @@ void shine_emit_geometry(Renderer *r, const Geometry *g, ShineList list)
     if ((unsigned)list > SHINE_BLENDED)
         return;
     if (!model) {
-        if (!material || !material->header[0] || (unsigned)material->blend > SHINE_ADD) {
+        if (!material || !material->header[0] || (unsigned)material->blend > SHINE_PUNCH_MULTIPLY) {
             ++r->stats.rejected;
             return;
         }
