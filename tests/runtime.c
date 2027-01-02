@@ -2247,12 +2247,29 @@ static void test_invalid_inputs_and_nan(void)
     assert(shine_stage_emit_list(st, SHINE_WLIST_OPAQUE, &ram_writer, NULL));
     assert((uint32_t *)ram_writer.dest > ram_buf && shine_stage_stats(st)->blocks_drawn > 0);
 
-    // shine_emit_actor must record rejected draws when given NULL inputs.
+    // shine_emit_actor and shine_emit_shadow must record rejected draws on malformed inputs,
+    // while empty shadow volumes remain a valid no-op.
     ShinePvr pvr;
     ShineWriter ok_writer = shine_writer_ram(ram_buf, 8);
     assert(shine_pvr_begin(&pvr, &lod_view, &ok_writer));
     shine_emit_actor(&pvr, NULL, NULL, NULL, 0, NULL);
     assert(pvr.stats.rejected == 1);
+    ShineShadow empty_shadow = {0};
+    shine_emit_shadow(&pvr, &empty_shadow);
+    assert(pvr.stats.rejected == 1);
+    ShineShadow bad_shadow = {.triangle_count = 1};
+    shine_emit_shadow(&pvr, &bad_shadow);
+    assert(pvr.stats.rejected == 2);
+
+    uint8_t dummy_byte = 0;
+    ShineMesh zero_blocks = {.data = &dummy_byte, .block_count = 0, .material_count = 1};
+    ShineMaterial ok_mat = shine_material(NULL, SHINE_OPAQUE, SHINE_UNLIT);
+    ShineModel model_out = {0};
+    assert(!shine_model_init(&model_out, &zero_blocks, &ok_mat, 1));
+    ShineMesh missing_blocks = {.data = &dummy_byte, .block_count = 1, .material_count = 1};
+    ShineGeometry bad_geom = {.mesh = &missing_blocks, .material = &ok_mat};
+    shine_emit_geometry(&pvr, &bad_geom, SHINE_SOLID);
+    assert(pvr.stats.rejected == 3);
 }
 
 int main(int argc, char **argv)

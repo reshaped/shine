@@ -26,7 +26,7 @@ bool shine_pvr_begin(ShinePvr *pvr, const ShineView *view, ShineWriter *writer)
 bool shine_model_init(ShineModel *out, const ShineMesh *mesh,
                       const ShineMaterial *materials, size_t count)
 {
-    if (!out || !mesh || !mesh->data || (!mesh->blocks && mesh->block_count) ||
+    if (!out || !mesh || !mesh->data || !mesh->block_count || !mesh->blocks ||
         !materials || count < mesh->material_count)
         return false;
 

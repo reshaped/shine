@@ -10,7 +10,8 @@ extern "C" {
 
 typedef struct {
     // Its address in the 64-bit VRAM view, or an offset from
-    // shine_hw_vram_alloc. A multiple of 32, and never zero.
+    // shine_hw_vram_alloc. A multiple of 32, and never zero. The texture
+    // layout must give a nonzero shine_image_format_size.
     void *vram;
     ShineTextureFormat format;
     uint16_t width, height;

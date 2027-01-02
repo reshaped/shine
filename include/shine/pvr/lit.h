@@ -110,8 +110,9 @@ static inline uint32_t *shine_sq_emit_lit_samples(uint32_t *sq, const float *poi
 }
 
 // src holds strips: a count, then that many point indices, each followed by
-// two int16_t UVs if textured. The sign of a count is ignored. One packet a
-// corner. Points must be past the near plane.
+// two int16_t UVs if textured. The sign of a count is ignored. A strip with
+// fewer than three corners ends the call, leaving earlier packets written. One
+// packet a corner. Points must be past the near plane.
 static inline uint32_t *shine_sq_emit_lit_strips(uint32_t *sq, const float *points,
                                                  const int16_t *src, unsigned strips,
                                                  bool textured, float uv_scale)
@@ -196,11 +197,13 @@ static inline uint32_t *shine_sq_gloss_corner(uint32_t *sq, const ShineGlossPoin
                                     i < ambient ? ambient : i, p->spec);
 }
 
-// Send untextured strips of glossy points, past the near plane, under a header
-// without hardware winding culling (SHINE_DOUBLE_SIDED). mirror must be +1 or
-// -1. A negative count reverses the winding, and so does mirror = -1. Back
-// faces are dropped in software, which splits strips. Allow three packets a
-// triangle.
+// Send untextured strips of glossy points, past the near plane, under an
+// untextured intensity header without hardware winding culling. Untextured
+// polygons ignore the specular word. mirror must be +1 or
+// -1. A negative count reverses the winding, and so does mirror = -1. A strip
+// with fewer than three corners ends the call, leaving earlier packets written.
+// Back faces are dropped in software, which splits strips. Allow three packets
+// a triangle.
 static inline uint32_t *shine_sq_emit_gloss_strips(uint32_t *sq,
     const ShineGlossPoint *points, const int16_t *src, unsigned strips,
     float ambient, float mirror)
@@ -294,7 +297,9 @@ static inline uint32_t *shine_sq_emit_env_strips(uint32_t *sq,
 }
 
 // As shine_sq_emit_env_strips, reading bytes of unsigned length-prefixed
-// uint8_t index strips. The unsigned length never reverses winding.
+// uint8_t index strips. The unsigned length never reverses winding. A strip
+// shorter than three corners or truncated by bytes ends the call, leaving
+// earlier packets written.
 static inline uint32_t *shine_sq_emit_env_u8_strips(uint32_t *sq,
     const ShineGlossPoint *points, const uint8_t *src, unsigned bytes,
     float ambient, float mirror)

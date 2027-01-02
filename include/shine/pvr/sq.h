@@ -22,7 +22,8 @@ extern "C" {
 // Bind a stream, then pass stream->sq through the emitters. Each fills one or
 // more 32-byte slots and returns the next. Store it back in stream->sq before
 // shine_sq_cursor. Writes to cached memory don't use the store queues. On SH-4
-// an emitter leaves words that the TA ignores unwritten.
+// an emitter leaves words that the TA ignores unwritten, and emitters that
+// execute floating-point instructions require FPSCR.PR and FPSCR.SZ clear.
 
 #define SHINE_SQ_APERTURE        0xe0000000u
 #define SHINE_SQ_MASK            0x03ffffe0u
@@ -664,7 +665,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx16_pos(uint32_t *sq, uint32_t cmd,
         "mov.l  %[t0], @(12, %[d])\n\t"
         "pref   @%[d]"
         : [t0] "=&r"(t0), "=m"(*(uint32_t (*)[8])out)
-        : [d] "r"(out), [s] "r"(xyz), "m"(*(const uint32_t (*)[3])xyz),
+        : [d] "r"(out), [s] "r"(xyz), "m"(*(const unsigned char (*)[12])xyz),
           [cmd] "r"(cmd), [uv16] "r"(uv16), [argb] "r"(argb));
     return out + SHINE_SQ_SLOT_WORDS;
 #else
@@ -692,7 +693,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_plain_pos(uint32_t *sq, uint32_t cmd
         "mov.l  %[t0], @(12, %[d])\n\t"
         "pref   @%[d]"
         : [t0] "=&r"(t0), [t1] "=&r"(t1), "=m"(*(uint32_t (*)[8])out)
-        : [d] "r"(out), [s] "r"(xyz), "m"(*(const uint32_t (*)[3])xyz),
+        : [d] "r"(out), [s] "r"(xyz), "m"(*(const unsigned char (*)[12])xyz),
           [cmd] "r"(cmd), [argb] "r"(argb));
     return out + SHINE_SQ_SLOT_WORDS;
 #else
@@ -886,7 +887,7 @@ SHINE_SQ_INLINE uint32_t *shine_sq_emit_vtx_pos(uint32_t *sq, uint32_t cmd,
         "pref   @%[d]"
         : [t0] "=&r"(t0), [t1] "=&r"(t1), "=m"(*(uint32_t (*)[8])out)
         : [d] "r"(out), [s] "r"(xyz), [u] "r"(uv),
-          "m"(*(const uint32_t (*)[3])xyz), "m"(*(const uint32_t (*)[2])uv),
+          "m"(*(const unsigned char (*)[12])xyz), "m"(*(const unsigned char (*)[8])uv),
           [cmd] "r"(cmd), [argb] "r"(argb));
     return out + SHINE_SQ_SLOT_WORDS;
 #else

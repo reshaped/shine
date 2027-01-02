@@ -64,7 +64,7 @@ typedef struct {
     size_t scratch_capacity;       // presort examines at most min(scratch_capacity, 65534) items
     float sigma_scale;             // quad radius in standard deviations; <= 0 uses 2.0f
     float max_radius_px;           // <= 0 defaults to 180.0f
-    uint8_t max_per_tile;          // skip a splat if any covered tile has reached this load in this batch (0 disables)
+    uint8_t max_per_tile;          // skip a splat if any covered tile has reached this load in this batch (0 disables; nonzero requires a view <= 1024x576)
     uint8_t presort_threshold;     // mark tiles reaching this load in this batch (0 uses 4)
     bool disable_presort;          // emit unsorted for hardware autosort; leaves presort_tiles unchanged
     ShinePvrTiles *presort_tiles;  // ORed with dense tiles after sorted emission, or NULL
@@ -77,13 +77,15 @@ void shine_splat_make_atlas(uint16_t *twiddled_256x256,
                             const uint16_t colors_argb4444[SHINE_SPLAT_CELLS],
                             float sigma_extent);
 
-// Submit a splat batch to the open frame. For a deferred draw, keep the batch,
+// Submit a splat batch to the open frame. Centers closer than max(view.near_z,
+// 0.05) in view space are skipped. For a deferred draw, keep the batch,
 // material, items and transform unchanged until shine_end returns. Keep scratch
 // and any tile mask writable through that call. Presort updates the mask; it
 // does not program the hardware. For a deferred hardware frame, call
 // shine_hw_set_presort_tiles after shine_end returns and before
 // shine_hw_end_scene. Pass only tiles where all translucent draws, including
-// other batches, are in blend order.
+// other batches, are in blend order; on CORE5, selecting any tile requires all
+// translucent draws in the render to be in blend order.
 bool shine_draw_splats(const ShineSplatBatch *batch);
 
 #ifdef __cplusplus

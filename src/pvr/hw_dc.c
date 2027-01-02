@@ -1781,25 +1781,31 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
         cfg->width != 704u && cfg->width != 832u)
         return false;
     uint32_t width = cfg->width ? cfg->width : 640u;
-    uint32_t height = cfg->height ? cfg->height : 480u;
-    if (height < 32u || height > 576u)
-        return false;
-    if ((width == 704u || width == 832u) &&
-        (cfg->video != SHINE_HW_VIDEO_VGA || height != 480u))
-        return false;
-    if (cfg->extended_blanking && width != 832u)
-        return false;
+    uint32_t src_height = cfg->height ? cfg->height : 480u;
     bool is_pal = (cfg->video == SHINE_HW_VIDEO_PAL);
     static const uint16_t pal_heights[5] = {496u, 512u, 528u, 544u, 560u};
     if (is_pal && cfg->pal_ext) {
         if (cfg->pal_ext_ratio > 4u)
             return false;
         uint8_t ratio = cfg->pal_ext_ratio;
-        height = (height >= 480u) ? pal_heights[ratio]
-                                  : (uint32_t)(pal_heights[ratio] / 2u);
+        if (src_height == pal_heights[ratio])
+            src_height = 480u;
+        else if (src_height == (uint32_t)(pal_heights[ratio] / 2u))
+            src_height = 240u;
     }
-    if (height < 32u || height > 576u)
+    if (src_height < 32u || src_height > 480u)
         return false;
+    if ((width == 704u || width == 832u) &&
+        (cfg->video != SHINE_HW_VIDEO_VGA || src_height != 480u))
+        return false;
+    if (cfg->extended_blanking && width != 832u)
+        return false;
+    uint32_t height = src_height;
+    if (is_pal && cfg->pal_ext) {
+        uint8_t ratio = cfg->pal_ext_ratio;
+        height = (src_height >= 480u) ? pal_heights[ratio]
+                                      : (uint32_t)(pal_heights[ratio] / 2u);
+    }
 
     if ((unsigned)cfg->fb_format >= sizeof(fb_formats) / sizeof(fb_formats[0]))
         return false;
@@ -1813,7 +1819,7 @@ static bool compute_effective_mode(const ShineHwConfig *cfg, uint32_t caps,
     uint32_t ta_bytes = (VRAM_CHIP_BUDGET_32 - fb_bytes) & ~127u;
     uint32_t width_scale = cfg->anti_alias ? 2u : 1u;
     uint32_t tiles_x = (width / 32u) * width_scale;
-    uint32_t tiles_y = (height + 31u) / 32u;
+    uint32_t tiles_y = (src_height + 31u) / 32u;
     if (tiles_y > TA_MAX_TILE_ROWS)
         tiles_y = TA_MAX_TILE_ROWS;
     uint32_t tiles = tiles_x * tiles_y;
@@ -1852,13 +1858,20 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
                                                   0x70fu, 0x6dbu};
     static const uint8_t pal_top[5] = {42u, 38u, 34u, 30u, 26u};
     uint8_t ratio = (cfg->pal_ext_ratio <= 4u) ? cfg->pal_ext_ratio : 1u;
+    uint32_t src_height = height;
+    if (is_pal && cfg->pal_ext) {
+        if (src_height == pal_heights[ratio])
+            src_height = 480u;
+        else if (src_height == (uint32_t)(pal_heights[ratio] / 2u))
+            src_height = 240u;
+    }
     // The background covers what CORE renders, before its scaler changes the size.
     uint32_t width_scale = cfg->anti_alias ? 2u : 1u;
     g_hw.bg.top_right.x = (float)(width * width_scale);
-    g_hw.bg.bottom_left.y = (float)height;
+    g_hw.bg.bottom_left.y = (float)src_height;
     if (is_pal && cfg->pal_ext)
-        height = (height >= 480u) ? pal_heights[ratio]
-                                  : (uint32_t)(pal_heights[ratio] / 2u);
+        height = (src_height >= 480u) ? pal_heights[ratio]
+                                      : (uint32_t)(pal_heights[ratio] / 2u);
     g_hw.eff_width = width;
     g_hw.eff_height = height;
     g_hw.flicker_free = flicker_free;
@@ -2011,7 +2024,7 @@ static void configure_video_and_fbs(const ShineHwConfig *cfg)
                         (is_vga ? FB_READ_FULL_CLOCK : 0u);
 
     g_hw.tiles_x = (width / 32u) * width_scale;
-    g_hw.tiles_y = (height + 31u) / 32u;
+    g_hw.tiles_y = (src_height + 31u) / 32u;
     if (g_hw.tiles_y > TA_MAX_TILE_ROWS)
         g_hw.tiles_y = TA_MAX_TILE_ROWS;
 
@@ -2370,7 +2383,7 @@ void shine_hw_shutdown(void)
 
     if (remove_fn)
         remove_fn(remove_ctx);
-    if (!shared_irq && remove_fn) {
+    if (!shared_irq) {
         sb_write(SB_IML6NRM, g_hw.saved_iml6nrm);
         sb_write(SB_IML6EXT, g_hw.saved_iml6ext);
         sb_write(SB_IML6ERR, g_hw.saved_iml6err);
@@ -3094,9 +3107,10 @@ void shine_hw_end_scene(void)
     if (!g_hw.initialized || g_hw.in_callback || g_hw.shutting_down ||
         shine_hw_dma_faulted())
         return;
-    // The opaque terminator goes straight to the TA. Only lists in RAM
-    // can wait for channel 2.
-    if (g_hw.scene_submitted || (!g_hw.opaque_closed && !dma2_available()))
+    // Direct frames and the opaque terminator go straight to the TA. Only
+    // buffered deferred lists in RAM can wait for channel 2.
+    if (g_hw.scene_submitted ||
+        ((g_hw.direct_frame || !g_hw.opaque_closed) && !dma2_available()))
         return;
     submit_current_lists();
     g_hw.scene_open = false;
@@ -3304,10 +3318,12 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
         return;
     }
 
-    // Read shown after t_in, and the last flip before t_out, so that a release
+    // Read shown with t_in, and the last flip with t_out, so that a release
     // lies between them.
+    uint32_t sr_in = hw_irq_save();
     uint32_t t_in = ~hw_timer_now();
     uint32_t shown = g_hw.stats.shown;
+    hw_irq_restore(sr_in);
     g_hw.stats.ta_wait = 0u;
     if (wait_in_out)
         *wait_in_out = t_in;
@@ -3324,7 +3340,11 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
         // No scene was submitted. Drain pending renders and wait one VSync
         // interval without overwriting display_fb.
         HwWait wait = hw_wait_begin(max_blanks);
-        while (scene_unfinished() || g_hw.stats.ready_count > 0u ||
+        while (((g_hw.stats.ta_busy && !g_hw.scene_open) ||
+                g_hw.ta_bank_state[0] == TA_BANK_READY ||
+                g_hw.ta_bank_state[1] == TA_BANK_READY ||
+                g_hw.stats.core_busy) ||
+               g_hw.stats.ready_count > 0u ||
                (int32_t)(g_hw.flip_vblank_count - target_vblank) < 0) {
 #ifndef __sh__
             if (mock_auto_progress) {
@@ -3382,8 +3402,10 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
     g_hw.stats.flip_pending = 0u;
     g_hw.display_frame_queued = false;
 
-    ShineHwFlip last = shine_hw_last_flip();
+    uint32_t sr_out = hw_irq_save();
+    ShineHwFlip last = g_hw.last_flip;
     uint32_t t_out = ~hw_timer_now();
+    hw_irq_restore(sr_out);
     uint32_t t_rel = last.shown != shown ? last.when : t_out;
     // A mid-frame OP close starts TA timing while the CPU is still
     // drawing. Attribute only [flip entry, min(TA complete, release)] to
@@ -3440,7 +3462,8 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     for (;;) {
         uint32_t sr_claim = hw_irq_save();
         if (!g_hw.stats.core_busy) {
-            if (!g_hw.opaque_closed && !dma2_available()) {
+            if ((g_hw.direct_frame || !g_hw.opaque_closed) &&
+                !dma2_available()) {
                 hw_irq_restore(sr_claim);
                 return false;
             }
@@ -3461,6 +3484,8 @@ bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
     }
 
     submit_current_lists();
+    g_hw.scene_open = false;
+    g_hw.scene_submitted = true;
 
     wait = hw_wait_begin(30u);
     while (g_hw.stats.ta_busy) {
@@ -4020,7 +4045,7 @@ void shine_hw_events(uint32_t status, uint32_t faults)
     if (status & IRQ_VBLANK_IN)
         handle_vblank_locked();
 
-    if (status & IRQ_DMA2_END) {
+    if ((status & IRQ_DMA2_END) && hw_dma2_idle()) {
         hw_dma2_ack();
         if (g_hw.dma_owner == DMA2_YUV) {
             g_hw.yuv_pending_irqs &= ~IRQ_DMA2_END;

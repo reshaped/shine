@@ -71,8 +71,9 @@ typedef struct {
 // queues, or to give them another cursor.
 bool shine_pvr_begin(ShinePvr *pvr, const ShineView *view, ShineWriter *writer);
 
-// Call after sending a header of your own to the list, so that the next emit
-// sends its header again.
+// Call after sending a header of your own to the list, or when starting
+// another list or resuming one whose active header may have changed, so that
+// the next emit sends its header again.
 static inline void shine_pvr_invalidate(ShinePvr *pvr)
 {
     pvr->header[0] = 0;

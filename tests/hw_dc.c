@@ -3341,6 +3341,28 @@ static void test_direct_list_open_guards(void)
     shine_hw_end_scene();
     assert(shine_hw_stats()->list_bytes[SHINE_HW_LIST_OPAQUE_POLY] == 96u);
     shine_hw_shutdown();
+
+    // 512-line VGA exceeds TA's 15-row cap and must be rejected; 240-line extended PAL copies only 8 tile rows;
+    // permanent-vector shutdown (!shared_irq && !remove_irq) restores saved level-6 masks.
+    shine_hw_host_reset_mock();
+    ShineHwConfig vga512 = default_vga_cfg();
+    vga512.height = 512u;
+    assert(!shine_hw_init(&vga512));
+
+    ShineHwConfig pal240 = default_vga_cfg();
+    pal240.video = SHINE_HW_VIDEO_PAL;
+    pal240.cable = SHINE_HW_CABLE_COMPOSITE;
+    pal240.height = 240u;
+    pal240.pal_ext = true;
+    pal240.pal_ext_ratio = 4u;
+    pal240.host = (ShineHwHost){0};
+    assert(shine_hw_init(&pal240));
+    uint32_t mask8[8] = {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
+    shine_hw_begin_scene();
+    shine_hw_set_trans_mod_tiles(mask8);
+    shine_hw_set_presort_tiles(mask8);
+    shine_hw_discard_scene();
+    shine_hw_shutdown();
 }
 
 int main(void)

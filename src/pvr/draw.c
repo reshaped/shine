@@ -221,7 +221,7 @@ void shine_emit_geometry(Renderer *r, const Geometry *g, ShineList list)
 
     unsigned first = model ? model->span[list].first : 0;
     unsigned end = model ? model->span[list].end : mesh->block_count;
-    if (end > mesh->block_count) {
+    if ((mesh->block_count && !mesh->blocks) || end > mesh->block_count) {
         ++r->stats.rejected;
         return;
     }
@@ -235,6 +235,10 @@ void shine_emit_geometry(Renderer *r, const Geometry *g, ShineList list)
                 return;
             }
             material = model->materials + block->material;
+            if (!material->header[0] || (unsigned)material->blend > SHINE_PUNCH_MULTIPLY) {
+                ++r->stats.rejected;
+                return;
+            }
             if (list_for(material->blend) != list)
                 continue;
         }

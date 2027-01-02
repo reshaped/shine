@@ -744,6 +744,18 @@ def textures(root):
     assert thin_meta['regions']['thin_511']['hardware_sprite'] is False
     assert thin_meta['regions']['thin_511']['u1'] > thin_meta['regions']['thin_511']['u0']
 
+    # 16-bit truecolor PNG with tRNS must be rejected for alpha formats and accepted for RGB565.
+    import zlib
+    def chunk(tag, body):
+        return struct.pack('>I4s', len(body), tag) + body + struct.pack('>I', zlib.crc32(tag + body) & 0xffffffff)
+    ihdr = struct.pack('>IIBBBBB', 8, 8, 16, 2, 0, 0, 0)
+    trns = struct.pack('>HHH', 0, 0, 0)
+    raw = b''.join(b'\x00' + (b'\x00\x01\x00\x00\x00\x00' * 8) for _ in range(8))
+    png16 = root / 'rgb16_trns.png'
+    png16.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'tRNS', trns) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+    bake(png16, '-o', root / 'rgb16_trns_565.sht', '--format', 'rgb565')
+    bake(png16, '-o', root / 'rgb16_trns_1555.sht', '--format', 'argb1555', fail=True)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

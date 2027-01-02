@@ -23,7 +23,6 @@ enum {
 #define DEFAULT_SIGMA_SCALE 2.0f
 #define DEFAULT_MAX_RADIUS  180.0f
 #define EWA_BLUR_PX2        0.3f
-#define MIN_EIGENVALUE_PX2  0.1f
 
 static inline unsigned morton_256(unsigned x, unsigned y)
 {
@@ -274,35 +273,35 @@ void shine_emit_splats(ShinePvr *r, const ShineSplatBatch *batch)
         const float cov_b = g00 * g10 + g01 * g11 + g02 * g12;
         const float cov_c = g10 * g10 + g11 * g11 + g12 * g12 + EWA_BLUR_PX2;
 
-        // Floor the smaller eigenvalue at 0.1 px^2 so edge-on splats stay non-degenerate.
+        // Avoid subtraction cancellation and intermediate square overflow on the
+        // major eigenvector and minor variance before max_radius_px applies.
         const float mid = 0.5f * (cov_a + cov_c);
         const float hd = 0.5f * (cov_a - cov_c);
-        const float disc2 = hd * hd + cov_b * cov_b + 1e-12f;
-        const float disc = disc2 * shz_inv_sqrtf_fsrra(disc2);
-        const float l1 = mid + disc;
-
-        // Avoid subtraction cancellation on both the major eigenvector and minor variance.
-        float vx = hd >= 0.0f ? disc + hd : cov_b;
-        float vy = hd >= 0.0f ? cov_b : disc - hd;
-        const float vlen2 = vx * vx + vy * vy;
-        if (vlen2 > 1e-10f) {
-            const float vinv = shz_inv_sqrtf_fsrra(vlen2);
-            vx *= vinv;
-            vy *= vinv;
-        } else if (cov_a >= cov_c) {
-            vx = 1.0f;
-            vy = 0.0f;
-        } else {
-            vx = 0.0f;
-            vy = 1.0f;
+        const float m = shz_fmaxf(shz_fabsf(hd), shz_fabsf(cov_b));
+        float disc = 0.0f;
+        float vx = cov_a >= cov_c ? 1.0f : 0.0f;
+        float vy = 1.0f - vx;
+        if (!(m == 0.0f)) {
+            const float nhd = hd / m;
+            const float nb = cov_b / m;
+            const float nd2 = nhd * nhd + nb * nb;
+            const float nd = nd2 * shz_inv_sqrtf_fsrra(nd2);
+            disc = m * nd;
+            const float rx = nhd >= 0.0f ? nd + nhd : nb;
+            const float ry = nhd >= 0.0f ? nb : nd - nhd;
+            const float rlen2 = rx * rx + ry * ry;
+            if (rlen2 > 1e-10f) {
+                const float rinv = shz_inv_sqrtf_fsrra(rlen2);
+                vx = rx * rinv;
+                vy = ry * rinv;
+            }
         }
+        const float l1 = mid + disc;
 
         const float n0 = -vy * g00 + vx * g10;
         const float n1 = -vy * g01 + vx * g11;
         const float n2 = -vy * g02 + vx * g12;
-        float l2 = n0 * n0 + n1 * n1 + n2 * n2 + EWA_BLUR_PX2;
-        if (l2 < MIN_EIGENVALUE_PX2)
-            l2 = MIN_EIGENVALUE_PX2;
+        const float l2 = n0 * n0 + n1 * n1 + n2 * n2 + EWA_BLUR_PX2;
 
         const float s1 = l1 * shz_inv_sqrtf_fsrra(l1);
         const float s2 = l2 * shz_inv_sqrtf_fsrra(l2);
@@ -375,6 +374,8 @@ void shine_emit_splats(ShinePvr *r, const ShineSplatBatch *batch)
             batch_end(&sb, r);
             ++r->stats.transformed;
             ++r->stats.hardware_sprites;
+            ++r->stats.strips;
+            r->stats.vertices += 4u;
             ++drawn;
             continue;
         }
@@ -440,7 +441,7 @@ void shine_emit_splats(ShinePvr *r, const ShineSplatBatch *batch)
     const float bucket_scale =
         fast_span ? ((float)(DEPTH_BUCKETS - 1) * shz_invf_fsrra(span)) : 0.0f;
 
-    for (size_t i = 0; i < drawn; ++i) {
+    for (size_t i = drawn; i-- > 0;) {
         ShineSplatRecord *rec = &batch->scratch[i];
         int b = 0;
         if (fast_span)
@@ -452,7 +453,7 @@ void shine_emit_splats(ShinePvr *r, const ShineSplatBatch *batch)
         else if (b >= DEPTH_BUCKETS)
             b = DEPTH_BUCKETS - 1;
         uint16_t *link = &heads[b];
-        while (*link != BUCKET_END && batch->scratch[*link].inv_z <= rec->inv_z)
+        while (*link != BUCKET_END && batch->scratch[*link].inv_z < rec->inv_z)
             link = &batch->scratch[*link].next;
         rec->next = *link;
         *link = (uint16_t)i;
@@ -472,6 +473,8 @@ void shine_emit_splats(ShinePvr *r, const ShineSplatBatch *batch)
             emit_splat_quad(&pb, rec->sx, rec->sy, rec->inv_z,
                             rec->ax, rec->ay, rec->bx, rec->by, rec->cell);
             ++r->stats.hardware_sprites;
+            ++r->stats.strips;
+            r->stats.vertices += 4u;
             --left;
             if (--in_chunk == 0)
                 batch_end(&pb, r);

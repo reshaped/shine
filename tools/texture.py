@@ -487,6 +487,16 @@ def encode_ex(path, format="rgb565", mipmaps=False, vq=False, warn_vq=False):
                 raise ValueError("PowerVR mipmaps require a square PNG")
             if source.is_animated:
                 raise ValueError("expected a single PNG image")
+            if (format not in ("rgb565", "yuv422", "bump")
+                    and "transparency" in source.info
+                    and source.mode == "RGB"
+                    and getattr(source, "fp", None) is not None):
+                pos = source.fp.tell()
+                source.fp.seek(0)
+                ihdr = source.fp.read(26)
+                source.fp.seek(pos)
+                if len(ihdr) == 26 and ihdr[12:16] == b"IHDR" and ihdr[24] == 16 and ihdr[25] == 2:
+                    raise ValueError("16-bit truecolor PNG with transparency requires RGBA")
             image = _rgba(source)
     except Image.DecompressionBombError as exc:
         raise ValueError("PNG dimensions exceed the 1024 pixel limit") from exc
@@ -545,8 +555,8 @@ def encode_ex(path, format="rgb565", mipmaps=False, vq=False, warn_vq=False):
             data = _vq(data, fields, mipmaps, fmt=format)
             vq_vram = len(data) + (-len(data) % _TRANSFER_ALIGN)
             if warn_vq and vq_vram >= raw_vram:
-                print(f"note: {path}: 2 KiB VQ codebook ({vq_vram:,} B) is no smaller "
-                      f"than uncompressed {format} ({raw_vram:,} B)", file=sys.stderr)
+                print(f"note: {path}: VQ texture ({vq_vram:,} B including the 2 KiB codebook) "
+                      f"is no smaller than uncompressed {format} ({raw_vram:,} B)", file=sys.stderr)
 
     header = _HEADER.pack(b"SHT1", width, height, code, levels, int(vq))
     return header + bytes(data) + bytes(-len(data) % _TRANSFER_ALIGN), palette_entries

@@ -197,11 +197,14 @@ ShineHwConfig shine_hw_default_config(void);
 // owns DMA channel 2 and both store queues during submission. It also owns
 // Holly's level 6 interrupt unless shared_irq is set. Service interrupts with
 // a handler; waits that call the wait callback can instead poll shine_hw_isr
-// there, though YUV uploads still require interrupt delivery. Each wait ends
-// after a set number of vertical blanks, or once blanks stop arriving.
+// there with level 6 masked, though YUV uploads still require interrupt
+// delivery. Each wait ends after a set number of vertical blanks, or once
+// blanks stop arriving.
 // Initialization forgets the list buffers and every texture allocated before
-// it. Shutdown detaches hooks and callbacks. Callbacks set while the driver is
-// off last through initialization.
+// it. An invalid mode leaves a running driver alone; if initialization fails
+// after shutting it down, the driver stays off and shine_hw_dma_faulted tells
+// whether DMA buffers remain in use. Shutdown detaches hooks and callbacks.
+// Callbacks set while the driver is off last through initialization.
 bool shine_hw_init(const ShineHwConfig *cfg);
 
 // Change modes between scenes, or initialize a driver that is off. In a driver
@@ -246,7 +249,10 @@ bool shine_hw_set_list_buffers(void *storage, size_t bytes,
 //     shine_hw_flip(NULL, NULL, NULL);
 //
 // For the frame API, use shine_begin(view, shine_hw_output()) and shine_end
-// between begin_scene and end_scene instead. This path needs no list buffers.
+// between begin_scene and end_scene instead. This path needs no list buffers;
+// on SH-4, keep each direct list below 8 MiB before its terminator. If
+// shine_end fails, call shine_hw_reject_scene before shine_hw_end_scene to
+// suppress the partial picture.
 //
 // Use a single foreground owner for frame submission and presentation. After
 // shine_hw_acquire_next_ta or shine_hw_flip, check shine_hw_dma_faulted before
@@ -349,8 +355,9 @@ void shine_hw_flip(uint32_t *wait_in_out, uint32_t *wait_exit_out,
 // the material texture's declared width. The rectangle must fit the active mode
 // and have at most 480 lines. The row pitch in pixels must cover width and be
 // divisible by four. is_stride selects the programmed stride instead of width.
-// On false the target is undefined. The scene is still open if it was never
-// submitted, so check shine_hw_scene_open.
+// On false the target is undefined. Check shine_hw_dma_faulted before reusing
+// list storage; if it is false, shine_hw_scene_open tells whether an
+// unsubmitted scene remains open.
 bool shine_hw_render_to_texture(uint32_t offset_64, uint32_t width,
                                 uint32_t height, ShineHwTexFormat fmt,
                                 bool is_stride);
@@ -449,8 +456,11 @@ void shine_hw_events(uint32_t normal, uint32_t errors);
 // Both texture allocators return byte offsets in the 64-bit VRAM view.
 // They use the top SHINE_HW_TEXTURE_BYTES of the 8 MiB address space.
 // Both return UINT32_MAX on failure. Small-VQ allocations can share codebook
-// pages. Free what shine_hw_vram_alloc returns with shine_hw_vram_free, and
-// what shine_hw_vram_alloc_small_vq returns with shine_hw_vram_free_small_vq.
+// pages: write the codebook at the returned offset and its indices 2048 bytes
+// later, using only entries in that allocation's codebook. Free what
+// shine_hw_vram_alloc returns with shine_hw_vram_free, and what
+// shine_hw_vram_alloc_small_vq returns with shine_hw_vram_free_small_vq using
+// the same width and mipmap setting.
 uint32_t shine_hw_vram_alloc(uint32_t bytes);
 bool shine_hw_vram_free(uint32_t offset_64);
 uint32_t shine_hw_vram_alloc_small_vq(uint32_t width, bool mipmapped);
@@ -483,7 +493,8 @@ void shine_hw_vram_read(void *dst, uint32_t offset_64, uint32_t bytes);
 // After a TA overflow, uploads fail until shine_hw_acquire_next_ta,
 // shine_hw_discard_scene or shine_hw_render_to_texture resets the TA. A failed
 // transfer can leave a partial texture even if the channel stopped. Check
-// shine_hw_dma_faulted() before reusing either buffer on failure.
+// shine_hw_dma_faulted() before reusing either buffer on failure. Sampling the
+// result requires a linear YUV422 header; shine_material cannot build one.
 bool shine_hw_upload_yuv420(uint32_t offset_64, const void *src,
                             uint32_t width, uint32_t height);
 

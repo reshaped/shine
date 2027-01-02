@@ -30,9 +30,9 @@ typedef struct {
 // intensity mode, which starts off. Turn it on once with
 // shine_hw_set_shadow_scale(true, scale).
 //
-// The frame skips a volume that is off the picture. With receivers, it also
-// skips one whose rectangle of tiles holds none of them. A volume without
-// triangles is accepted and draws nothing.
+// The frame skips a volume if every face's padded bounds miss the picture. A
+// receiver mask can also rule out a volume whose combined tile bounds fit the
+// mask. A volume without triangles is accepted and draws nothing.
 bool shine_draw_shadow(const ShineShadow *shadow);
 
 // Remove the interior of this volume from opaque modifier coverage accumulated

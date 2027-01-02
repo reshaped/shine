@@ -123,6 +123,8 @@ static void test_atlas_and_splats(void)
     // One shared header and two packets per surviving splat make 7 slots.
     assert(pvr.stats.headers == 1u);
     assert(pvr.stats.hardware_sprites == 3u);
+    assert(pvr.stats.strips == 3u);
+    assert(pvr.stats.vertices == 12u);
     assert((uint32_t *)writer.dest - out_buf == 7 * 8);
     assert((out_buf[0] & SHINE_PCW_TYPE_MASK) == SHINE_PCW_SPRITE);
 
@@ -459,6 +461,54 @@ static void test_widescreen_tilecut_presort_and_trans_shadows(void)
     assert(shine_end());
     shine_hw_end_scene();
     assert(shine_hw_stats()->skipped_tm_tiles == 330u - 1u);
+    shine_hw_flip(NULL, NULL, NULL);
+
+    // Off-screen receiver bit (31, 17) outside 704x480 must not emit an exclusion shadow.
+    ShinePvrTiles offscreen_rx = {0};
+    offscreen_rx.rows[17] = 1u << 31;
+    ShineShadow excl_off = {.points = vol.points, .indices = vol.indices, .triangle_count = 1,
+                            .receivers = &offscreen_rx};
+    shine_hw_begin_scene();
+    assert(shine_begin(&view_704, shine_hw_output()));
+    assert(shine_draw_exclusion_shadow(&excl_off));
+    assert(shine_end());
+    assert(shine_stats()->strips == 0u);
+    shine_hw_end_scene();
+    shine_hw_flip(NULL, NULL, NULL);
+
+    // Large finite covariance axes whose square exceeds FLT_MAX still cap to max_radius_px,
+    // and equal-depth splats preserve input order.
+    ShineTexture tex = {.vram = (void *)(uintptr_t)0x700000u, .format = SHINE_ARGB4444,
+                        .width = 256, .height = 256, .levels = 1};
+    ShineMaterial mat = shine_material(&tex, SHINE_ALPHA, SHINE_UNLIT | SHINE_NO_DEPTH_WRITE);
+    alignas(32) ShineSplat edge_splats[3] = {
+        {.x = 0, .y = 0, .z = 4.0f, .cell = 1,
+         .m = {{1e8f, 0, 0, 0}, {0, 5e7f, 0, 0}, {0, 0, 1.0f, 0}}},
+        {.x = 0, .y = 0, .z = 4.0f, .cell = 2,
+         .m = {{0.1f, 0, 0, 0}, {0, 0.1f, 0, 0}, {0, 0, 0.1f, 0}}},
+        {.x = 0, .y = 0, .z = 4.0f, .cell = 3,
+         .m = {{0.1f, 0, 0, 0}, {0, 0.1f, 0, 0}, {0, 0, 0.1f, 0}}},
+    };
+    alignas(32) ShineSplatRecord rec_scratch[3];
+    alignas(32) uint32_t out_words[64];
+    ShineWriter ram = shine_writer_ram(out_words, 16);
+    ShinePvr pvr;
+    assert(shine_pvr_begin(&pvr, &view_704, &ram));
+    ShineSplatBatch edge_batch = {.material = &mat, .items = edge_splats, .count = 3,
+                                  .scratch = rec_scratch, .scratch_capacity = 3,
+                                  .max_radius_px = 120.0f};
+    shine_emit_splats(&pvr, &edge_batch);
+    assert(pvr.stats.hardware_sprites == 3u && pvr.stats.strips == 3u && pvr.stats.vertices == 12u);
+    ShinePvrSpriteHead h0, h1, h2;
+    ShinePvrSpriteTail t0, t1, t2;
+    memcpy(&h0, out_words + 8, sizeof h0);
+    memcpy(&t0, out_words + 16, sizeof t0);
+    memcpy(&h1, out_words + 24, sizeof h1);
+    memcpy(&t1, out_words + 32, sizeof t1);
+    memcpy(&h2, out_words + 40, sizeof h2);
+    memcpy(&t2, out_words + 48, sizeof t2);
+    assert(fabsf((h0.bx - h0.ax) - 240.0f) < 1.0f);
+    assert(t0.auv < t1.auv && t1.auv < t2.auv);
 
     shine_hw_shutdown();
 }

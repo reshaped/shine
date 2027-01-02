@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(shine VERSION 0.1.0 LANGUAGES C ASM)
 
 # Use the project's sh4zam target if it has one, or else a checkout. Nothing is

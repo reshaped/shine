@@ -176,10 +176,19 @@ static void faces(Renderer *r, const ShineShadowPoint *points,
     }
 }
 
-static bool any_receiver_tile(const ShinePvrTiles *tiles)
+static bool any_receiver_tile(const ShinePvrTiles *tiles, const ShineView *view)
 {
-    for (int y = 0; y < SHINE_PVR_TILES_Y; ++y)
-        if (tiles->rows[y])
+    if (!(view->width > 0.0f) || !(view->height > 0.0f))
+        return false;
+    const float max_w = (float)(SHINE_PVR_TILES_X << SHINE_PVR_TILE_SHIFT);
+    const float max_h = (float)(SHINE_PVR_TILES_Y << SHINE_PVR_TILE_SHIFT);
+    if (view->width > max_w || view->height > max_h)
+        return true;
+    int max_x = ((int)ceilf(view->width) - 1) >> SHINE_PVR_TILE_SHIFT;
+    int max_y = ((int)ceilf(view->height) - 1) >> SHINE_PVR_TILE_SHIFT;
+    uint32_t columns = max_x >= 31 ? ~0u : ((2u << max_x) - 1u);
+    for (int y = 0; y <= max_y; ++y)
+        if (tiles->rows[y] & columns)
             return true;
     return false;
 }
@@ -190,18 +199,21 @@ static void emit_modifier_volume(ShinePvr *r, const ShineShadow *shadow,
 {
     const uint32_t body[4] = {body_pcw, 0, 0, 0};
     const uint32_t last[4] = {last_pcw, last_isp, 0, 0};
-    if (!shadow || !shadow->points || !shadow->indices || !shadow->triangle_count)
+    if (!shadow) {
+        ++r->stats.rejected;
         return;
-
+    }
+    if (!shadow->triangle_count)
+        return;
     size_t count = shadow->triangle_count;
-    if (count > SHINE_SHADOW_MAX_FACES) {
+    if (!shadow->points || !shadow->indices || count > SHINE_SHADOW_MAX_FACES) {
         ++r->stats.rejected;
         return;
     }
     size_t terminal = count - 1;
     TileRect bounds;
     if (exclusion) {
-        if (shadow->receivers && !any_receiver_tile(shadow->receivers))
+        if (shadow->receivers && !any_receiver_tile(shadow->receivers, &r->view))
             return;
         if (!scan_faces(shadow, &r->view, count / SHADOW_LOOKS | 1, &bounds, &terminal) &&
             !scan_faces(shadow, &r->view, 1, &bounds, &terminal))

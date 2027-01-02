@@ -281,7 +281,8 @@ bool shine_draw_instances(const ShineModel *model,
 bool shine_draw_mesh(const ShineMesh *mesh, const shz_mat4x4_t *transform,
                      const ShineMaterial *material)
 {
-    if (frame.phase != DRAWING || !mesh || !mesh->data || !valid(material))
+    if (frame.phase != DRAWING || !mesh || !mesh->data ||
+        (mesh->block_count && !mesh->blocks) || !valid(material))
         return reject();
     Draw draw = {.kind = DRAW_GEOMETRY, .lists = bit(list_for(material->blend)),
                  .geometry = {.mesh = mesh, .transform = transform,
